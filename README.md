@@ -7,7 +7,10 @@
 <p align="center">
   <strong>A Rust-native distributed engine for web crawling and extraction.</strong>
 </p>
-
+<p align="center">
+  <strong>English</strong> |
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License"></a>
   <a href="https://hub.docker.com/r/tielinli/nullreader">
