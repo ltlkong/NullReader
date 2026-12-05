@@ -13,8 +13,8 @@
 </p>
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License"></a>
-  <a href="https://hub.docker.com/r/tielinli/nullreader">
-    <img src="https://img.shields.io/docker/pulls/tielinli/nullreader?style=flat-square&logo=docker" alt="Docker Pulls">
+  <a href="https://hub.docker.com/r/nullreader/nullreader">
+    <img src="https://img.shields.io/docker/pulls/nullreader/nullreader?style=flat-square&logo=docker" alt="Docker Pulls">
   </a>
   <img src="https://img.shields.io/badge/Rust-Native-000000?style=flat-square&logo=rust" alt="Rust">
   <img src="https://img.shields.io/badge/MCP-Supported-blue?style=flat-square" alt="MCP">
@@ -51,13 +51,15 @@
 
 Run the commands from the repository root with Docker and Compose.
 
+The bundled deployment runs all seven NullReader roles in one application container. The task coordinator, SQL database, object storage, and two renderers run separately. The distributed deployment runs each NullReader role in its own container for independent scaling.
+
 ### Use the published image
 
-The `latest` tag supports Linux x86-64 and ARM64. Pin `v0.1.1` for a reproducible deployment. [Docker Hub](https://hub.docker.com/r/tielinli/nullreader/tags)
+The `latest` tag supports Linux x86-64 and ARM64. Pin `v0.1.2` for a reproducible deployment. [Docker Hub](https://hub.docker.com/r/nullreader/nullreader/tags)
 
 ```sh
-NULLREADER_IMAGE=tielinli/nullreader:latest \
-  docker compose -f deploy/compose.yml up -d --no-build --pull always --wait
+NULLREADER_IMAGE=nullreader/nullreader:latest \
+  docker compose -f deploy/compose.bundled.yml up -d --no-build --pull always --wait
 ```
 
 Set `NULLREADER_IMAGE` in your `.env` file to use the same tag in later Compose commands. The deployment guide covers gateway binding, logging, and custom YAML configuration. [Deployment guide](deploy/README.md#use-a-published-image)
@@ -67,9 +69,13 @@ Set `NULLREADER_IMAGE` in your `.env` file to use the same tag in later Compose 
 Use a local tag for the source build. This also works if your `.env` already selects the published image.
 
 ```sh
-NULLREADER_IMAGE=nullreader:dev docker compose -f deploy/compose.yml build gateway
-NULLREADER_IMAGE=nullreader:dev docker compose -f deploy/compose.yml up -d --no-build --wait
+NULLREADER_IMAGE=nullreader:dev docker compose -f deploy/compose.bundled.yml build nullreader
+NULLREADER_IMAGE=nullreader:dev docker compose -f deploy/compose.bundled.yml up -d --no-build --wait
 ```
+
+### Run the roles separately
+
+Use the distributed deployment to scale scraper and parser pools independently. [Distributed deployment](deploy/README.md#distributed-deployment)
 
 ### Try the REST API
 
@@ -96,7 +102,7 @@ The last command prints the page's Markdown. If the task is still pending, use i
 
 ## Connect an agent over MCP
 
-Start NullReader with either Quickstart option, then connect your agent to `http://127.0.0.1:8088/mcp` over **Streamable HTTP**. With the Codex CLI, register the gateway in one command.
+Start NullReader, then connect your agent to `http://127.0.0.1:8088/mcp` over **Streamable HTTP**. With the Codex CLI, register the gateway in one command.
 
 ```sh
 codex mcp add nullreader --url http://127.0.0.1:8088/mcp

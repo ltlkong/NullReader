@@ -10,8 +10,8 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License"></a>
-  <a href="https://hub.docker.com/r/tielinli/nullreader">
-    <img src="https://img.shields.io/docker/pulls/tielinli/nullreader?style=flat-square&logo=docker" alt="Docker Pulls">
+  <a href="https://hub.docker.com/r/nullreader/nullreader">
+    <img src="https://img.shields.io/docker/pulls/nullreader/nullreader?style=flat-square&logo=docker" alt="Docker Pulls">
   </a>
   <img src="https://img.shields.io/badge/Rust-Native-000000?style=flat-square&logo=rust" alt="Rust">
   <img src="https://img.shields.io/badge/MCP-Supported-blue?style=flat-square" alt="MCP">
@@ -52,15 +52,17 @@
 
 请在项目根目录下使用 Docker 和 Docker Compose 执行以下命令。
 
+合并模式在一个应用容器里运行 NullReader 的 7 个内部进程。任务协调器、SQL 数据库、对象存储和两个渲染器独立运行。分布式模式为每个内部角色启动独立容器，方便单独扩容。
+
 ### 使用已发布的镜像
 
-`latest` 标签支持 Linux x86-64 和 ARM64 架构。如需可复现的部署环境，建议固定使用 `v0.1.1` 版本。
+`latest` 标签支持 Linux x86-64 和 ARM64 架构。如需可复现的部署环境，建议固定使用 `v0.1.2` 版本。
 
-[Docker Hub](https://hub.docker.com/r/tielinli/nullreader/tags)
+[Docker Hub](https://hub.docker.com/r/nullreader/nullreader/tags)
 
 ```sh
-NULLREADER_IMAGE=tielinli/nullreader:latest \
-  docker compose -f deploy/compose.yml up -d --no-build --pull always --wait
+NULLREADER_IMAGE=nullreader/nullreader:latest \
+  docker compose -f deploy/compose.bundled.yml up -d --no-build --pull always --wait
 ```
 
 在 `.env` 文件中设置 `NULLREADER_IMAGE`，即可在后续 Docker Compose 命令中使用相同的镜像标签。
@@ -74,9 +76,13 @@ NULLREADER_IMAGE=tielinli/nullreader:latest \
 使用本地镜像标签进行源码构建。即使 `.env` 文件已经指定了已发布的镜像，也可以使用以下命令。
 
 ```sh
-NULLREADER_IMAGE=nullreader:dev docker compose -f deploy/compose.yml build gateway
-NULLREADER_IMAGE=nullreader:dev docker compose -f deploy/compose.yml up -d --no-build --wait
+NULLREADER_IMAGE=nullreader:dev docker compose -f deploy/compose.bundled.yml build nullreader
+NULLREADER_IMAGE=nullreader:dev docker compose -f deploy/compose.bundled.yml up -d --no-build --wait
 ```
+
+### 分布式部署
+
+需要独立扩容 Scraper 或 Parser 时，使用分布式部署。 [部署指南](deploy/README.md#distributed-deployment)
 
 ### 体验 REST API
 
@@ -107,7 +113,7 @@ curl -fsS "$api/v1/blobs/$key"
 
 ## MCP 接入
 
-通过上述任意一种方式启动 NullReader 后，即可使用 **Streamable HTTP** 协议，将 AI Agent 连接至：
+启动 NullReader 后，即可使用 **Streamable HTTP** 协议，将 AI Agent 连接至：
 
 `http://127.0.0.1:8088/mcp`
 

@@ -58,9 +58,13 @@ COPY deploy/entrypoint.sh /usr/local/bin/nullreader-entrypoint
 RUN useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin nullreader \
     && mkdir -p /var/lib/nullreader/relay-ca /var/lib/nullreader/relay-ca-public \
     && chown -R nullreader:nullreader /var/lib/nullreader
+COPY deploy/run-all.sh /opt/nullreader/run-all.sh
 COPY LICENSE NOTICE THIRD_PARTY_LICENSES.md /usr/share/doc/nullreader/
-COPY crates/nr-gateway/assets/docs/LICENSE-* /usr/share/doc/nullreader/
-COPY packages/chromey-patches/chromey/LICENSE-* /usr/share/doc/nullreader/chromey/
+COPY licenses/RUST-NOTICES.txt /usr/share/doc/nullreader/licenses/
+COPY crates/nr-gateway/assets/docs/LICENSE-* /usr/share/doc/nullreader/crates/nr-gateway/assets/docs/
+COPY packages/chromey-patches/UPSTREAM.md /usr/share/doc/nullreader/packages/chromey-patches/
+COPY packages/chromey-patches/chromey/LICENSE-* /usr/share/doc/nullreader/packages/chromey-patches/chromey/
+RUN dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' > /usr/share/doc/nullreader/licenses/SYSTEM-PACKAGES.tsv
 USER nullreader
 WORKDIR /opt/nullreader
 EXPOSE 8088

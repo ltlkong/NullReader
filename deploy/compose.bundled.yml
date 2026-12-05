@@ -1,0 +1,55 @@
+name: nullreader
+
+services:
+  valkey:
+    extends: {file: compose.yml, service: valkey}
+  postgres:
+    extends: {file: compose.yml, service: postgres}
+  s3:
+    extends: {file: compose.yml, service: s3}
+
+  nullreader:
+    extends: {file: compose.yml, service: gateway}
+    entrypoint: ["/usr/bin/tini", "--", "/bin/bash", "/opt/nullreader/run-all.sh"]
+    command: []
+    network_mode: service:chrome
+    ports: !reset []
+    depends_on:
+      chrome: {condition: service_started, restart: true}
+    environment:
+      PLANNER_URL: http://127.0.0.1:8090
+      WORKER_URL: http://127.0.0.1:8092
+      NR_RELAY_HOST: chrome
+    volumes:
+      - relay-ca:/var/lib/nullreader/relay-ca
+      - relay-ca-public:/var/lib/nullreader/relay-ca-public
+    healthcheck:
+      test: ["CMD", "/bin/bash", "/opt/nullreader/run-all.sh", "health"]
+      interval: 5s
+      start_period: 120s
+    stop_grace_period: 30s
+
+  lightpanda:
+    extends: {file: compose.yml, service: lightpanda}
+    # Wait for the app to create the certificate before starting the renderer.
+    entrypoint:
+      - /usr/bin/tini
+      - --
+      - /bin/sh
+      - -ec
+      - 'until test -s /relay-ca/ca.pem; do sleep 1; done; exec "$$@"'
+      - --
+    depends_on: !override
+      nullreader: {condition: service_started}
+
+  chrome:
+    extends: {file: compose.yml, service: chrome}
+    # The app joins this namespace and serves its gateway port here.
+    ports: ["${NULLREADER_PORT:-127.0.0.1:8088}:8088"]
+
+volumes:
+  valkey:
+  postgres:
+  s3:
+  relay-ca:
+  relay-ca-public:

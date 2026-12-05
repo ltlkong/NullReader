@@ -9,16 +9,26 @@ jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - compose_file: deploy/compose.bundled.yml
+            app_service: nullreader
+          - compose_file: deploy/compose.yml
+            app_service: gateway
+    env:
+      COMPOSE_FILE: ${{ matrix.compose_file }}
+      APP_SERVICE: ${{ matrix.app_service }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Validate Compose
-        run: docker compose -f deploy/compose.yml config --quiet
+        run: docker compose config --quiet
       - name: Build from Cargo.lock
-        run: docker compose -f deploy/compose.yml build gateway
+        run: docker compose build "$APP_SERVICE"
       - name: Start services
-        run: docker compose -f deploy/compose.yml up -d --no-build --wait --wait-timeout 180
+        run: docker compose up -d --no-build --wait --wait-timeout 210
       - name: Scrape and download Markdown
         run: |
           set -euo pipefail
@@ -39,7 +49,7 @@ jobs:
           grep -F 'Example Domain' /tmp/nullreader-smoke.md
       - name: Show service logs
         if: failure()
-        run: docker compose -f deploy/compose.yml logs --no-color
+        run: docker compose logs --no-color
       - name: Stop services
         if: always()
-        run: docker compose -f deploy/compose.yml down -v
+        run: docker compose down -v

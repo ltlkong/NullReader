@@ -7,6 +7,9 @@
 !LICENSE
 !NOTICE
 !THIRD_PARTY_LICENSES.md
+!licenses
+!licenses/RUST-NOTICES.txt
+!deploy/run-all.sh
 !config.example.yaml
 !crates
 !packages

@@ -1,19 +1,36 @@
 # Deploying NullReader
 
-Run the [quickstart](../README.md#quickstart) from the repository root. Compose builds a single NullReader image and starts the gateway, planner, worker, parser, and three scraper roles. The task coordinator, SQL task database, object store, and browser renderers run in separate containers.
+Run either deployment from the repository root with Docker Compose 2.24.4 or newer. Both use the same NullReader image and expose the same Gateway API.
+
+| Mode | Compose file | NullReader containers |
+| --- | --- | --- |
+| Bundled | `deploy/compose.bundled.yml` | One application container runs the gateway, planner, worker, parser, and three scraper processes. It also initializes the relay certificate. |
+| Distributed | `deploy/compose.yml` | One container per role, plus a one-shot certificate initializer. Scale scraper and parser pools independently. |
+
+The task coordinator, SQL database, object store, and two browser renderers run separately in both modes.
 
 ## Use a published image
 
-Copy [the environment example](../.env.example) to `.env`. Set `NULLREADER_IMAGE=tielinli/nullreader:latest`. Use `v0.1.1` to pin this release. Docker selects the matching image for Linux x86-64 or ARM64. You can also set the gateway address and log filter in the same file. [Docker Hub tags](https://hub.docker.com/r/tielinli/nullreader/tags)
+Copy [the environment example](../.env.example) to `.env`. Set `NULLREADER_IMAGE=nullreader/nullreader:latest`. Use `v0.1.2` to pin this release. Docker selects the matching image for Linux x86-64 or ARM64. You can also set the gateway address and log filter in the same file. [Docker Hub tags](https://hub.docker.com/r/nullreader/nullreader/tags)
 
 ```sh
 cp .env.example .env
-# Edit .env and set NULLREADER_IMAGE=tielinli/nullreader:latest.
-docker compose --env-file .env -f deploy/compose.yml pull
-docker compose --env-file .env -f deploy/compose.yml up -d --no-build --wait
+# Edit .env and set NULLREADER_IMAGE=nullreader/nullreader:latest.
+docker compose --env-file .env -f deploy/compose.bundled.yml pull
+docker compose --env-file .env -f deploy/compose.bundled.yml up -d --no-build --wait
 ```
 
 The [quickstart](../README.md#quickstart) covers building from source.
+
+## Distributed deployment
+
+Use the same `.env` with the distributed Compose file.
+
+```sh
+docker compose --env-file .env -f deploy/compose.yml up -d --no-build --pull always --wait
+```
+
+When switching modes, bring down the previous Compose file first. Both modes use the same project name and named volumes by default, so the new deployment can reuse task data and artifacts.
 
 ## Configure the stack
 
@@ -37,13 +54,23 @@ docker compose --env-file .env \
   up -d --no-build --wait
 ```
 
-The override mounts the file read-only in each application service. Set `NULLREADER_CONFIG_FILE` in `.env` to select a different file. Relative paths resolve from `deploy/`. On each start, the light scraper derives its relay address from its own container. Restart the services after changing the YAML.
+The distributed override mounts the file read-only in each application service. Set `NULLREADER_CONFIG_FILE` in `.env` to select a different file. Relative paths resolve from `deploy/`. On each start, the light scraper derives its relay address from its own container. Restart the services after changing the YAML.
+
+For the bundled deployment, set `planner_url` to `http://127.0.0.1:8090` and `worker_url` to `http://127.0.0.1:8092` in your mounted configuration. The following command mounts that YAML in the application container.
+
+```sh
+docker compose --env-file .env \
+  -f deploy/compose.bundled.yml -f deploy/compose.bundled.config.yml \
+  up -d --no-build --wait
+```
 
 The standard configuration accepts `VALKEY_URL`, `POSTGRES_URL`, and `S3_ENDPOINT` when injected into the services through a Compose override. With the custom YAML, set those addresses in the file. Adjust service dependencies if replacing bundled infrastructure. The task coordinator must support `HSETEX`.
 
 By default, outbound traffic leaves through the host's network. To configure proxies, use the management API or supply a proxy file at the worker's configured `proxies_file` path before its initial seed load. Use [the proxy example](../seed/proxies.example.yaml) as a template and keep the actual file local.
 
 ## Scale and troubleshoot
+
+Read bundled logs with `docker compose -f deploy/compose.bundled.yml logs nullreader`. For independent scaling, use the distributed file.
 
 ```sh
 docker compose -f deploy/compose.yml up -d --no-build --scale parser=2 --scale scraper-wreq=2
@@ -55,8 +82,8 @@ curl -fsS http://127.0.0.1:8088/v1/capabilities
 
 ## Renderers
 
-- **The lightweight renderer** exposes CDP to the light scraper on the Compose network. The scraper's per-render relay handles the page's network requests, and the scraper's HTTP session fetches resources from target sites. The one-shot `relay-ca` service creates the certificate and key. The renderer mounts the certificate, and the light scraper mounts the signing key. See the [light renderer diagram](../README.md#scraper-routes).
-- **The full browser** shares a network namespace with its scraper for access to the local DevTools endpoint. Recreate that scraper after replacing the browser container.
+- **The lightweight renderer** exposes CDP to the light scraper on the Compose network. The scraper's per-render relay handles the page's network requests, and the scraper's HTTP session fetches resources from target sites. Certificate initialization runs inside the bundled application or in the distributed `relay-ca` service. The renderer mounts the certificate, and the light scraper mounts the signing key. See the [light renderer diagram](../README.md#scraper-routes).
+- **The full browser** shares a network namespace with its scraper for access to the local DevTools endpoint. If you manually replace the browser container, recreate the bundled application or the distributed browser scraper so it joins the new network namespace.
 
 ## MCP access
 

@@ -1,0 +1,12 @@
+# Use with: docker compose -f deploy/compose.bundled.yml -f deploy/compose.bundled.config.yml
+services:
+  nullreader:
+    environment:
+      NR_CONFIG: /etc/nullreader.yaml
+    volumes:
+      - type: bind
+        source: ${NULLREADER_CONFIG_FILE:-./config.yaml}
+        target: /etc/nullreader.yaml
+        read_only: true
+        bind:
+          create_host_path: false
