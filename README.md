@@ -2,13 +2,37 @@
   <img src="assets/logo.png" width="144" alt="NullReader logo">
 </p>
 
-# NullReader
+<h1 align="center">NullReader</h1>
 
-**A Rust-native distributed engine for web crawling and extraction.**
+<p align="center">
+  <strong>A Rust-native distributed engine for web crawling and extraction.</strong>
+</p>
 
-Scrape a page, crawl a site, map its URLs, or collect search results through one self-hosted API. Turn web pages into **structure-preserving Markdown for AI**, as well as HTML, structured records, and screenshots.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License"></a>
+  <a href="https://hub.docker.com/r/tielinli/nullreader">
+    <img src="https://img.shields.io/docker/pulls/tielinli/nullreader?style=flat-square&logo=docker" alt="Docker Pulls">
+  </a>
+  <img src="https://img.shields.io/badge/Rust-Native-000000?style=flat-square&logo=rust" alt="Rust">
+  <img src="https://img.shields.io/badge/MCP-Supported-blue?style=flat-square" alt="MCP">
+  <img src="https://img.shields.io/badge/Self--Hosted-Ready-green?style=flat-square" alt="Self Hosted">
+</p>
 
-[Quickstart](#quickstart) · [MCP](#connect-an-agent-over-mcp) · [Markdown](#markdown-for-ai) · [API](#api) · [Architecture](#architecture) · [Local benchmarks](#local-benchmarks) · [Deployment](deploy/README.md) · [LLM docs](llms.txt)
+<p align="center">
+  Scrape a page, crawl a site, map its URLs, or collect search results through one self-hosted API.
+  Turn web pages into <strong>structure-preserving Markdown for AI</strong>, as well as HTML, structured records, and screenshots.
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#connect-an-agent-over-mcp">MCP</a> ·
+  <a href="#markdown-for-ai">Markdown</a> ·
+  <a href="#api">API</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#local-benchmarks">Benchmarks</a> ·
+  <a href="deploy/README.md">Deployment</a> ·
+  <a href="llms.txt">LLM Docs</a>
+</p>
 
 ## Why NullReader?
 
