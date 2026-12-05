@@ -7,8 +7,7 @@
 #
 # Only the gateway is published: on 127.0.0.1:8088, or NULLREADER_PORT
 # (`8080`, `0.0.0.0:8088`, ...). The parser and the light and wreq scrapers
-# take their work from Valkey and scale: `up -d --scale parser=2`. The chrome
-# scraper shares its browser's network and does not.
+# take their work from Valkey and scale: `up -d --scale parser=2`.
 name: nullreader
 
 x-service: &service
@@ -103,21 +102,12 @@ services:
       relay-ca: { condition: service_completed_successfully }
     restart: unless-stopped
 
-  # Chromium (headless-shell), for the chrome scraper, which runs in this
-  # container's network: the scraper's local ports (its proxy forwarder, its
-  # identity capture) are on 127.0.0.1 for both. DevTools listens there only.
-  # The flag is the scraper's own for a browser it launches (stock Chrome
-  # passing as a person's: navigator.webdriver false).
+  # The upstream entrypoint serves DevTools at chrome:9222 on the browser
+  # network. Only the scraper also joins that network.
   chrome:
     image: chromedp/headless-shell:159.0.8154.59
-    entrypoint: ["/headless-shell/headless-shell"]
-    command:
-      - --no-sandbox
-      - --use-gl=angle
-      - --use-angle=swiftshader
-      - --remote-debugging-address=127.0.0.1
-      - --remote-debugging-port=9222
-      - --disable-blink-features=AutomationControlled
+    command: ["--disable-blink-features=AutomationControlled"]
+    networks: [browser]
     init: true
     # Chromium's tabs share /dev/shm; Docker's default 64 MB is too little.
     shm_size: 1gb
@@ -165,14 +155,15 @@ services:
   scraper-chrome:
     <<: *service
     command: ["scraper-chrome"]
-    # In the browser's network (see `chrome`): no ports, networks or scaling
-    # of its own. It is restarted when the browser container is.
-    network_mode: "service:chrome"
+    networks: [default, browser]
     depends_on:
-      chrome: { condition: service_started, restart: true }
+      chrome: { condition: service_started }
       valkey: { condition: service_healthy }
       postgres: { condition: service_healthy }
       s3: { condition: service_started }
+
+networks:
+  browser:
 
 volumes:
   valkey:

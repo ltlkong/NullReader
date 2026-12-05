@@ -126,10 +126,12 @@ worker:
 #   # Share of this process's memory a scraper may use for caches.
 #   memory_share: 0.0625
 
-# Chrome scraper. Required by it: set exactly one of cdp_url or executable.
+# Chrome scraper. Set exactly one of cdp_url, cdp_address, or executable.
 chrome:
   # A running browser's DevTools address.
   cdp_url: http://127.0.0.1:9223
+  # Or a remote debugger on the network the browser uses to reach this scraper.
+  # cdp_address: renderer:9222
   # Or a browser to launch.
   # executable: /opt/google/chrome/chrome
   # Program that starts the launched browser. Default: the executable itself.

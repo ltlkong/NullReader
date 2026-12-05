@@ -9,9 +9,11 @@ Run either deployment from the repository root with Docker Compose 2.24.4 or new
 
 The task coordinator, SQL database, object store, and two browser renderers run separately in both modes.
 
+The `nullreader` container publishes the Gateway port in bundled mode. The `gateway` container publishes it in distributed mode. The scrapers reach renderer endpoints over Compose networks.
+
 ## Use a published image
 
-Copy [the environment example](../.env.example) to `.env`. Set `NULLREADER_IMAGE=nullreader/nullreader:latest`. Use `v0.1.2` to pin this release. Docker selects the matching image for Linux x86-64 or ARM64. You can also set the gateway address and log filter in the same file. [Docker Hub tags](https://hub.docker.com/r/nullreader/nullreader/tags)
+Copy [the environment example](../.env.example) to `.env`. Set `NULLREADER_IMAGE=nullreader/nullreader:latest`. Use `v0.1.3` to pin this release. Docker selects the matching image for Linux x86-64 or ARM64. You can also set the gateway address and log filter in the same file. [Docker Hub tags](https://hub.docker.com/r/nullreader/nullreader/tags)
 
 ```sh
 cp .env.example .env
@@ -21,6 +23,8 @@ docker compose --env-file .env -f deploy/compose.bundled.yml up -d --no-build --
 ```
 
 The [quickstart](../README.md#quickstart) covers building from source.
+
+When upgrading from `v0.1.2`, update the Compose files together with the image. Compose moves the published port to the application container during the upgrade.
 
 ## Distributed deployment
 
@@ -66,6 +70,8 @@ docker compose --env-file .env \
 
 The standard configuration accepts `VALKEY_URL`, `POSTGRES_URL`, and `S3_ENDPOINT` when injected into the services through a Compose override. With the custom YAML, set those addresses in the file. Adjust service dependencies if replacing bundled infrastructure. The task coordinator must support `HSETEX`.
 
+If your existing Compose YAML uses `chrome.cdp_url: http://127.0.0.1:9222`, replace that setting with `cdp_address: chrome:9222` under `chrome` when upgrading. This points the scraper at the renderer on the dedicated browser network.
+
 By default, outbound traffic leaves through the host's network. To configure proxies, use the management API or supply a proxy file at the worker's configured `proxies_file` path before its initial seed load. Use [the proxy example](../seed/proxies.example.yaml) as a template and keep the actual file local.
 
 ## Scale and troubleshoot
@@ -83,7 +89,7 @@ curl -fsS http://127.0.0.1:8088/v1/capabilities
 ## Renderers
 
 - **The lightweight renderer** exposes CDP to the light scraper on the Compose network. The scraper's per-render relay handles the page's network requests, and the scraper's HTTP session fetches resources from target sites. Certificate initialization runs inside the bundled application or in the distributed `relay-ca` service. The renderer mounts the certificate, and the light scraper mounts the signing key. See the [light renderer diagram](../README.md#scraper-routes).
-- **The full browser** shares a network namespace with its scraper for access to the local DevTools endpoint. If you manually replace the browser container, recreate the bundled application or the distributed browser scraper so it joins the new network namespace.
+- **The full browser** receives DevTools commands from its scraper over a dedicated bridge. The scraper opens browser callbacks on its address on that bridge and looks up the debugger again when reconnecting after a browser restart.
 
 ## MCP access
 

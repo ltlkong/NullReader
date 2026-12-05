@@ -96,6 +96,19 @@ fn unknown_keys_are_refused() {
 }
 
 #[test]
+fn debugger_address_requires_a_host_and_port() {
+    let cfg = load("chrome:\n  cdp_address: renderer:9222\n").unwrap();
+    assert!(matches!(cfg.browser.source, Source::Discover(ref addr) if addr == "renderer:9222"));
+
+    let err = load("chrome:\n  cdp_address: http://renderer:9222\n").unwrap_err();
+    assert!(err.contains("host and port"), "{err}");
+
+    let err =
+        load("chrome:\n  cdp_address: renderer:9222\n  cdp_url: ws://renderer:9222\n").unwrap_err();
+    assert!(err.contains("only one"), "{err}");
+}
+
+#[test]
 fn written_values_are_taken() {
     let cfg = load(
         "chrome:

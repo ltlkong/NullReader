@@ -103,7 +103,12 @@ wait_for() {
 top() { sed -n "s#^$1:[[:space:]]*##p" "$CONFIG" | head -n1; }
 # A key of a section of the config: `section_key lightpanda cdp_url`.
 section_key() {
-  awk -v s="$1:" -v k="$2:" '$0 == s { on = 1; next } /^[^ #]/ { on = 0 } on && $1 == k { print $2; exit }' "$CONFIG"
+  local value
+  value=$(awk -v s="$1:" -v k="$2:" '$0 == s { on = 1; next } /^[^ #]/ { on = 0 } on && $1 == k { print $2; exit }' "$CONFIG")
+  case "$value" in
+    \"*\"|\'*\') value=${value:1:${#value}-2} ;;
+  esac
+  printf '%s\n' "$value"
 }
 # The `host port` of a URL (scheme://[user@]host:port/...).
 host_port() {
@@ -122,10 +127,16 @@ wait_worker() {
 
 # The renderer a scraper drives, once its port is open.
 wait_renderer() { # section
-  local url
-  url=$(section_key "$1" cdp_url)
-  # shellcheck disable=SC2046
-  wait_for "$1" tcp_open $(host_port "$url")
+  local address host port
+  address=$(section_key "$1" cdp_address)
+  if [ -n "$address" ]; then
+    host=${address%:*}
+    port=${address##*:}
+  else
+    read -r host port < <(host_port "$(section_key "$1" cdp_url)")
+  fi
+  host=${host#\[}
+  wait_for "$1" tcp_open "${host%\]}" "$port"
 }
 
 # The store's bucket, made once (the worker needs it there). The keys are the

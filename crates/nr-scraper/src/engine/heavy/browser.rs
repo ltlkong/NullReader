@@ -1,5 +1,6 @@
 //! The browser the heavy engine drives.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +34,11 @@ pub trait Browser: Send + Sync + 'static {
 
     /// The action verbs its pages run ([`crate::actions::Page`]).
     fn acts(&self) -> &'static [Verb];
+
+    /// The interface on which the browser can reach a listener in the scraper.
+    fn callback_bind(&self) -> IpAddr {
+        Ipv4Addr::LOCALHOST.into()
+    }
 
     /// Make sure the browser is up and return its generation.
     async fn connect(&self) -> Result<u64, ScrapeError>;
@@ -78,6 +84,7 @@ pub struct HeavyBrowser {
     connection: Connection,
     process: Started,
     forwarders: Forwarders,
+    callback_bind: IpAddr,
 }
 
 impl HeavyBrowser {
@@ -96,7 +103,16 @@ impl HeavyBrowser {
             connection,
             process,
             forwarders: Forwarders::default(),
+            callback_bind: Ipv4Addr::LOCALHOST.into(),
         }
+    }
+
+    /// Use the browser-facing interface for callbacks and HTTP proxy forwarders.
+    #[must_use]
+    pub fn with_callback_bind(mut self, bind: IpAddr) -> Self {
+        self.callback_bind = bind;
+        self.forwarders = Forwarders::on(bind);
+        self
     }
 }
 
@@ -110,6 +126,10 @@ impl Browser for HeavyBrowser {
 
     fn acts(&self) -> &'static [Verb] {
         &Verb::ALL
+    }
+
+    fn callback_bind(&self) -> IpAddr {
+        self.callback_bind
     }
 
     async fn connect(&self) -> Result<u64, ScrapeError> {
@@ -160,6 +180,26 @@ impl Connector for BrowserConnector {
             Source::Connect(url) => {
                 tracing::info!(%url, "connecting to browser");
                 cdp_pilot::Browser::connect(url.clone(), settings).await
+            }
+            Source::Discover(endpoint) => {
+                // The debugger requires a numeric Host for HTTP discovery.
+                // Resolve again on reconnect so renderer replacements can change IP.
+                let addresses = tokio::net::lookup_host(endpoint.as_str())
+                    .await
+                    .map_err(cdp_pilot::Error::connector)?;
+                let mut last = cdp_pilot::Error::connector(std::io::Error::other(
+                    "the debugger address resolved to no IP",
+                ));
+                for address in addresses {
+                    tracing::info!(%address, "connecting to browser");
+                    match cdp_pilot::Browser::connect(format!("http://{address}"), settings.clone())
+                        .await
+                    {
+                        Ok(browser) => return Ok(browser),
+                        Err(err) => last = err,
+                    }
+                }
+                Err(last)
             }
             Source::Launch(executable) => {
                 // Called only when the last connection is gone.

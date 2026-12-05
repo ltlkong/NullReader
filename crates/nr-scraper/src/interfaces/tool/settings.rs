@@ -15,6 +15,8 @@ use super::ToolError;
 pub enum Source {
     /// Already running browser: `http://host:9222` or a `ws://` debugger URL.
     Connect(String),
+    /// Discover a remote debugger by resolving a `host:port` address.
+    Discover(String),
     /// Launch the executable as a child process.
     Launch(Arc<dyn Executable>),
 }
@@ -84,7 +86,7 @@ impl BrowserSettings {
     /// # Errors
     /// A message saying what is wrong.
     pub fn config(self, source: Source) -> Result<BrowserConfig, String> {
-        if matches!(source, Source::Connect(_)) && self.launcher.is_some() {
+        if !matches!(source, Source::Launch(_)) && self.launcher.is_some() {
             return Err("`launcher` starts a launched browser: set `executable`".into());
         }
         let window = self

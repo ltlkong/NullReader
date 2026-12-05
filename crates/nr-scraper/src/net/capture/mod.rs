@@ -3,7 +3,7 @@
 mod frames;
 mod hello;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -60,7 +60,7 @@ type Replier = Arc<dyn Fn(&Request) -> Reply + Send + Sync>;
 /// The local HTTPS endpoint (see the module).
 #[derive(Debug)]
 pub struct Endpoint {
-    /// The port it listens on, on `127.0.0.1`.
+    /// The port it listens on.
     pub port: u16,
     requests: mpsc::UnboundedReceiver<Captured>,
     server: JoinHandle<()>,
@@ -76,7 +76,14 @@ impl Endpoint {
     pub async fn start(
         reply: impl Fn(&Request) -> Reply + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        Self::start_on(Ipv4Addr::LOCALHOST.into(), reply).await
+    }
+
+    pub(crate) async fn start_on(
+        bind: IpAddr,
+        reply: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind((bind, 0)).await?;
         let port = listener.local_addr()?.port();
         let acceptor = acceptor()?;
         let (tx, requests) = mpsc::unbounded_channel();

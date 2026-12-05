@@ -6,7 +6,7 @@
 //! generation is measured again.
 //!
 //! The browser loads two typed-in pages from a local capture endpoint
-//! ([`crate::net::capture`], `127.0.0.1`): the first sets a cookie, the
+//! ([`crate::net::capture`]) on the browser-facing interface: the first sets a cookie, the
 //! second carries it. Its own context goes direct (no proxy) and alone
 //! accepts the self-signed cert ([`BrowserPage::accept_any_certificate`]).
 //! The fingerprint comes from the first fresh connection, headers and
@@ -15,6 +15,7 @@
 //! On failure the browser still serves steps but session capture fails
 //! with the reason; the next step that needs the identity retries.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -156,6 +157,7 @@ fn context(url: &str) -> FetchContext {
 
 async fn run<B: Browser>(browser: &B, generation: u64) -> Result<BrowserIdentity, String> {
     // Only the requests for this measurement's own paths count.
+    let bind = browser.callback_bind();
     let token = TaskId::now_v7().simple().to_string();
     let (first, second) = (format!("/{token}/a"), format!("/{token}/b"));
     let mut page = browser
@@ -170,7 +172,7 @@ async fn run<B: Browser>(browser: &B, generation: u64) -> Result<BrowserIdentity
             .await
             .map_err(|e| format!("trust the endpoint: {}", chain(&e)))?;
         let sets_cookie = first.clone();
-        let mut endpoint = Endpoint::start(move |request| {
+        let mut endpoint = Endpoint::start_on(bind, move |request| {
             let mut headers = vec![("content-type".to_string(), "text/html".to_string())];
             if request.path() == Some(sets_cookie.as_str()) {
                 headers.push(("set-cookie".into(), format!("{COOKIE}; Path=/; Secure")));
@@ -182,8 +184,12 @@ async fn run<B: Browser>(browser: &B, generation: u64) -> Result<BrowserIdentity
         })
         .await
         .map_err(|e| format!("capture endpoint: {e}"))?;
-        let port = endpoint.port;
-        let url = |path: &str| format!("https://localhost:{port}{path}");
+        let authority = if bind.is_loopback() {
+            format!("localhost:{}", endpoint.port)
+        } else {
+            SocketAddr::new(bind, endpoint.port).to_string()
+        };
+        let url = |path: &str| format!("https://{authority}{path}");
         let fresh = visit(&mut page, &mut endpoint, &url(&first), &first).await?;
         let navigation = visit(&mut page, &mut endpoint, &url(&second), &second).await?;
         let report = page

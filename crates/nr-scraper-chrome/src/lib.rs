@@ -10,7 +10,8 @@ mod launch;
 #[path = "../tests/live/lib/mod.rs"]
 mod live;
 
-use nr_scraper::{HeavyEngine, RuntimeConfig};
+use anyhow::Context;
+use nr_scraper::{HeavyBrowser, HeavyEngine, RuntimeConfig};
 use nr_shared::config::ConfigFile;
 use nr_shared::machine::Machine;
 use nr_shared::model::ScraperKind;
@@ -39,8 +40,12 @@ pub async fn run(file: &ConfigFile) -> anyhow::Result<()> {
     let cfg = Config::load(file)?;
     file.checked()?;
     nr_shared::telemetry::init("scraper-chrome", runtime.infra.log_format);
+    let callback_bind = launch::callback_bind(&cfg.browser.source)
+        .await
+        .context("select interface for full browser callbacks")?;
     let engine = HeavyEngine::new(runtime.sizes.heavy.clone(), |on_lost| {
-        launch::browser(cfg, on_lost)
+        HeavyBrowser::new(cfg.browser, launch::stock_chrome(), on_lost)
+            .with_callback_bind(callback_bind)
     });
     nr_scraper::run(runtime, engine, nr_shared::lifecycle::shutdown_token()).await
 }

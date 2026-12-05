@@ -69,6 +69,6 @@ light:
 lightpanda:
   cdp_url: ws://lightpanda:9222/
 
-# Browser of the chrome scraper; it shares the chrome container's network.
+# Full browser address on the renderer network.
 chrome:
-  cdp_url: http://127.0.0.1:9222
+  cdp_address: chrome:9222

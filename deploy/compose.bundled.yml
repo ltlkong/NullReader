@@ -12,14 +12,16 @@ services:
     extends: {file: compose.yml, service: gateway}
     entrypoint: ["/usr/bin/tini", "--", "/bin/bash", "/opt/nullreader/run-all.sh"]
     command: []
-    network_mode: service:chrome
-    ports: !reset []
+    networks:
+      default:
+        aliases: [nullreader-light-relay]
+      browser:
     depends_on:
-      chrome: {condition: service_started, restart: true}
+      chrome: {condition: service_started}
     environment:
       PLANNER_URL: http://127.0.0.1:8090
       WORKER_URL: http://127.0.0.1:8092
-      NR_RELAY_HOST: chrome
+      NR_RELAY_HOST: nullreader-light-relay
     volumes:
       - relay-ca:/var/lib/nullreader/relay-ca
       - relay-ca-public:/var/lib/nullreader/relay-ca-public
@@ -44,8 +46,9 @@ services:
 
   chrome:
     extends: {file: compose.yml, service: chrome}
-    # The app joins this namespace and serves its gateway port here.
-    ports: ["${NULLREADER_PORT:-127.0.0.1:8088}:8088"]
+
+networks:
+  browser:
 
 volumes:
   valkey:

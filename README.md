@@ -51,11 +51,11 @@
 
 Run the commands from the repository root with Docker and Compose.
 
-The bundled deployment runs all seven NullReader roles in one application container. The task coordinator, SQL database, object storage, and two renderers run separately. The distributed deployment runs each NullReader role in its own container for independent scaling.
+The bundled deployment runs all seven NullReader roles in one `nullreader` container, which also publishes the Gateway API port. The task coordinator, SQL database, object storage, and two renderers run separately. The distributed deployment runs each role in its own container and publishes the API port from `gateway`.
 
 ### Use the published image
 
-The `latest` tag supports Linux x86-64 and ARM64. Pin `v0.1.2` for a reproducible deployment. [Docker Hub](https://hub.docker.com/r/nullreader/nullreader/tags)
+The `latest` tag supports Linux x86-64 and ARM64. Pin `v0.1.3` for a reproducible deployment. [Docker Hub](https://hub.docker.com/r/nullreader/nullreader/tags)
 
 ```sh
 NULLREADER_IMAGE=nullreader/nullreader:latest \

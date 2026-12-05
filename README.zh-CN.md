@@ -52,11 +52,11 @@
 
 请在项目根目录下使用 Docker 和 Docker Compose 执行以下命令。
 
-合并模式在一个应用容器里运行 NullReader 的 7 个内部进程。任务协调器、SQL 数据库、对象存储和两个渲染器独立运行。分布式模式为每个内部角色启动独立容器，方便单独扩容。
+合并模式在一个 `nullreader` 容器里运行全部 7 个内部进程，由这个容器发布 Gateway API 端口。任务协调器、SQL 数据库、对象存储和两个渲染器独立运行。分布式模式为每个角色启动独立容器，由 `gateway` 发布 API 端口。
 
 ### 使用已发布的镜像
 
-`latest` 标签支持 Linux x86-64 和 ARM64 架构。如需可复现的部署环境，建议固定使用 `v0.1.2` 版本。
+`latest` 标签支持 Linux x86-64 和 ARM64 架构。如需可复现的部署环境，建议固定使用 `v0.1.3` 版本。
 
 [Docker Hub](https://hub.docker.com/r/nullreader/nullreader/tags)
 

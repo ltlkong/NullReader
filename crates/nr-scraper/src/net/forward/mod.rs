@@ -7,7 +7,7 @@ mod serve;
 mod tests;
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -73,9 +73,16 @@ struct Held {
 type Running = Mutex<HashMap<Upstream, Held>>;
 
 /// The forwarders of one scraper process, one per upstream.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Forwarders {
     running: Arc<Running>,
+    bind: IpAddr,
+}
+
+impl Default for Forwarders {
+    fn default() -> Self {
+        Self::on(Ipv4Addr::LOCALHOST.into())
+    }
 }
 
 impl std::fmt::Debug for Forwarders {
@@ -85,6 +92,13 @@ impl std::fmt::Debug for Forwarders {
 }
 
 impl Forwarders {
+    pub(crate) fn on(bind: IpAddr) -> Self {
+        Self {
+            running: Arc::default(),
+            bind,
+        }
+    }
+
     /// The proxy a browser context is given for the step's seed: `None` to connect directly.
     pub(crate) fn browser_proxy(
         &self,
@@ -126,7 +140,7 @@ impl Forwarders {
             held.holders += 1;
             held.forwarder.clone()
         } else {
-            let forwarder = Arc::new(Forwarder::start(upstream.clone())?);
+            let forwarder = Arc::new(Forwarder::start(self.bind, upstream.clone())?);
             running.insert(
                 upstream.clone(),
                 Held {
@@ -171,8 +185,8 @@ struct Forwarder {
 }
 
 impl Forwarder {
-    fn start(upstream: Upstream) -> std::io::Result<Self> {
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    fn start(bind: IpAddr, upstream: Upstream) -> std::io::Result<Self> {
+        let listener = std::net::TcpListener::bind((bind, 0))?;
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
         let addr = listener.local_addr()?;
@@ -213,7 +227,7 @@ impl std::fmt::Debug for Forwarded {
 }
 
 impl Forwarded {
-    /// The forwarder's address as a browser is given it: `http://127.0.0.1:<port>`.
+    /// The forwarder's URL as a browser is given it.
     pub(crate) fn server(&self) -> String {
         format!("http://{}", self.forwarder.addr)
     }
