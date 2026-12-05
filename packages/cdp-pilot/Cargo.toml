@@ -1,0 +1,35 @@
+[package]
+name = "cdp-pilot"
+description = "Drive a Chromium-family browser over CDP without leaving automation traces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# A package of its own: chromey and general-purpose crates only.
+[dependencies]
+chromey.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+futures.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+http.workspace = true
+# CDP carries bodies (paused responses, fulfilled requests) as base64.
+base64.workspace = true
+# A reply's body, as read from the browser.
+bytes.workspace = true
+# A fresh profile per launched browser, removed after it.
+tempfile.workspace = true
+
+[dev-dependencies]
+# Closing a browser that does not exit: its grace on paused time; a
+# DevTools endpoint stood in for on a loopback port.
+tokio = { workspace = true, features = ["net", "test-util"] }
+tokio-tungstenite.workspace = true

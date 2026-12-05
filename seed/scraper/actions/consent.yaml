@@ -1,0 +1,23 @@
+# Consent banners accepted automatically, one short program per common
+# platform. More programs can be added as another set under
+# worker.seeds.actions; ids must be unique across sets (these use `notice-`).
+
+# Didomi: the SDK host (`#didomi-host`) and the "Agree and close" button.
+- id: notice-didomi
+  on: { check: consent, present: '#didomi-host' }
+  steps:
+    - { type: wait_for, selector: '#didomi-notice-agree-button' }
+    - { type: click, selector: '#didomi-notice-agree-button' }
+# OneTrust: the cookie banner and its Allow All button.
+- id: notice-onetrust
+  on: { check: consent, present: '#onetrust-banner-sdk, #onetrust-consent-sdk' }
+  steps:
+    - { type: wait_for, selector: '#onetrust-accept-btn-handler' }
+    - { type: click, selector: '#onetrust-accept-btn-handler' }
+# Cookiebot: the dialog and its official opt-in buttons (Allow all, or Accept
+# on a simpler banner).
+- id: notice-cookiebot
+  on: { check: consent, present: '#CybotCookiebotDialog' }
+  steps:
+    - { type: wait_for, selector: '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll, #CybotCookiebotDialogBodyButtonAccept' }
+    - { type: click, selector: '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll, #CybotCookiebotDialogBodyButtonAccept' }

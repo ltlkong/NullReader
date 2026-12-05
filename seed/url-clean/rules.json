@@ -1,0 +1,22 @@
+{
+  "providers": {
+    "tracking-parameters": {
+      "urlPattern": ".*",
+      "rules": [
+        "utm_.*",
+        "fbclid",
+        "gclid",
+        "dclid",
+        "gbraid",
+        "wbraid",
+        "msclkid",
+        "mc_cid",
+        "mc_eid",
+        "yclid",
+        "_ga",
+        "_gl",
+        "igshid"
+      ]
+    }
+  }
+}

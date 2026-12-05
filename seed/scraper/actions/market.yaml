@@ -1,0 +1,31 @@
+# Pages that ask the visitor to choose a country or market first (the judge's
+# `choose-market` check), answered with the country the step is for: its task's,
+# the market its request asked for (a background step's, its setter's choice),
+# whatever country its exit is in. `{country}` is its ISO code (DE). A `select`
+# whose value is `{country}` takes the option whose value is the code, else the one
+# whose value or language has it as its region (de-DE); any other `select` the
+# option whose value is its value.
+#
+# A program: `id` (unique across the sets), `on` (what it is for: `check`, `vendor`,
+# `site` (a pattern over the page's address), each it names holding; and
+# `present`, a CSS selector some element of the page matches now) and `steps`,
+# written as a request's actions are (no `wait`). Of the programs on what the judge
+# said, the first whose `present` element the page has runs, once a step; the
+# page is judged again after.
+
+# A form with a choice of countries and a button that sends it.
+- id: market-select-form
+  on: { check: choose-market, present: 'form:has(select):has(button[type=submit], input[type=submit])' }
+  steps:
+    - { type: select, selector: 'form:has(button[type=submit], input[type=submit]) select', value: '{country}' }
+    - { type: click, selector: 'form:has(select) button[type=submit], form:has(select) input[type=submit]' }
+# A choice of countries that goes on by itself once chosen.
+- id: market-select
+  on: { check: choose-market, present: select }
+  steps:
+    - { type: select, selector: select, value: '{country}' }
+# Links to the site of each country, told by their language and region.
+- id: market-link
+  on: { check: choose-market, present: 'a[hreflang]' }
+  steps:
+    - { type: click, selector: 'a[hreflang$="-{country}" i], a[hreflang="{country}" i]' }

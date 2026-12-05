@@ -1,0 +1,11 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Floated columns</title>
+<style>.right{float:right;width:200px}.left{float:left}.end{clear:both}.wide{width:50%}</style>
+</head>
+<body><main>
+<section id="row"><div class="right"><p>Right column drawn last.</p></div><div class="left"><p>Left column drawn first.</p></div><div><p>Middle column drawn second.</p></div><div class="end"><p>Below the row.</p></div></section>
+<section id="words"><div class="right"><p>Right box before the words.</p></div>Words standing between the floats.<div class="left"><p>Left box after the words.</p></div></section>
+<section id="infobox"><div class="right"><p>Infobox beside the article.</p></div><p>Article paragraph flowing around it.</p></section>
+<section id="rtl" dir="rtl"><div class="right"><p>RTL first in source.</p></div><div class="left"><p>RTL second in source.</p></div></section>
+<p><img src="https://local.test/wide-photo.jpg" width="20" height="20" class="wide" style="height:auto"> Photo set wide by its rules.</p>
+<p><img src="https://local.test/icon-by-style.png" style="width:20px;height:20px"> Icon set small by its rules.</p>
+</main></body></html>

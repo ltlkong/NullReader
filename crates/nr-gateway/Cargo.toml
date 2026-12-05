@@ -1,0 +1,39 @@
+[package]
+name = "nr-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The configuration, the machine, the HTTP server's conventions and the
+# telemetry (`server`); the public API's types its documents describe
+# (`openapi`).
+nr-shared = { workspace = true, features = ["openapi"] }
+tokio = { workspace = true, features = ["full"] }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+# The task id its documents describe (`routes/tasks.rs`).
+uuid.workspace = true
+axum.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
+utoipa-scalar.workspace = true
+tower = { workspace = true, features = ["limit", "load-shed"] }
+# Each request sent on to its service and the answer read back
+# (`services/forward`), bodies streamed both ways; a body's bytes counted as
+# they pass.
+reqwest.workspace = true
+futures.workspace = true
+tokio-util.workspace = true
+rmcp = { version = "3.12.1", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true, features = ["util"] }

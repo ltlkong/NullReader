@@ -1,0 +1,20 @@
+[package]
+name = "load-pace"
+description = "A process's capacity for work moved by its measured load: how late its work runs, the memory free to it and its container's CPU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-metrics.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }

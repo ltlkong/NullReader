@@ -1,0 +1,26 @@
+# Clippy's settings for a scraper's crate: the root clippy.toml's (clippy
+# reads the nearest file alone, so this repeats them, but for `redis`, which
+# no scraper's manifest names) and the scrapers' own rule.
+
+# A test may unwrap and print.
+allow-unwrap-in-tests = true
+allow-print-in-tests = true
+
+# Names the docs write as words, not code.
+doc-valid-idents = [
+    "AngularJS", "BoringSSL", "ClearURLs", "ClientHello", "CommonMark",
+    "DevTools", "DOMContentLoaded", "EasyList", "EasyPrivacy", "MathML", "OpenAPI",
+    "PyPI", "RDFa", "SimHash", "XPath", "..",
+]
+
+# No fixed waits: readiness is told by what is measured about the page, and
+# a deadline only bounds it. A wait for anything else says why where it is,
+# with `#[expect(clippy::disallowed_methods, reason = "...")]`; tests run on
+# simulated time.
+disallowed-methods = [
+    { path = "tokio::time::sleep", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
+    { path = "tokio::time::sleep_until", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
+    { path = "tokio::time::interval", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
+    { path = "tokio::time::interval_at", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
+    { path = "std::thread::sleep", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
+]

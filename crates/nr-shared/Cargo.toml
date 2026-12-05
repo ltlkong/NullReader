@@ -1,0 +1,90 @@
+[package]
+name = "nr-shared"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The public API's model, which a client takes without the default feature.
+serde.workspace = true
+uuid.workspace = true
+url.workspace = true
+# A proxy seed's url checked as a connection reads it (`ProxySeed::validate`).
+reqwest.workspace = true
+# The gateway client's (`api::client`) answers read and its errors.
+serde_json.workspace = true
+thiserror.workspace = true
+arc-swap = { workspace = true, optional = true }
+fastrand.workspace = true
+utoipa = { workspace = true, optional = true }
+# The services' own, behind `server`.
+tokio = { workspace = true, optional = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
+moka = { workspace = true, optional = true }
+# The machine read and the capacities moved by the process's load
+# (`machine`).
+load-pace = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+serde-saphyr = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
+# A site's registrable domain (`site::registrable`), by the public suffix list.
+psl = { workspace = true, optional = true }
+dashmap = { workspace = true, optional = true }
+redis = { version = "1", optional = true, features = ["tokio-comp", "connection-manager", "script"] }
+axum = { workspace = true, optional = true }
+# The services' HTTP layer (`http`): request ids, tracing, panic containment.
+tower-http = { workspace = true, optional = true, features = ["request-id"] }
+urlnorm = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+# A site's templates as made and merged (`templates`).
+url-templates = { workspace = true, optional = true }
+# The ids of a site's templates (`templates`).
+xxhash-rust = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+
+[features]
+default = ["server"]
+# Everything but the public API's model (`api` and what it answers with):
+# the stores and Valkey, task management, configuration, telemetry, the
+# services' clients and the producers' contract. An API client takes the
+# crate without it.
+server = [
+    "dep:tokio", "dep:arc-swap", "dep:moka", "dep:load-pace", "dep:futures", "dep:bytes",
+    "dep:serde-saphyr", "dep:tracing", "dep:tokio-util",
+    "dep:tracing-subscriber", "dep:regex", "dep:percent-encoding", "dep:psl", "dep:dashmap",
+    "dep:redis", "dep:axum", "dep:urlnorm", "dep:async-trait", "dep:url-templates", "dep:xxhash-rust",
+    "dep:chrono", "dep:http", "dep:clap", "dep:tower-http",
+]
+# Schema derives for the types that are part of the gateway's public API.
+openapi = ["dep:utoipa"]
+# The tasks' records in Postgres (`nr_shared::records`): for the services
+# that speak to Postgres (planner, worker).
+postgres = ["server", "dep:sqlx"]
+# What the services' tests against a Valkey of their own do with it
+# (`valkey::Kv`: count a handle's traffic, clear and read keys).
+testing = ["server"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+# The services' own errors, which the timetable's runs fail with
+# (`sched::Failed::of`).
+anyhow.workspace = true
+nr-testing.workspace = true
+sqlx.workspace = true
+
+# A binary of its own: it sets a counting global allocator.
+[[test]]
+name = "held_weight"
+path = "tests/unit/held_weight.rs"

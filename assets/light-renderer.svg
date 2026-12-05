@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 558" width="1160" height="558" role="img" aria-labelledby="title desc">
+  <title id="title">Lightweight rendering topology</title>
+  <desc id="desc">The light scraper fetches the initial HTML through its HTTP session. When rendering is needed, it drives a separate renderer container over CDP. Navigation and resource requests use a relay hosted by the scraper. The relay serves the already fetched document and forwards allowed subresource requests through the same HTTP session. The renderer returns the rendered DOM over CDP.</desc>
+  <defs>
+    <path id="head" d="M-8 -5L0 0L-8 5Z"/>
+    <style>
+      text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: #14253e; }
+      .title { font-size: 36px; font-weight: 740; }
+      .node { font-size: 22px; font-weight: 720; }
+      .label { font-size: 16px; font-weight: 650; }
+      .body { font-size: 17px; fill: #38536e; }
+      .service { fill: #fff; stroke: #b4c7e2; stroke-width: 1.5; }
+      .line { fill: none; stroke-width: 2.8; stroke-linejoin: round; }
+      .cdp { stroke: #7045ab; stroke-dasharray: 7 5; }
+      .http { stroke: #225cc0; }
+      .local { stroke: #267460; }
+      .cdp-fill { fill: #7045ab; }
+      .http-fill { fill: #225cc0; }
+      .local-fill { fill: #267460; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1158" height="556" rx="26" fill="#f8faff" stroke="#c9d7ea"/>
+  <text x="44" y="56" class="title">Lightweight rendering topology</text>
+  <text x="44" y="89" class="body">Separate renderer, shared HTTP session for page requests</text>
+
+  <rect x="43" y="112" width="618" height="348" rx="18" fill="#edf4ff" stroke="#becfec"/>
+  <text x="65" y="144" class="label">LIGHT SCRAPER CONTAINER</text>
+  <rect x="65" y="166" width="248" height="100" rx="12" class="service"/>
+  <text x="83" y="200" class="node">Light engine</text>
+  <text x="83" y="227" class="body">Judge the fetched page</text>
+  <text x="83" y="248" class="body">Drive rendering when needed</text>
+
+  <rect x="65" y="325" width="248" height="105" rx="12" class="service"/>
+  <text x="83" y="359" class="node">HTTP session</text>
+  <text x="83" y="386" class="body">Fetch the initial document</text>
+  <text x="83" y="409" class="body">Send forwarded requests</text>
+
+  <rect x="397" y="325" width="241" height="105" rx="12" class="service"/>
+  <text x="415" y="359" class="node">Per-render relay</text>
+  <text x="415" y="386" class="body">Serve the captured HTML</text>
+  <text x="415" y="409" class="body">Forward allowed resources</text>
+
+  <rect x="779" y="166" width="337" height="245" rx="18" fill="#f1ecfa" stroke="#c7b6e7"/>
+  <text x="802" y="200" class="label">RENDERER CONTAINER</text>
+  <text x="802" y="260" class="node">Lightweight renderer</text>
+  <text x="802" y="290" class="body">Run JavaScript in a browser context</text>
+  <text x="802" y="314" class="body">Route page requests to the relay</text>
+  <text x="802" y="339" class="body">Expose the rendered DOM over CDP</text>
+
+  <path d="M316 226H773" class="line cdp"/>
+  <use href="#head" x="773" y="226" class="cdp-fill"/>
+  <use href="#head" transform="translate(316 226) rotate(180)" class="cdp-fill"/>
+  <text x="406" y="213" class="label cdp-fill">CDP control and DOM capture</text>
+
+  <path d="M189 325V272" class="line local"/>
+  <use href="#head" transform="translate(189 272) rotate(-90)" class="local-fill"/>
+  <text x="69" y="301" class="label local-fill">Fetched page</text>
+
+  <path d="M313 247H350V298H517V319" class="line local"/>
+  <use href="#head" transform="translate(517 319) rotate(90)" class="local-fill"/>
+  <text x="375" y="286" class="label local-fill">Reuse captured HTML</text>
+
+  <path d="M779 384H644" class="line http"/>
+  <use href="#head" transform="translate(644 384) rotate(180)" class="http-fill"/>
+  <text x="661" y="373" class="label http-fill">Page requests</text>
+
+  <path d="M397 379H319" class="line local"/>
+  <use href="#head" transform="translate(319 379) rotate(180)" class="local-fill"/>
+
+  <rect x="779" y="468" width="337" height="65" rx="13" fill="#edf5f1" stroke="#adcfc4"/>
+  <text x="802" y="507" class="node">Target website</text>
+  <path d="M189 430V500H773" class="line http"/>
+  <use href="#head" x="773" y="500" class="http-fill"/>
+  <text x="326" y="487" class="label http-fill">Initial document and forwarded requests</text>
+</svg>

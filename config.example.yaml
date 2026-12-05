@@ -1,0 +1,156 @@
+# nullreader configuration. Every service reads this one file
+# (default ./config.yaml, or the path given as the first argument).
+# Active lines are required. Commented lines are optional and show the default.
+# Check a file with `<binary> --check-config FILE`. Log level: RUST_LOG (default info).
+# The credentials below are for a local development stack, not real secrets.
+
+# ---- shared ------------------------------------------------------------------
+
+# Postgres URL. Required by the planner and the worker.
+postgres_url: postgres://nullreader:nullreader@127.0.0.1:5432/nullreader
+# Valkey (Redis) URL.
+# valkey_url: redis://127.0.0.1:6379
+# Planner address, used by the gateway.
+# planner_url: http://127.0.0.1:8090
+# Worker address, used by the other services.
+# worker_url: http://127.0.0.1:8092
+# Log format: text or json.
+# log_format: text
+
+# How many days finished tasks and their files are kept.
+# results:
+#   keep_days: 7
+
+# ---- gateway (public API) ----------------------------------------------------
+
+# gateway:
+#   # Listen address.
+#   addr: 0.0.0.0:8088
+#   # Max wait for a forwarded request, in ms (must be more than 3602000).
+#   forward_timeout_ms: 3605000
+
+# ---- planner -----------------------------------------------------------------
+
+planner:
+  # Scrapers that serve requests, lightest first. Default: empty (nothing is served).
+  ladder: [wreqlightpanda, chrome]
+  # Formats used by crawl, map and search to read their pages. Required.
+  formats:
+    links: links
+    sitemap: sitemap
+    selected: selected
+  # Scraper used for robots.txt and sitemap files. Required.
+  files_kind: wreqonly
+  # Listen address.
+  # addr: 0.0.0.0:8090
+  # Allow private and loopback target hosts (local development only).
+  # allow_private_hosts: false
+  # Time limit per task type, in ms (each 1000 to 3600000).
+  # deadline_ms:
+  #   scrape: 30000
+  #   crawl: 1800000
+  #   map: 1800000
+  #   search: 120000
+  # Formats for a request that names none. Default: none, so requests must name them.
+  # default_formats: []
+  # Country for a request that names none (ISO 3166-1 alpha-2).
+  # default_country: US
+  # Share of this process's memory the planner may use for caches.
+  # memory_share: 0.125
+
+# ---- proxies -----------------------------------------------------------------
+
+# proxies:
+#   # Uses of one proxy per site per second before other proxies go first.
+#   site_limit: 2
+#   # Steps running through one proxy at once before other proxies go first.
+#   seed_limit: 8
+#   # Let requests go out directly from this machine (no proxy).
+#   use_local: true
+
+# ---- worker ------------------------------------------------------------------
+
+worker:
+  # Seed data loaded into Valkey on first start. A service with no sets does not start.
+  seeds:
+    judge:
+      - { name: base, dir: ./seed/scraper/judge }
+    actions:
+      - { name: base, dir: ./seed/scraper/actions }
+    planner:
+      - { name: base, dir: ./seed/planner }
+    url-clean:
+      - { name: base, dir: ./seed/url-clean }
+    parser:
+      - { name: base, dir: ./seed/parser }
+  stores:
+    # S3 stores for results. Required: at least one.
+    local:
+      - id: local-a
+        # S3 endpoint. Leave out for AWS S3.
+        endpoint: http://127.0.0.1:9000
+        bucket: nullreader
+        access_key: nullreader
+        secret_key: nullreader-secret
+        # region: us-east-1
+    # A second S3 store results are copied to.
+    # remote:
+    #   id: remote
+    #   endpoint: http://127.0.0.1:9100
+    #   bucket: nullreader
+    #   access_key: nullreader
+    #   secret_key: nullreader-secret
+    #   region: us-east-1
+  # Listen address.
+  # addr: 0.0.0.0:8092
+  # URL used to check proxies; must answer JSON with ip, country, timezone and loc.
+  # proxy_check_url: https://ipinfo.io/json
+  # Proxy list loaded on first start (see seed/proxies.example.yaml).
+  # proxies_file: ./seed/proxies.yaml
+  # Ad and tracker filter lists (EasyList format), downloaded daily.
+  # block_lists:
+  #   - https://raw.githubusercontent.com/ghostery/adblocker/master/packages/adblocker/assets/easylist/easylist.txt
+  #   - https://raw.githubusercontent.com/ghostery/adblocker/master/packages/adblocker/assets/easylist/easyprivacy.txt
+  #   - https://raw.githubusercontent.com/ghostery/adblocker/master/packages/adblocker/assets/peter-lowe/serverlist.txt
+  #   - https://ublockorigin.github.io/uAssets/thirdparties/easylist-chat.txt
+  # Filter lists whose hidden elements (cookie banners and the like) are left out of results.
+  # notice_lists:
+  #   - https://ublockorigin.github.io/uAssets/thirdparties/easylist-cookies.txt
+  #   - https://ublockorigin.github.io/uAssets/thirdparties/easylist-newsletters.txt
+  #   - https://ublockorigin.github.io/uAssets/thirdparties/easylist-notifications.txt
+  #   - https://ublockorigin.github.io/uAssets/thirdparties/easylist-chat.txt
+
+# ---- scrapers ----------------------------------------------------------------
+
+# scraper:
+#   # Share of this process's memory a scraper may use for caches.
+#   memory_share: 0.0625
+
+# Chrome scraper. Required by it: set exactly one of cdp_url or executable.
+chrome:
+  # A running browser's DevTools address.
+  cdp_url: http://127.0.0.1:9223
+  # Or a browser to launch.
+  # executable: /opt/google/chrome/chrome
+  # Program that starts the launched browser. Default: the executable itself.
+  # launcher: /usr/local/bin/run-browser
+  # Run without a window.
+  # headless: true
+  # Pass --no-sandbox (only where the sandbox cannot run).
+  # no_sandbox: false
+  # Window size, WIDTHxHEIGHT.
+  # window: 1366x768
+
+# Lightpanda renderer for the wreqlightpanda scraper. Without it, pages are not rendered.
+# lightpanda:
+#   # DevTools address.
+#   cdp_url: ws://127.0.0.1:9222/
+
+# Relay for rendered pages. Required when a renderer is set.
+# light:
+#   relay:
+#     # This scraper's address as the renderer reaches it.
+#     host: 127.0.0.1
+#     # CA certificate and key used to sign HTTPS traffic; the renderer trusts ca_cert.
+#     ca_cert: /etc/nullreader/relay-ca/ca.pem
+#     ca_key: /etc/nullreader/relay-ca/ca.key

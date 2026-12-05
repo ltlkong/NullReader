@@ -1,0 +1,111 @@
+[package]
+name = "nr-scraper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nr-shared.workspace = true
+html-encoding.workspace = true
+# A delivered page's template, filed among its site's templates
+# (`runtime/services/templates`): the page parsed by `html-markdown`, and
+# its template made of its address and the tag paths of what it shows.
+url-templates.workspace = true
+html-markdown.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+futures.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+arc-swap.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+# The cache of loaded session bundles (`session::pool::BundleCache`).
+moka.workspace = true
+http.workspace = true
+url.workspace = true
+# The judge's patterns (`judge`), and a program's `on.site`, a pattern over
+# the page's address (`actions`).
+regex.workspace = true
+# The interception's request rules (`judge`), named only in
+# `judge/requests/intercept/adapt.rs`.
+adblock.workspace = true
+lol_html.workspace = true
+fastrand.workspace = true
+# Every kind of request (`judge::RequestKind`), which the request policy
+# asks of (`engine/requests`).
+strum.workspace = true
+# A reply's `Content-Type`: its essence and its charset (`content`, the
+# judge's reply, the resource store's rules).
+mime.workspace = true
+# The judge's tree layer's packages, named only in `judge/tree/adapt`.
+# `atomic`: a parsed document moves between threads. A program's
+# `on.present` is checked to be a CSS selector when its set is read
+# (`actions`).
+scraper = { workspace = true, features = ["atomic"] }
+parsec-xpath.workspace = true
+htmlize.workspace = true
+chrono.workspace = true
+xxhash-rust.workspace = true
+# The session bundle's format (`interfaces/bundle/format.rs`): zstd-compressed
+# JSON. With `flate2` and `brotli`, a page's request body decoded as its
+# `Content-Encoding` says (`engine/requests/encoding.rs`).
+zstd.workspace = true
+flate2.workspace = true
+brotli.workspace = true
+# The light engine's relay proxy (`net/relay`).
+http-mitm-proxy.workspace = true
+rcgen.workspace = true
+# The wire-capture endpoint (`net/capture`) the heavy engine measures its
+# browser with.
+tokio-rustls.workspace = true
+loona-hpack.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+# The browser's proxy forwarder (`net/forward`) sends its upstream's credentials
+# as Basic auth.
+base64.workspace = true
+# The resource store of scripts, style sheets and fonts
+# (`engine/requests/resources`): the cache rules (named only in
+# `resources/cache.rs`), each body's SHA-256, and the id of each context that
+# brings one.
+http-cache-semantics.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+# CDP (`engine/cdp`): the browser and the renderer, their contexts, pages,
+# isolated world, input and paused requests; how a browser is launched
+# (`interfaces/tool/settings.rs`, `cdp_pilot::LaunchSettings`).
+cdp-pilot.workspace = true
+# The heavy screenshot's frames laid into the page's picture
+# (`engine/cdp/shot/compose.rs`).
+image.workspace = true
+# What a step's reply is when its type does not say (`content`, named only
+# in `content/adapt.rs`): its magic bytes, else whether it is text.
+infer.workspace = true
+content_inspector.workspace = true
+
+[dev-dependencies]
+nr-testing.workspace = true
+# Paused, manually advanced time in tests (no real waiting); a test that
+# drives a page from threads of its own.
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+# A real HTTP client driving the relay proxy, over plain HTTP and CONNECT + TLS.
+reqwest.workspace = true
+tempfile.workspace = true
+# A mock worker the session bundles are stored to in their tests.
+axum.workspace = true
+
+# A binary of its own: it sets a counting global allocator.
+[[test]]
+name = "bundle_weight"
+path = "tests/unit/bundle_weight.rs"

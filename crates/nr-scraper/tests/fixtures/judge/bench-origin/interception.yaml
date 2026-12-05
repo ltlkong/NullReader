@@ -1,0 +1,19 @@
+# The judge's seed set of the development stack alone: what the interception keeps the bench
+# origin's pages from sending. Only the development configs list it (`worker.seeds.judge`, after
+# the product's sets); a set may hold one file of the judge's seed (see
+# seed/scraper/judge/interception.yaml for what `block` holds).
+block:
+  # The bench origin's second site (nr-bench-frame, a host only the development network has): its
+  # listed script, which /nr-shell/listed.html on nr-bench-origin loads beside the same script from
+  # its own site, shows both engines' blocking at work.
+  - id: bench-fixture-listed-script
+    rule: '||nr-bench-frame/nr-shell/listed/$script'
+    why: "The bench origin's listed script from another site: the evidence that a page is kept from sending what a rule names."
+
+  # The video segment /nr-shell/media.html asks for by XHR, named as media: it fails whatever its
+  # type, a data request too, and is never requested; its page's player placeholder, #player, is
+  # what it leaves, which no engine's readiness waits for.
+  - id: bench-fixture-media-segment
+    media: '||nr-bench-origin/nr-shell/media/videoplayback$xhr,media'
+    why: "The bench origin's video segment, fetched as data: the evidence that a media item fails it and that its page is not held by what it leaves."
+    leaves: '#player'

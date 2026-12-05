@@ -1,0 +1,71 @@
+# Which of a live page's requests are its activity: what it still loads (counted by nr_scraper::judge's
+# `Activity` as the engine that runs the page tells it each request; `own_data_refused` in the
+# rules), and the bounds of when the page is ready (`ready`, the statement nr_scraper::judge's `ready`
+# makes). Counted: its scripts and its data requests (XHR, fetch). Not counted: one with no host (a `blob:` or `data:` address: no network),
+# prefetches, data requests for an image (what a request is for, prefetches and images among
+# them, is nr_scraper::judge's `RequestKind`), a script the document already got, a heartbeat,
+# and the data requests of a place whose requests ended
+# `no_content_strikes` readings running with no new content after them, none of them on its
+# way at each (until one brings some), for the page's own site as for others: from then on
+# those on their way too. Every reading of the page strikes or forgives each place whose
+# requests ended since, whatever else is on its way, by its new content, a renderer's page as a
+# browser's (each change of a renderer's DOM is a reading, and an end of its activity has it
+# read at its next idle moment; a change that brings no content forgives none). In a renderer, a script
+# that came is still on its way while an element of the page's for it has not run it (fired
+# `load` or `error`), as a request sent when it came. A page's own site is its registrable
+# domain (the public suffix list's).
+
+# The same place asked `beats` times, every gap at least `least_gap_ms` and the longest gap
+# less than `jitter` of itself longer than the shortest: a keep-alive or a poll.
+heartbeat:
+  beats: 3
+  least_gap_ms: 250
+  jitter: 0.25
+no_content_strikes: 3
+# A data request asks for a list's next part when it goes where the page was served data
+# already (method, origin and path) and carries a value of at least this many characters (a
+# cursor; a count, a flag or a language is shorter) that none of those requests carried and
+# one of their replies gave. A renderer that lays nothing out has every list's end in view, so
+# each part would ask for the next and the page would never rest: such a request is held
+# unanswered, and the page is taken with its lists' first parts.
+list_cursor_characters: 8
+# The values a request carries are its address's, and those its body (JSON, at any depth, else
+# a form) carries under these names alone: one address answers a page's every GraphQL
+# operation, whose variables name what earlier answers gave, so no other value of a body is a
+# cursor by its length. YouTube asks for a list's next part by a `continuation` in a POST's
+# JSON body (`youtubei/v1/next`).
+list_cursor_fields: [continuation]
+# The statuses with which a site refuses one of the page's own data requests (a status or
+# [first, last]); a reset is one too.
+refused: [401, 403, [429, 499]]
+# A request is a prefetch by its headers alone, whatever its tool named it (a document stays
+# one): a header whose value holds the word, in any case (`says`: a browser's own, Sec-Purpose
+# and the older Purpose), or one sent at all (`carries`: an app router's own, Next.js's).
+# Header names in lower case.
+prefetch:
+  says: { sec-purpose: prefetch, purpose: prefetch }
+  carries: [next-router-prefetch]
+# When a live page is ready (nr_scraper::judge's `ready`, where the whole statement is). A request of its
+# activity holds it while younger than the time its document took to come (`document_ms`: the
+# page's requests go the same way), at least `quiet_ms` and at most `request_given_most_ms`;
+# its main thread's busy spell while shorter than `quiet_ms` (one busy longer never idles, and
+# counts as idle: a page to be read at its next idle moment is read as it is once its thread went
+# that long with none), and a page showing fewer than `content_characters` characters of content
+# while its last work is younger; its main thread is idle only `after_work_ms` after its last
+# work (its parse, a long frame of its scripts, an end of a request of its activity: a request
+# that is none of its activity is no work, however many it sends). A page whose main frame
+# commits more documents in one step than a request is redirected at most (nr_scraper::judge's
+# MOST_REDIRECTS, Chrome's own limit) is navigating in a loop: it is given up at once
+# (`kept-navigating`), never delivered. Each document the page commits has at most `most_ms`
+# to become ready, from its commit (a document fetched before the page was opened, once from
+# the first commit), what is done on it meanwhile included (a challenge
+# clearing by itself, a solver unit, the walk); one still loading then fails its step. That and
+# the step's deadline are the only bounds. The values below leave room for a
+# slow exit's document (around 5.1 s) and for a challenge or walk inside
+# `most_ms`, while a short busy spell is not treated as work.
+ready:
+  quiet_ms: 2000
+  request_given_most_ms: 6000
+  after_work_ms: 100
+  content_characters: 100
+  most_ms: 20000

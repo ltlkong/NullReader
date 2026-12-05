@@ -1,0 +1,34 @@
+[package]
+name = "nr-scraper-chrome"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nr-shared.workspace = true
+# The standard engines, and the `chrome` section's browser settings
+# (`interfaces::tool::BrowserSettings`).
+nr-scraper.workspace = true
+# The switches stock Chrome is launched with (`cdp_pilot::Build`).
+cdp-pilot.workspace = true
+tokio = { workspace = true, features = ["full"] }
+anyhow.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+# The live smoke test builds steps, reads documents by hand and serves its
+# own fixture.
+axum.workspace = true
+# A page setup of the test's own (every new page shows one time zone).
+async-trait.workspace = true
+# Judges by the shipped seed, acts by the shipped programs, and the resource
+# store in memory (the live smoke test of the store).
+nr-testing.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tokio-util.workspace = true

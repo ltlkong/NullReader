@@ -1,0 +1,7 @@
+# One compiler for every manifest in the repository (rustup reads this file
+# from any folder below it). Each manifest names it as its `rust-version`;
+# move them together.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

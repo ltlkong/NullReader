@@ -1,0 +1,12 @@
+User-agent: *
+Disallow: /cart
+Sitemap: https://shop.test/sitemap/index.xml
+# Sitemap: https://shop.test/commented.xml
+sitemap: /news-sitemap.xml
+SITEMAP: https://cdn.shop.test/products.xml.gz
+Sitemap: ftp://shop.test/files.xml
+Sitemap: https://shop.test/sitemap/index.xml
+
+User-agent: Googlebot
+Disallow: /private
+Sitemap:https://shop.test/after-a-group.xml

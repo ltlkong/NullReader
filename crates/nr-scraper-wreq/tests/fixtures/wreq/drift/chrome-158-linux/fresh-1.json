@@ -1,0 +1,263 @@
+{
+ "peet": {
+  "http_version": "h2",
+  "method": "GET",
+  "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+  "tls": {
+   "ciphers": [
+    "TLS_GREASE (0xDADA)",
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+    "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+    "TLS_RSA_WITH_AES_128_GCM_SHA256",
+    "TLS_RSA_WITH_AES_256_GCM_SHA384",
+    "TLS_RSA_WITH_AES_128_CBC_SHA",
+    "TLS_RSA_WITH_AES_256_CBC_SHA"
+   ],
+   "extensions": [
+    {
+     "name": "TLS_GREASE (0xbaba)"
+    },
+    {
+     "name": "session_ticket (35)",
+     "data": ""
+    },
+    {
+     "name": "extended_master_secret (23)",
+     "master_secret_data": "",
+     "extended_master_secret_data": ""
+    },
+    {
+     "name": "supported_groups (10)",
+     "supported_groups": [
+      "TLS_GREASE (0x3a3a)",
+      "X25519MLKEM768 (4588)",
+      "X25519 (29)",
+      "P-256 (23)",
+      "P-384 (24)"
+     ]
+    },
+    {
+     "name": "signed_certificate_timestamp (18)"
+    },
+    {
+     "name": "extensionEncryptedClientHello (boringssl) (65037)",
+     "data": "00000100011500202fa36c39ba7a8ea388e9d89eaf13fa7ae90393aaab61dc4c067ddf7c53bb28520090004ecd40d3b3671f5176d38f1b75ca1f816391d40299404fadabfab834cd16f4389ba864f44129d44ae7684d4acd8dfcf20d476ecf42a6e4b14344a2fb43259c362ce3777f4e0dff8cb18f8c269eccd3c74317bf8340930bf783b0fc9b9c3122df5722793d820579bc16de8dccf7d31d4e87ad0a76eb6ea48f9996a381ffcaef5751bb2e05dce9dab24101ebb5104d7e"
+    },
+    {
+     "name": "ec_point_formats (11)",
+     "elliptic_curves_point_formats": [
+      "0x00"
+     ]
+    },
+    {
+     "name": "Unknown extension 51764",
+     "data": "00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d679090804d679090a04d679090b04d679090c04d679090d04d679090f"
+    },
+    {
+     "name": "server_name (0)",
+     "server_name": "tls.peet.ws"
+    },
+    {
+     "name": "signature_algorithms (13)",
+     "signature_algorithms": [
+      "0xdada",
+      "0x904",
+      "0x905",
+      "0x906",
+      "ecdsa_secp256r1_sha256",
+      "rsa_pss_rsae_sha256",
+      "rsa_pkcs1_sha256",
+      "ecdsa_secp384r1_sha384",
+      "rsa_pss_rsae_sha384",
+      "rsa_pkcs1_sha384",
+      "rsa_pss_rsae_sha512",
+      "rsa_pkcs1_sha512"
+     ]
+    },
+    {
+     "name": "compress_certificate (27)",
+     "algorithms": [
+      "brotli (2)"
+     ]
+    },
+    {
+     "name": "extensionRenegotiationInfo (boringssl) (65281)",
+     "data": "00"
+    },
+    {
+     "name": "psk_key_exchange_modes (45)",
+     "PSK_Key_Exchange_Mode": "PSK with (EC)DHE key establishment (psk_dhe_ke) (1)"
+    },
+    {
+     "name": "key_share (51)",
+     "shared_keys": [
+      {
+       "TLS_GREASE (0x3a3a)": "00"
+      },
+      {
+       "X25519MLKEM768 (4588)": "ee19620ed13a6c60651dd72c6c01ae30d7c8e325a965b2436ad182b9d11e2f8bb28df761f3667cc840b2cb01cf8d47aeb356c599a8237403912e71a28cf21c1d0bc8de16a83a0649090169291a3933d656d7c612e9c9cb6764a05617757692cc107ac6a111bbf4f18b07740c021024ab613ba2d35fbea8892a7ab38884c62cb52b13929999c5060d672fcc51744a3c364ed01e5f46c41189283fbc746c911d17a848607983a25020eb9c5e62651c297963bc8627363987cf6b3c03da43975b3dd0b6610f76450bd96a5db89f93c9c29639ae555c49e2b7002d7422b8d3ac5b943851573af9010d6289487f563276ab2b04069b0f795b5b342975156fb8fa21add25f51c41372589a67cb729a23a90ea27057c19aeaa18c46fa58908784859aa88c9689c00c22ece69bbdac51ad9ca87d293847354e2fe9c84e5c26fe7a943284b81d8c6659069a65f50591da1f2e6290178a12e5cbb86672b680785c60f8336cc92aee6642734b3ad757533f7594b7b6ba40f2a679536f51db63263240a327347cd10c3705c744b52ccd696b2f06a64f338dd7364591ba1dd1c2732fc86ab9d37d6b38190c51804c663449592406bc4eb4277a2b2b146e686b99d8983b7aa5d288416421501d5951c7263ce23317a8d514dd668a48b7c02a2549c4ec41d9b06b9a271eb1f8c1a949548dcc6055d2cb25e07c6bec8a55550882ecc658f1873ff1b86d01bec3ac4d4549213393caced7a9edd418fcd1a47b0a100e435d7de82bb1acae0b1435df40045cb6b93493ac872881f8d04ad8815ace372a3dcb5994d8612d29bcf8ec5aeaab4bea1a8dba6ab31b7067cfa05e83acaf6d7567102684d711b8fbe9b8ae64c1b988be0cd31e6456a8b2664f8b62c9c3144275d2530a6718a8fa74f597800df74e6a60a9c1a2207df98850959580dbae9e2a9c76b64f79330cccc0075b4c9a2c08b2ea5b0bca8948ee79a827d56ae8c58d93d32e5c3986a2d745727552e680be13d03339908802b997b8203942a188bae4a22252c90f4775614907fd436e4208866d3549f5b9b3eb32bb0aa3a854f236ad9a1430a00d7c3b0d4c0258984cae99756d8ca0c6f026c5abe20e7d51b17c2925603550ae5463bfa8374967248e3923a46a4eeae2ad97e5a14dd1a421674414a2562bcb1593804f0de23931862b3ff9630e4610a38ca390770ebe828e771c1d89d0a4ff3ac92e7bb6af8431a1143e7a3aa3cafbae85372bc5e29e1455215cd514981872da3563db2258a0c81c1108b5033a546a6c2af188661b4c9584e243f055c59b8a67677ab4b2b5addd65a2bb17bec1a2953244102a0479638ba010195562f46b06b56d65280ed7250d9aa92b7529b120d95e39a9c24cc9bc39d30fcb85b350501e6517718c6b42389046b3f84319fa4a9c7389d36483cc8b62acd1155da8284c726578233e0fa247eeac47d43847fddb88b010402eba7ef0b6b7965bc7091755e3e1ac8877364eb1224976112e730960db69399b91914590f4fc51942bafcf5a74089308718774f22bb232395957c6b70df9cb983aa1a024bd8eb713a821418c3406d4db0bd4769af6f861bda89c07467b9d2b0d6f82509fe456711b44525ca0f492700ac69cfa3f89a667a2057cd144de1426132d36d513006e8088c6487e2aadde118f4202a4304c4fffc66cd4858a511023773ff75f376a89e17da66c32c616ce79113033"
+      },
+      {
+       "X25519 (29)": "d69540c122d29f52580af322f31b057550884d28f8c88f5258733e615407747b"
+      }
+     ]
+    },
+    {
+     "name": "supported_versions (43)",
+     "versions": [
+      "TLS_GREASE (0x2a2a)",
+      "TLS 1.3",
+      "TLS 1.2"
+     ]
+    },
+    {
+     "name": "application_settings (17613)",
+     "protocols": [
+      "h2"
+     ]
+    },
+    {
+     "name": "application_layer_protocol_negotiation (16)",
+     "protocols": [
+      "h2",
+      "http/1.1"
+     ]
+    },
+    {
+     "name": "status_request (5)",
+     "status_request": {
+      "certificate_status_type": "OSCP (1)",
+      "responder_id_list_length": 0,
+      "request_extensions_length": 0
+     }
+    },
+    {
+     "name": "TLS_GREASE (0xaaaa)"
+    }
+   ],
+   "tls_version_record": "771",
+   "tls_version_negotiated": "772",
+   "ja3": "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,35-23-10-18-65037-11-51764-0-13-27-65281-45-51-43-17613-16-5,4588-29-23-24,0",
+   "ja3_hash": "fedc9533fa24ae6a89df3b744b2b3e9f",
+   "ja4": "t13d1517h2_8daaf6152771_cb7bf5808d99",
+   "ja4_r": "t13d1517h2_002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0017,001b,0023,002b,002d,0033,44cd,ca34,fe0d,ff01_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601",
+   "peetprint": "GREASE-772-771|2-1.1|GREASE-4588-29-23-24|GREASE-2308-2309-2310-1027-2052-1025-1283-2053-1281-2054-1537|1|2|GREASE-4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53|0-10-11-13-16-17613-18-23-27-35-43-45-5-51-51764-65037-65281-GREASE-GREASE",
+   "peetprint_hash": "fc97c1cdfb1409c9a9326c1b726d1dee",
+   "client_random": "624f3cbeefa0697fe57e58ec234ad3f4b2d30edad25ed4686cb1d54e68a64565",
+   "session_id": "504550985c21299e19ed22b06b01fc9b75c278a80f5954da2cfa3b363af5f7b4"
+  },
+  "http2": {
+   "akamai_fingerprint": "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
+   "akamai_fingerprint_hash": "52d84b11737d980aef856699f885ca86",
+   "sent_frames": [
+    {
+     "frame_type": "SETTINGS",
+     "length": 24,
+     "settings": [
+      "HEADER_TABLE_SIZE = 65536",
+      "ENABLE_PUSH = 0",
+      "INITIAL_WINDOW_SIZE = 6291456",
+      "MAX_HEADER_LIST_SIZE = 262144"
+     ]
+    },
+    {
+     "frame_type": "WINDOW_UPDATE",
+     "length": 4,
+     "increment": 15663105
+    },
+    {
+     "frame_type": "HEADERS",
+     "stream_id": 1,
+     "length": 458,
+     "headers": [
+      ":method: GET",
+      ":authority: tls.peet.ws",
+      ":scheme: https",
+      ":path: /api/all",
+      "sec-ch-ua: \"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"",
+      "sec-ch-ua-mobile: ?0",
+      "sec-ch-ua-platform: \"Linux\"",
+      "upgrade-insecure-requests: 1",
+      "user-agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+      "accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+      "sec-fetch-site: none",
+      "sec-fetch-mode: navigate",
+      "sec-fetch-user: ?1",
+      "sec-fetch-dest: document",
+      "accept-encoding: gzip, deflate, br, zstd",
+      "accept-language: en-US,en;q=0.9",
+      "priority: u=0, i"
+     ],
+     "flags": [
+      "EndStream (0x1)",
+      "EndHeaders (0x4)",
+      "Priority (0x20)"
+     ],
+     "priority": {
+      "weight": 256,
+      "depends_on": 0,
+      "exclusive": 1
+     }
+    }
+   ]
+  }
+ },
+ "uadata": {
+  "architecture": "arm",
+  "bitness": "64",
+  "brands": [
+   {
+    "brand": "Chromium",
+    "version": "158"
+   },
+   {
+    "brand": "Not.A/Brand",
+    "version": "24"
+   },
+   {
+    "brand": "Google Chrome",
+    "version": "158"
+   }
+  ],
+  "formFactors": [
+   "Desktop"
+  ],
+  "fullVersionList": [
+   {
+    "brand": "Chromium",
+    "version": "158.0.8127.88"
+   },
+   {
+    "brand": "Not.A/Brand",
+    "version": "24.0.0.0"
+   },
+   {
+    "brand": "Google Chrome",
+    "version": "158.0.8127.88"
+   }
+  ],
+  "mobile": false,
+  "model": "",
+  "platform": "Linux",
+  "platformVersion": "",
+  "uaFullVersion": "158.0.8127.88",
+  "wow64": false
+ },
+ "navigator": {
+  "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+  "langs": [
+   "en-US",
+   "en"
+  ],
+  "platform": "Linux x86_64"
+ }
+}

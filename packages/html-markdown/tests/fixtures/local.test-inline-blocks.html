@@ -1,0 +1,19 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Inline blocks</title>
+<style>
+.page { display: inline-block; padding: 0 6px; }
+.row { display: flex; gap: 8px; }
+.odometer { display: inline-block; height: 20px; overflow: hidden; vertical-align: top; }
+.odometer span { display: block; height: 20px; }
+.badge { display: inline-flex; padding: 2px 4px; }
+</style></head>
+<body><main>
+<h1>Inline <span class="badge">blocks</span>apart</h1>
+<nav aria-label="Pages"><a class="page" href="/1">1</a><a class="page" href="/2">2</a><a class="page" href="/3">3</a></nav>
+<div class="row"><div>Left block</div><div>Right block</div></div>
+<p>Price <b>$</b><i>12</i>.99 and (<span>parenthesised</span>) words.</p>
+<p>Views: <span class="odometer"><span>1</span></span><span class="odometer"><span>,</span></span><span class="odometer"><span>8</span></span><span class="odometer"><span>4</span></span><span class="odometer"><span>1</span></span></p>
+<div style="display: contents"><p>A paragraph in a boxless wrapper.</p></div>
+<p>中文段落里有一个<a href="/x">链接</a>在中间，后面还有字。</p>
+<p><button>Save</button><button>Share</button><kbd>Ctrl</kbd><kbd>S</kbd></p>
+</main>
+</body></html>

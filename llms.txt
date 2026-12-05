@@ -1,0 +1,36 @@
+# NullReader
+
+> NullReader is a self-hosted, Rust-native distributed engine for web crawling and extraction. Its task API supports scraping a page, crawling a site, mapping URLs, and collecting search results. A feedback-driven planner uses observed route outcomes and timings to inform later attempts.
+
+Use the deployment's base URL. The default Compose gateway is `http://127.0.0.1:8088`. Read `GET /v1/openapi.json` on the running gateway for the request and response schemas. Read `GET /v1/capabilities` for the formats and producers available on that instance.
+
+- `POST /v1/scrape` takes a URL and optional `formats`, for example `{"url":"https://example.com","formats":["markdown"]}`.
+- Use `markdown` for structure-preserving text with headings, nested lists, tables, and fenced code. Request `tables`, `links`, or `records` for separate structured artifacts.
+- Use `POST /v1/crawl` to collect page artifacts across a site, `POST /v1/map` to list URLs, and `POST /v1/search` to collect search results for a query.
+- For asynchronous creation, set `"sync": false`. On a `202 Accepted` response, poll the URL in the `Location` header. A synchronous call may also return `202` if the task outlives its HTTP wait.
+- The task status is `todo`, `running`, `success`, or `failed`. Fetch each output with `GET /v1/blobs/{storage_key}` using the exact key returned in the artifact list. A crawl returns its artifacts under the individual pages.
+- Read `GET /v1/tasks/{id}/detail` for planning decisions, attempt outcomes, and stop reasons. Crawl and search can finish with results gathered before a deadline or failed attempt.
+- The gateway is loopback-only by default and has no built-in authentication. Shared deployments control access at ingress.
+
+## MCP
+
+- Connect a Streamable HTTP client to `/mcp`. MCP is available in source builds and published images from `v0.1.1`.
+- `scrape` defaults to Markdown and returns it inline when ready. For pending tasks, pass the returned `task_id` to `get_task`.
+- Use `read_artifact` with the artifact's `storage_key` and `next_offset` to read another text chunk.
+
+## Documentation
+
+- [Quickstart and API overview](README.md)
+- [Markdown output](README.md#markdown-for-ai)
+- [Service topology and file flow](README.md#architecture)
+- [Scraper routes and lightweight rendering](README.md#scraper-routes)
+- [Deployment guide](deploy/README.md)
+- [Runtime configuration](deploy/README.md#configure-the-stack)
+- [Configuration reference](config.example.yaml)
+- [Security policy](SECURITY.md)
+
+## Optional
+
+- [Local load benchmark notes](docs/benchmarks.md)
+- [Contributing](CONTRIBUTING.md)
+- [License](LICENSE)

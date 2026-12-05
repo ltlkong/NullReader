@@ -1,0 +1,40 @@
+[package]
+name = "nr-testing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# What the tests of every crate share; a dev-dependency only, never a
+# dependency of a crate that runs. It has no tests of its own: the files it
+# compiles from a crate's `tests/support/` hold that crate's.
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+nr-shared = { workspace = true, features = ["postgres"] }
+nr-scraper.workspace = true
+nr-parser.workspace = true
+html-markdown.workspace = true
+html-encoding.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-util.workspace = true
+bytes.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+url.workspace = true
+# What a test logged at error level (`logs`).
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# A scratch database for the live tests against Postgres (`records`).
+sqlx.workspace = true

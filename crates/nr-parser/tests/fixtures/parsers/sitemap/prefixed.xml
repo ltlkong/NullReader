@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+  <sm:url>
+    <sm:loc>https://shop.test/p/1</sm:loc>
+    <image:image><image:loc>https://cdn.test/1.jpg</image:loc></image:image>
+  </sm:url>
+  <sm:url>
+    <image:image><image:loc>https://cdn.test/2.jpg</image:loc></image:image>
+    <sm:loc>https://shop.test/p/2</sm:loc>
+  </sm:url>
+</sm:urlset>

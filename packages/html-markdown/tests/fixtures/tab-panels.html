@@ -1,0 +1,21 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Tab panels</title>
+<style>
+.closed { display: none; }
+</style></head>
+<body><main>
+<h1>Tab panels</h1>
+<p>A paragraph shown before the tabs, long enough to read as the page's own content.</p>
+<h2>Named by their tabs</h2>
+<div role="tablist"><div role="tab" tabindex="0" aria-selected="false" aria-controls="aspect-0">Performance</div><div role="tab" tabindex="0" aria-selected="false" aria-controls="aspect-1">Battery life</div></div>
+<div class="closed"><div class="closed"><div id="aspect-0" role="tabpanel" class="closed"><p>Forty customers mention performance.</p></div><div id="aspect-1" role="tabpanel" class="closed"><p>Seven customers mention battery life.</p></div></div></div>
+<h2>Opened in a dialog</h2>
+<div role="tablist"><button role="tab" aria-selected="false" aria-controls="sheet-0">Sizes</button></div>
+<div role="dialog" class="closed"><div id="sheet-0" role="tabpanel" class="closed"><p>The size chart drawn over the page.</p></div></div>
+<h2>Opens a menu</h2>
+<div role="tablist"><button role="tab" aria-haspopup="menu" aria-controls="menu-0">Options</button></div>
+<div id="menu-0" role="tabpanel" class="closed"><p>The options menu drawn over the page.</p></div>
+<h2>Tab not shown</h2>
+<div class="closed" role="tablist"><button role="tab" aria-selected="false" aria-controls="unseen-0">Unseen</button></div>
+<div id="unseen-0" role="tabpanel" class="closed"><p>The panel of a tab the page does not show.</p></div>
+</main>
+</body></html>

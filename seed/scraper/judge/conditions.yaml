@@ -1,0 +1,162 @@
+# Conditions several rules read of the parsed document, each written once here as an XPath
+# expression and read in a rule's `xpath` as the variable $<id> (it is put in its place, so
+# it may be nodes, a number, a yes or no of the node in hand, or a pattern written as a
+# string; it may read others). The parts of a page (its main content, its frame, what it
+# keeps for later) are lists.yaml's, read as list('<id>'). The functions and variables an
+# expression may use are the judge's (nr_scraper::judge's `page`); see rules.yaml for what a seed
+# directory holds.
+
+- id: titles
+  xpath: >-
+    css('title')[not(ancestor::svg)]
+- id: shown-headings
+  xpath: >-
+    css('h1, h2, h3')[shown-length(.) > 0]
+- id: any-level-headings
+  xpath: >-
+    css('h1, h2, h3, h4, h5, h6')[shown-length(.) > 0]
+- id: main-content-length
+  xpath: >-
+    shown-length(list('main-content'), css('svg'))
+# The node in hand is (part of the list of) the page's main content, or its frame: read in a
+# predicate, `ancestor::*[$is-page-frame]`.
+- id: is-main-content
+  xpath: >-
+    count(. | list('main-content')) = count(list('main-content'))
+- id: is-page-frame
+  xpath: >-
+    count(. | list('page-frame')) = count(list('page-frame'))
+- id: in-page-frame
+  xpath: >-
+    list('page-frame')//*
+- id: shown-outside-frame
+  xpath: >-
+    shown-length(/html/body, css('svg') | list('page-frame'))
+- id: scripts-to-run
+  xpath: >-
+    css('script')[(@src or matches(., '\S'))
+    and (not(@type) or matches(@type, '^\s*$|^module$|^(text|application)/(x-)?(javascript|ecmascript)$', 'i'))]
+- id: shows-little
+  xpath: >-
+    shown-length(/html/body) <= 2000
+# The notices of consent platforms, by the containers they draw themselves in.
+- id: consent-notices
+  xpath: >-
+    css('#onetrust-consent-sdk, #onetrust-banner-sdk, #didomi-host, #CybotCookiebotDialog, #usercentrics-root,
+    #usercentrics-cmp-ui, #qc-cmp2-container, .qc-cmp2-container, [id^=sp_message_container], #truste-consent-track,
+    #consent_blackbar, .truste_box_overlay, #axeptio_overlay, .cky-consent-container, #cmplz-cookiebanner-container,
+    #iubenda-cs-banner, .osano-cm-window, #cmpbox, #BorlabsCookieBox, .klaro, .fc-consent-root, .cc-window,
+    #tarteaucitronRoot, #cookiescript_injected')
+- id: crash-headings
+  xpath: >-
+    $shown-headings[self::h2][starts-with(squeeze(.), 'Application error: a client-side exception has occurred')]
+# A consent platform's notice is a dialog over a page that shows next to nothing beside it.
+- id: consent-notice-over-nothing
+  xpath: >-
+    $consent-notices/descendant-or-self::*[@aria-modal = 'true' or @role = 'dialog' or @role = 'alertdialog']
+    [shown-length(.) > 0]
+    and shown-length(/html/body, $consent-notices | list('page-frame') | css('svg')) <= 200
+# A search or a listing says it found nothing, begun by being sorry or not: "We're sorry. We were
+# not able to find a match.", "No results found for", "0 results", "Your search did not match
+# any", and the same in German, French, Spanish, Italian, Portuguese and Dutch.
+- id: no-results-words
+  xpath: >-
+    "^(?:(?:we['’]re|we are)\s+)?(?:(?:sorry|oops)[,!.]*\s+)?(?:(?:(?:we['’]re|we are|we were|we)\s+)?(?:(?:not able|unable) to|can(?:not|['’]t)|could(?: not|n['’]t)|did(?: not|n['’]t))\s+find\s+(?:a|an|any)\s+(?:match(?:es)?|results?|products?|items?)\b|(?:we found\s+|there (?:are|were)\s+)?(?:no|0)\s+(?:matching\s+)?(?:results?|match(?:es)?|products?|items?)(?:\s+(?:were\s+)?found)?(?:\s+for\b|[\s\p{P}]*$)|your search\b.{0,80}\bdid(?: not|n['’]t) match any\b|(?:es wurden\s+)?keine (?:ergebnisse|treffer|produkte)\b|aucun (?:résultat|produit)\b|(?:no se (?:encontraron|han encontrado)|sin|ningún) (?:resultados?|productos?)\b|nessun (?:risultato|prodotto)\b|nenhum (?:resultado|produto)\b|geen (?:resultaten|producten)\b)"
+# The page's title or a heading says so: rules.yaml's error-page-heading reads it as no error,
+# results-none-data-refused as the evidence beside a refusal.
+- id: no-results-said
+  xpath: >-
+    ($titles | $any-level-headings)[matches(squeeze(.), $no-results-words, 'i')]
+- id: chooser-words
+  xpath: >-
+    "\b(?:choose|select|pick)\s+(?:a\s+|an\s+|your\s+)?(?:country|region|location|market|shipping (?:country|destination))\b"
+- id: chooser-sayings
+  xpath: >-
+    $titles[1] | $any-level-headings[not(ancestor::*[$is-page-frame])]
+    | shown-texts(/html/body, $consent-notices | list('page-frame') | css('select'))[matches(., '\S')][position() <= 5]
+# What the page offers to press: its links and buttons that show text outside a consent notice.
+- id: shown-presses
+  xpath: >-
+    css('a[href], button, [role=button]')[shown-length(., $consent-notices) > 0]
+# Its choices of a language: what it offers to press, and its select boxes' options, that each
+# offer one (offered-languages(): by its hreflang, its lang, its address or value, or its
+# text, a tag or a language's name in its own language).
+- id: language-choices
+  xpath: >-
+    $shown-presses[offered-languages(., $final-url) != '']
+    | css('select option')[offered-languages(., $final-url) != '']
+- id: language-chooser-words
+  xpath: >-
+    "\b(?:choose|select|pick)\s+(?:a\s+|your\s+|the\s+)?(?:preferred\s+)?language\b"
+# A choice of languages: its choices offer two languages at least and are half of what it
+# offers to press at least, and it says so where a chooser says what it asks, or it holds
+# next to nothing else: at most 300 characters of text outside them, a consent notice, its
+# select boxes, svg and what holds no text to read (scripts, styles, noscript, templates),
+# shown or not (held, not shown: a site's page drawn with its content undrawn shows little
+# beside its language menu). A page with a language menu offers far more to press than its
+# languages.
+- id: language-chooser
+  xpath: >-
+    word-count(offered-languages($language-choices, $final-url)) >= 2
+    and 2 * count($language-choices) >= count($shown-presses | $language-choices)
+    and ($chooser-sayings[matches(squeeze(.), $language-chooser-words, "i")]
+    or string-length(joined-text(/html/body, css('script') | css('style') | css('noscript') | css('template')
+    | $consent-notices | $language-choices | css('select') | css('svg'))) <= 300)
+# The page says it is where a visitor chooses a country or market: by its address, or by its
+# title, a heading or one of its first five texts; or it is a choice of languages.
+- id: chooser-said
+  xpath: >-
+    matches($final-url, '^[a-z][a-z0-9+.-]*://[^/?#]+/(?:[^?#]*/)?(?:(?:select|choose)-?(?:your-?)?(?:country|region|location|market)|country-?(?:selector|select|chooser|picker))(?:[/?#.]|$)', 'i')
+    or $chooser-sayings[matches(squeeze(.), $chooser-words, "i")]
+    or $language-chooser
+- id: chooser-is-page
+  xpath: >-
+    ($shows-little or css('select') or $consent-notices)
+    and shown-length(/html/body, $consent-notices | css('svg')) > 0
+    and shown-length(/html/body, $consent-notices | css('select') | css('svg')) <= 1000
+- id: components
+  xpath: >-
+    css('[props], [data-props], [data-react-props]')[(@props | @data-props | @data-react-props)[starts-with(squeeze(.), '{')]]
+- id: empty-components
+  xpath: >-
+    $components[not(matches(., '\S'))][not(drawn(.))]
+- id: html-writing-scripts
+  xpath: >-
+    css('script')[not(@src)][not(@type) or @type = '' or @type = 'module' or contains(@type, 'javascript')][matches(., "\.(?:innerHTML|outerHTML|insertAdjacentHTML|append|appendChild|prepend|before|after|replaceWith|html|text)\s*\(|\.innerHTML\s*=|document\.write")]
+- id: script-words-needed
+  xpath: >-
+    8 * word-count(shown-text(/html/body)) + number(word-count(shown-text(/html/body)) = 0)
+- id: empty-loaders
+  xpath: >-
+    loaders()[not(self::i or self::svg)][not(matches(., '\S'))]
+- id: skeleton-loaders
+  xpath: >-
+    loaders()[matches(concat(local-name(), ' ', @class, ' ', @id), 'skeleton|shimmer', 'i')]
+- id: placeholder-blocks
+  xpath: >-
+    loaders() | css('[class*=animate-pulse]')
+- id: main-empty-loaders
+  xpath: >-
+    $empty-loaders[ancestor-or-self::*[$is-main-content]]
+- id: loading-list
+  xpath: >-
+    loading-items(list('main-content'), loaders(), 4) >= 10
+- id: partly-loading-list
+  xpath: >-
+    partly-loading-items(list('main-content'), loaders(),
+    $skeleton-loaders[not(self::i or self::svg)][not(matches(., '\S'))]) >= 5
+# The words a page keeps for later (lists.yaml: parked-content): in its templates that hold
+# elements (not one in another or in the head), and in the hidden children of its body.
+- id: parked-words
+  xpath: >-
+    word-count(joined-text(list('parked-content')[self::template[not(ancestor::template)][not(ancestor::head)][*]
+    or parent::body and @hidden], css('script') | css('style') | css('noscript') | css('template')[@shadowrootmode or @shadowroot]))
+# Those in the hidden children of its body.
+- id: parked-hidden-words
+  xpath: >-
+    word-count(joined-text(list('parked-content')[parent::body][@hidden], css('script') | css('style') | css('noscript')
+    | css('template')))
+- id: data-words-not-shown
+  xpath: >-
+    distinct-word-count(words-not-in(json-prose(css('script')[not(@src)][contains(@type, 'json') and not(contains(@type, 'ld+json'))]),
+    shown-text(/html/body)))

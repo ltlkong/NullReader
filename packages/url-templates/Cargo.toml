@@ -1,0 +1,18 @@
+[package]
+name = "url-templates"
+description = "A site's URL templates: a page's address and structure as a template, templates of alike pages merged, and the template an address is under"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The parsed page `of_page` is given.
+html-markdown.workspace = true
+page-reading.workspace = true
+percent-encoding.workspace = true
+url.workspace = true

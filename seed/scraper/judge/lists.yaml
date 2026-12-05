@@ -1,0 +1,282 @@
+# The lists the judge's own reading of a reply takes (its single pass over a document and
+# what it reads of the reply's addresses), each by its id; the judge reads exactly these
+# and refuses a set without one of them, or with a list it does not read. A list is one of:
+#   words      found anywhere in the text read, in any ASCII case
+#   patterns   the `regex` crate's, as in the rules: one of them found
+#   selectors  CSS selectors: an element one of them matches
+#   names      what is named, each with its names: `<named>: [<name>, ...]`
+# A selector list is where a part of a page is written, once: a rule reads it by its id,
+# `seen: { list: <id> }` in the pass and `list('<id>')` in an XPath expression; the in-page
+# probe reads `page-frame` and `declared-loaders`.
+# (see seed/scraper/judge/rules.yaml for what a seed directory holds)
+
+# What the markup hides with the element itself and all it holds: nothing of it is shown.
+# (Not `aria-hidden`: what it marks is drawn, and pages put it on content as well as on
+# icons. Not an inline `visibility`: it hides an element's own words, not all it holds.)
+# A popover is drawn only once a click or a script opens it, and a reply's markup has none
+# open (the HTML standard's own sheet hides `[popover]:not(:popover-open):not(dialog[open])`):
+# a popover dialog is hidden as any dialog not open, an open one is drawn.
+- id: hiding-markup
+  selectors:
+    - '[hidden]:not([hidden="until-found" i])'
+    - '[style*="display:none"]'
+    - '[style*="display: none"]'
+    - 'dialog:not([open])'
+    - '[popover]:not(dialog)'
+# Elements whose content is not shown though the element is: templates kept for later (a
+# declarative shadow root's content is drawn).
+- id: unshown-content
+  selectors: ['template:not([shadowrootmode]):not([shadowroot])']
+
+# The page's main content: `main_shown_text` counts the shown text in it.
+- id: main-content
+  selectors: [main, '[role=main]']
+
+# What frames the page's content, its header, navigation and footer: `unframed_shown_text`
+# counts the shown text outside it, and the in-page probe counts no content in it.
+- id: page-frame
+  selectors:
+    - header
+    - nav
+    - footer
+    - '[role=banner]'
+    - '[role=navigation]'
+    - '[role=contentinfo]'
+
+# Elements drawn with no text, content though they hold none: what a rule's `drawn()` finds
+# in the parsed document.
+- id: drawn-content
+  selectors:
+    - img
+    - picture
+    - video
+    - audio
+    - canvas
+    - iframe
+    - object
+    - embed
+    - textarea
+    - select
+    - 'input:not([type="hidden" i])'
+
+# A loader by its markup: a busy region, a progress bar with no value. The in-page probe and
+# `loaders()` take it for a loader, beside one named for loading (probe.yaml).
+- id: declared-loaders
+  selectors:
+    - '[aria-busy=true]'
+    - '[role=progressbar]:not([aria-valuenow])'
+    - 'progress:not([value])'
+
+# An input or textarea whose name or id says this is a captcha's: no field a visitor fills.
+- id: captcha-field-names
+  words: [captcha]
+# A textarea whose name says this is a captcha's answer: no field a visitor fills.
+- id: captcha-answer-field-names
+  words: [response]
+# An element whose class or id says this holds an error (`error_headings`).
+- id: error-names
+  words: [error]
+
+# An itemtype that declares a product (`declares_product`).
+- id: product-types
+  patterns: [Product]
+# JSON-LD that declares a product (`declares_product`).
+- id: product-json-ld
+  patterns: ['"@type"\s*:\s*"Product"']
+# Where a page keeps content for later: `parked_text` counts the text in these (a template
+# kept for later, an element the markup marks hidden), and `parked-words` the words.
+- id: parked-content
+  selectors: ['template:not([shadowrootmode]):not([shadowroot])', '[hidden]']
+# A list of ids in a page's JSON data (`data_lists_ids`): four ids on end, as a list of ids
+# is written.
+- id: id-list-json
+  patterns: ['(?:"[\w-]+",){4}"', '(?:[0-9]{6,},){4}[0-9]']
+# JSON-LD that declares a list of items (`declares_item_list`).
+- id: item-list-json-ld
+  patterns: ['"@type"\s*:\s*"ItemList"']
+
+# An element whose class says this is a widget that shows nothing of the page (reCAPTCHA's
+# badge): no shown name is taken from it or what it holds.
+- id: unshown-widgets
+  patterns: [grecaptcha-badge]
+# A data-size that says a widget is invisible: no shown name is taken from it.
+- id: invisible-widget-sizes
+  patterns: ['^invisible$']
+# The attributes that carry a widget's key: an element carrying one has the attribute's name
+# among its shown names.
+- id: widget-key-attributes
+  patterns: ['^data-sitekey$', '^data-pkey$']
+
+# A word of a path (lower case, split at `/`, `.` and `_`; not a hyphenated word, which names
+# something else: human-resources) that names a check (`url: check-address`).
+- id: check-path-words
+  patterns:
+    - captcha
+    - challenge
+    - verif
+    - humancheck
+    - checkpoint
+    - areyouahuman$
+    - areyouhuman$
+    - unhuman$
+    - ishuman$
+    - nothuman$
+    - ^sorry$
+# A word of a path that names a check outright, where the page asked keeps its path with the
+# way back in a parameter (`url: check-address`).
+- id: check-named-outright
+  patterns: ['^challenge$', '^captcha$']
+
+# A response header only a proxy writes (its name, lower case): a gateway error (502, 504)
+# that carries one is the proxy's own, not the origin's (RFC 9209 `Proxy-Status`, and the
+# header common proxy error pages carry).
+- id: proxy-error-headers
+  patterns: ['^proxy-status$', '^x-proxy-error$']
+
+# A language by its name in its own language, as a page's language choice writes it
+# ("Nederlands", "Français", "中文"): what `offered-languages()` reads of a choice's text.
+# `names`: what is named (here a language's ISO 639-1 code) and its names, compared by their
+# letters and digits in lower case. These are the Unicode CLDR's names (release 49); a
+# language CLDR has no name for in its own language is not here.
+- id: language-names
+  names:
+    af: [Afrikaans]
+    ak: [Akan]
+    am: [አማርኛ]
+    ar: [العربية]
+    as: [অসমীয়া]
+    az: [azərbaycan]
+    ba: [башҡорт]
+    be: [беларуская]
+    bg: [български]
+    bm: [bamanakan]
+    bn: [বাংলা]
+    bo: [བོད་སྐད་]
+    br: [brezhoneg]
+    bs: [bosanski]
+    ca: [català]
+    ce: [нохчийн]
+    cs: [čeština]
+    cv: [чӑваш чӗлхи]
+    cy: [Cymraeg]
+    da: [dansk]
+    de: [Deutsch]
+    dz: [རྫོང་ཁ]
+    ee: [eʋegbe]
+    el: [Ελληνικά]
+    en: [English]
+    eo: [Esperanto]
+    es: [español]
+    et: [eesti]
+    eu: [euskara]
+    fa: [فارسی]
+    ff: [Pulaar]
+    fi: [suomi]
+    fo: [føroyskt]
+    fr: [français]
+    fy: [Frysk]
+    ga: [Gaeilge]
+    gd: [Gàidhlig]
+    gl: [galego]
+    gu: [ગુજરાતી]
+    gv: [Gaelg]
+    ha: [Hausa]
+    he: [עברית]
+    hi: [हिन्दी]
+    hr: [hrvatski]
+    hu: [magyar]
+    hy: [հայերեն]
+    ia: [interlingua]
+    id: [Indonesia]
+    ie: [Interlingue]
+    ig: [Asụsụ Igbo]
+    ii: [ꆈꌠꉙ]
+    is: [íslenska]
+    it: [italiano]
+    ja: [日本語]
+    jv: [Jawa]
+    ka: [ქართული]
+    ki: [Gĩgĩkũyũ]
+    kk: [қазақ тілі]
+    kl: [kalaallisut]
+    km: [ខ្មែរ]
+    kn: [ಕನ್ನಡ]
+    ko: [한국어]
+    ks: [کٲشُر]
+    ku: ['kurdî (kurmancî)']
+    kw: [kernewek]
+    ky: [кыргызча]
+    lb: [Lëtzebuergesch]
+    lg: [Luganda]
+    ln: [lingála]
+    lo: [ລາວ]
+    lt: [lietuvių]
+    lu: [Tshiluba]
+    lv: [latviešu]
+    mg: [Malagasy]
+    mi: [Māori]
+    mk: [македонски]
+    ml: [മലയാളം]
+    mn: [монгол]
+    mr: [मराठी]
+    ms: [Melayu]
+    mt: [Malti]
+    my: [မြန်မာ]
+    nb: [norsk bokmål]
+    nd: [isiNdebele]
+    ne: [नेपाली]
+    nl: [Nederlands]
+    nn: [norsk nynorsk]
+    'no': [norsk]
+    oc: [occitan]
+    om: [Oromoo]
+    or: [ଓଡ଼ିଆ]
+    os: [ирон]
+    pa: [ਪੰਜਾਬੀ]
+    pl: [polski]
+    ps: [پښتو]
+    pt: [português]
+    qu: [Runasimi]
+    rm: [rumantsch]
+    rn: [Ikirundi]
+    ro: [română]
+    ru: [русский]
+    rw: [Ikinyarwanda]
+    sa: [संस्कृत भाषा]
+    sc: [sardu]
+    sd: [سنڌي]
+    se: [davvisámegiella]
+    sg: [Sängö]
+    si: [සිංහල]
+    sk: [slovenčina]
+    sl: [slovenščina]
+    sn: [chiShona]
+    so: [Soomaali]
+    sq: [shqip]
+    sr: [српски]
+    st: [Sesotho]
+    su: [Basa Sunda]
+    sv: [svenska]
+    sw: [Kiswahili]
+    ta: [தமிழ்]
+    te: [తెలుగు]
+    tg: [тоҷикӣ]
+    th: [ไทย]
+    ti: [ትግርኛ]
+    tk: [türkmen dili]
+    tn: [Setswana]
+    to: [lea fakatonga]
+    tr: [Türkçe]
+    tt: [татар]
+    ug: [ئۇيغۇرچە]
+    uk: [українська]
+    ur: [اردو]
+    uz: ['o‘zbek']
+    vi: [Tiếng Việt]
+    wo: [Wolof]
+    xh: [IsiXhosa]
+    yi: [ייִדיש]
+    yo: [Èdè Yorùbá]
+    za: [Vahcuengh]
+    zh: [中文]
+    zu: [isiZulu]

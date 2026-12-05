@@ -1,0 +1,50 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Rows from sheets</title>
+<style>
+.votes { display: flex; flex-direction: row; }
+.stack { display: flex; flex-direction: column; }
+.pairs { display: grid; grid-template-columns: repeat(2, auto); }
+.pairs > .pair { display: contents; }
+.clamp { display: -webkit-box; -webkit-box-orient: vertical; }
+.one-track { display: grid; grid-template-columns: 1fr; }
+.crumbs > a { float: left; }
+.cards { display: flex; }
+.float-full { float: left; width: 100%; }
+.float { float: left; }
+.cleared { clear: both; }
+.wrap { display: flex; flex-wrap: wrap; }
+.wrap > .whole { flex: 0 0 100%; }
+.placed { display: grid; grid-template-columns: 1fr 1fr; }
+.placed > .across { grid-column: 1 / -1; }
+.by-column { display: grid; grid-template-columns: 1fr 1fr; grid-auto-flow: column; }
+.later { display: flex; flex-direction: row; }
+.later.stacked { flex-flow: column wrap; }
+.products { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.tags { display: flex; }
+.chip { display: flex; }
+</style></head>
+<body><main>
+<h1>Rows from sheets</h1>
+<div class="votes"><span>Helpful</span><span>Report</span></div>
+<div class="votes"><div>Rated</div><div>4.5 stars</div></div>
+<div class="pairs"><div class="pair"><span>Ships from</span><span>Warehouse</span></div><div class="pair"><span>Sold by</span><span>Big Store</span></div></div>
+<div class="crumbs"><a href="/home">Home</a><a href="/toys">Toys</a></div>
+<div class="stack"><div>Stacked top</div><div>Stacked bottom</div></div>
+<div class="clamp"><div>Clamped top</div><div>Clamped bottom</div></div>
+<div class="one-track"><div>Track top</div><div>Track bottom</div></div>
+<div class="cards"><div><h2>Card heading</h2></div><div>Card words</div></div>
+<div class="cards"><div>A long sentence that goes on. It is a paragraph of its own and keeps its line.</div><div>Beside it</div></div>
+<div><div>No sheet top</div><div>No sheet bottom</div></div>
+<ol class="votes"><li>First step</li><li>Second step</li></ol>
+<div><div class="float-full">Full float one</div><div class="float-full">Full float two</div></div>
+<div><div class="float">Float left</div><div class="float cleared">Float cleared</div></div>
+<div><div class="float"><img src="/pic.png" alt="Pic" width="200"></div><div class="float">Caption beside</div></div>
+<div class="wrap"><div class="whole">Email</div><div class="whole">We never share it</div></div>
+<div class="placed"><div class="across">Header across</div><div>Left cell</div><div>Right cell</div></div>
+<div class="by-column"><div>Column A1</div><div>Column A2</div><div>Column B1</div><div>Column B2</div></div>
+<div class="later stacked"><div>Later top</div><div>Later bottom</div></div>
+<div class="products"><div><span>Mug</span> <span>$10</span></div><div><span>Cup</span> <span>$12</span></div></div>
+<div class="cards"><div>Travel Requirements and the documents every passenger needs</div><div>Change Fee waived on every fare</div><div>Baggage allowance for cabin and hold</div></div>
+<div class="cards"><div><button class="chip">Ships from US</button></div><div><button class="chip">Star Seller</button></div></div>
+<ul class="tags"><li>Machine learning</li><li>Data science</li></ul>
+<ul class="tags"><li><a href="/men">Men</a></li><li>›</li><li><a href="/shoes">Shoes</a></li></ul>
+</main></body></html>

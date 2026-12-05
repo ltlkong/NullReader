@@ -1,0 +1,24 @@
+# Use with: docker compose -f deploy/compose.yml -f deploy/compose.config.yml
+x-runtime-config: &runtime-config
+  environment:
+    NR_CONFIG: /etc/nullreader.yaml
+  volumes:
+    - type: bind
+      source: ${NULLREADER_CONFIG_FILE:-./config.yaml}
+      target: /etc/nullreader.yaml
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  gateway: *runtime-config
+  planner: *runtime-config
+  worker: *runtime-config
+  parser: *runtime-config
+  scraper-wreq: *runtime-config
+  scraper-wreqlightpanda:
+    <<: *runtime-config
+    environment:
+      NR_CONFIG: /etc/nullreader.yaml
+      NR_RELAY_HOST: auto
+  scraper-chrome: *runtime-config

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://shop.test/a</loc>
+    <lastmod>2026-11-01</lastmod>
+  </url>
+  <url>
+    <loc>https://shop.test/b?x=1&amp;y=2</loc>
+    <changefreq>daily</changefreq>
+  </url>
+  <url><loc>https://shop.test/a</loc></url>
+  <url><loc><![CDATA[https://shop.test/c?q=a&b]]></loc></url>
+  <url><loc>
+    /relative/d
+  </loc></url>
+  <url><loc>mailto:shop@shop.test</loc></url>
+  <url><loc>javascript:void(0)</loc></url>
+  <url><loc></loc></url>
+  <url><loc>https://shop.test/e</loc><loc>https://shop.test/second-loc</loc></url>
+  <url><priority>0.5</priority></url>
+  <loc>https://shop.test/not-in-an-entry</loc>
+  <sitemap><loc>https://shop.test/not-a-url-entry</loc></sitemap>
+  <url><loc>https://shop.test/caf&#xE9;</loc></url>
+</urlset>

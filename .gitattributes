@@ -1,0 +1,10 @@
+# Text files are kept with LF line endings, in the repository and checked out.
+* text=auto eol=lf
+
+# Data and another project's code, kept byte for byte (some hold CRLF): a
+# test's fixtures (pages of real sites among them) and the patched chromey.
+**/tests/fixtures/** -text
+packages/chromey-patches/** -text
+
+# Generated: the lock files.
+Cargo.lock linguist-generated

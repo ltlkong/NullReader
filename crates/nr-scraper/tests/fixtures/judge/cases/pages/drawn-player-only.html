@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Can a robot film your videos? - Video</title>
+<!-- Modelled on YouTube's watch page as a light scraper's renderer drew it (2026-12-01): the video player, which the
+     page's skeleton boots before the app, drew its title and its error, and the app drew
+     nothing; the skeleton's blank placeholders (YouTube's own markup) stand where the video's
+     details and the videos beside it go. -->
+<script src="/s/desktop/desktop_polymer.js"></script>
+</head>
+<body>
+<video-app>
+<a slot="guide-links-primary" href="/about/" style="display: none;">About</a>
+<a slot="guide-links-primary" href="/press/" style="display: none;">Press</a>
+<a slot="guide-links-primary" href="/creators/" style="display: none;">Creators</a>
+</video-app>
+<div id="watch-page-skeleton" class="watch-skeleton">
+<div id="container">
+<div id="primary">
+<div id="player" class="skeleton flexy"><div id="player-wrap"><div id="player-api">
+<div class="html5-video-player ytp-hide-controls" id="movie_player" tabindex="-1" aria-label="Video Player">
+<div class="ytp-chrome-top"><div class="ytp-title"><div class="ytp-title-text"><a class="ytp-title-link" target="_blank" href="https://video.example/watch?v=r0b0tc4m">Can a robot film your videos?</a></div></div></div>
+<div class="ytp-error" role="alert"><div class="ytp-error-content"><div class="ytp-error-content-wrap"><div class="ytp-error-content-wrap-reason"><span>Your browser can't play this video.</span></div><div class="ytp-error-content-wrap-subreason"><span><a href="https://video.example/supported_browsers" target="_blank">Learn more</a></span></div></div></div></div>
+<div class="ytp-chrome-bottom"><div class="ytp-time-display"><span class="ytp-time-current">0:00</span></div></div>
+</div>
+</div></div></div>
+<div id="info-skeleton" class="watch-skeleton"><div id="primary-info" class="skeleton-light-border-bottom"><div id="title" class="text-shell skeleton-bg-color"></div><div id="info"><div id="count" class="text-shell skeleton-bg-color"></div><div class="flex-1"></div><div id="menu"><div class="menu-button skeleton-bg-color"></div><div class="menu-button skeleton-bg-color"></div><div class="menu-button skeleton-bg-color"></div><div class="menu-button skeleton-bg-color"></div><div class="menu-button skeleton-bg-color"></div></div></div></div></div>
+<div id="meta-skeleton" class="watch-skeleton"><div id="secondary-info" class="skeleton-light-border-bottom"><div id="top-row"><div id="video-owner" class="flex-1"><div id="channel-icon" class="skeleton-bg-color"></div><div id="upload-info" class="flex-1"><div id="owner-name" class="text-shell skeleton-bg-color"></div><div id="published-date" class="text-shell skeleton-bg-color"></div></div></div><div id="subscribe-button" class="skeleton-bg-color"></div></div></div></div>
+</div>
+<div id="related"><div class="autoplay skeleton-light-border-bottom"><div id="upnext" class="skeleton-bg-color"></div><div class="video-skeleton"><div class="video-details"><div class="thumbnail skeleton-bg-color"></div><div class="details flex-1"><div class="video-title text-shell skeleton-bg-color"></div><div class="video-meta text-shell skeleton-bg-color"></div></div></div></div></div><div class="video-skeleton"><div class="video-details"><div class="thumbnail skeleton-bg-color"></div><div class="details flex-1"><div class="video-title text-shell skeleton-bg-color"></div><div class="video-meta text-shell skeleton-bg-color"></div></div></div></div><div class="video-skeleton"><div class="video-details"><div class="thumbnail skeleton-bg-color"></div><div class="details flex-1"><div class="video-title text-shell skeleton-bg-color"></div><div class="video-meta text-shell skeleton-bg-color"></div></div></div></div></div>
+</div>
+</div>
+<script>window.ytplayer = window.ytplayer || {}; ytplayer.load();</script>
+</body>
+</html>

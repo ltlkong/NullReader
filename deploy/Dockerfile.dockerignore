@@ -1,0 +1,19 @@
+# The build context of deploy/Dockerfile (BuildKit reads this file in place
+# of a root .dockerignore): only what the image is built from. Never the
+# secrets, the git-ignored config files, nor the build output.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!NOTICE
+!THIRD_PARTY_LICENSES.md
+!config.example.yaml
+!crates
+!packages
+!seed/scraper
+!seed/planner
+!seed/url-clean
+!seed/parser
+!deploy/nullreader.yaml
+!deploy/entrypoint.sh
+**/target

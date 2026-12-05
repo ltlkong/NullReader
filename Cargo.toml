@@ -1,0 +1,262 @@
+# The workspace: services and scrapers in `crates/`, standalone libraries in
+# `packages/`.
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    "packages/cdp-pilot",
+    "packages/html-encoding",
+    "packages/html-markdown",
+    "packages/load-pace",
+    "packages/page-reading",
+    "packages/url-templates",
+]
+# Patched copies of crates (`[patch.crates-io]` below) are dependencies, not
+# members: not linted or tested as ours.
+exclude = ["packages/chromey-patches"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The pinned toolchain (rust-toolchain.toml at the root).
+rust-version = "1.100.1"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"                    # nr-testing's counting allocator expects it, with a reason
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "deny"
+print_stdout = "warn"                   # libraries; a binary's report and the tests opt out
+unwrap_used = "warn"                    # tests opt out
+self_named_module_files = "warn"        # `foo/mod.rs`, never `foo.rs` beside `foo/`
+pedantic = { level = "warn", priority = -1 }
+# The pedantic lints this project does not follow, each with why.
+module_name_repetitions = "allow"       # noisy with the project's naming
+must_use_candidate = "allow"            # every pure function would carry it; builders do
+missing_panics_doc = "allow"            # the panics left are broken invariants (a poisoned lock) or test support failing its test; one on a caller's input has its section
+cast_possible_truncation = "allow"      # casts between measured numbers (bytes, ms, counts, pixels) within their range
+cast_possible_wrap = "allow"            # the same
+cast_precision_loss = "allow"           # the same
+cast_sign_loss = "allow"                # the same
+too_many_lines = "allow"                # a single pass (the judge's reading, a driver's loop) reads best whole
+struct_excessive_bools = "allow"        # records of independent yes-or-no facts and switches, serialised as they are
+struct_field_names = "allow"            # a field is named for what it holds, even when its siblings share a word
+similar_names = "allow"                 # `link` and `links` are the plain words for what they hold
+needless_pass_by_value = "allow"        # a function that consumes what it is given (an error it converts) takes it
+format_push_string = "allow"            # `write!` to a `String` adds a `Result` that cannot fail
+float_cmp = "allow"                     # the floats compared are exact values given or read, not computed ones
+option_option = "allow"                 # a nested option says three things on purpose: not given, none, a value
+unused_async_trait_impl = "allow"       # an async trait method with nothing to await still runs when awaited
+unchecked_time_subtraction = "allow"    # the durations subtracted are in order; its `checked_sub().unwrap()` panics the same
+assert_is_empty = "allow"               # a test's `assert!(x.is_empty())` reads plainer than `assert_eq!(x, [] as [T; 0])`
+match_same_arms = "allow"               # an arm that names a case of its own (a status range, an error) stays apart
+
+[workspace.dependencies]
+nr-shared = { path = "crates/nr-shared" }
+nr-scraper = { path = "crates/nr-scraper" }
+nr-parser = { path = "crates/nr-parser" }
+# What the tests of every crate share; a dev-dependency only.
+nr-testing = { path = "crates/nr-testing" }
+# Packages of our own, which know nothing of nullreader (`packages/`).
+cdp-pilot = { path = "packages/cdp-pilot" }
+html-markdown = { path = "packages/html-markdown" }
+html-encoding = { path = "packages/html-encoding" }
+page-reading = { path = "packages/page-reading" }
+url-templates = { path = "packages/url-templates" }
+load-pace = { path = "packages/load-pace" }
+
+# No features here: a library names the ones it uses, an application
+# takes `full` (tokio's own advice).
+tokio = "1"
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+futures = "0.3"
+bytes = "1"
+arc-swap = "1"
+fastrand = "2"
+# Every variant of an enum, kept by the compiler (`VariantArray`): the
+# request kinds the engines' request policy asks about.
+strum = { version = "0.28", features = ["derive"] }
+# A `Content-Type` read as its essence and parameters, its charset among
+# them.
+mime = "0.3.18"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["http2", "macros"] }
+tower-http = { version = "0.7", features = ["trace", "timeout", "catch-panic"] }
+tower = "0.5"
+http = "1"
+utoipa = { version = "6", features = ["uuid"] }
+utoipa-axum = "0.3"
+utoipa-scalar = { version = "0.4", features = ["axum"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream", "query", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
+thiserror = "2"
+anyhow = "1"
+# A service's command line (`nr_shared::config::Args`): `--help`, `--version`.
+clap = { version = "4.6.10", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+# Addresses resolved against the page's and its `<base href>`.
+url = "2.5.9"
+dashmap = "6"
+moka = { version = "0.12", features = ["future", "sync"] }
+# The memory a process has and the memory free to it (`load-pace`, its only
+# user, `src/machine.rs`): the container's cgroup limit and use, or the
+# host's memory. Only the `system` part.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+# How late a process's work runs (`load-pace`, its only user): the task
+# monitor's time between a piece of work being woken and being run, which
+# needs no `tokio_unstable`. Its default `rt` reads tokio's time.
+tokio-metrics = "0.5.2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# The judge's patterns and the URL cleaning rules': linear-time matching (no
+# backtracking); `html-markdown`'s Unicode general categories and scripts,
+# by character class.
+regex = "1.13.2"
+# The address a redirect wrapper carries, `%xx`-decoded (the URL cleaning
+# rules, `crates/nr-shared/src/site/clean`); the crate the url crate decodes
+# with.
+percent-encoding = "2"
+# Filter lists in EasyList's syntax (Brave's adblock-rust): the
+# interception's request rules, named only in
+# `crates/nr-scraper/src/judge/requests/intercept/adapt.rs`, and the notice
+# lists' element-hiding rules, named only in
+# `crates/nr-parser/src/page/notices/adapt.rs`.
+# Not `single-thread`: one compiled engine is asked from every thread. No
+# embedded domain resolver: the judge gives each request's sites itself, and
+# the parsers set one of their own, by the public suffix list.
+adblock = { version = "0.13.6", default-features = false, features = ["full-regex-handling"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
+object_store = { version = "0.14", features = ["aws"] }
+lol_html = "3"
+psl = "2.1"
+# HTML parsed by the HTML Standard (html5ever) into a tree. No default
+# features: no command-line binary, no parse errors collected.
+scraper = { version = "0.29.0", default-features = false }
+# The HTML Standard's serializer, `scraper`'s own, named by `html-markdown`
+# to write an element back as the page wrote it (`html_as_written`).
+html5ever = "0.40.1"
+# XPath 1.0 over the judge's own tree (`crates/nr-scraper/src/judge/tree/adapt`):
+# no HTML parser of its own.
+parsec-xpath = { version = "0.3.1", default-features = false }
+slug = "0.1"
+urlnorm = "0.1"
+htmlize = { version = "1.1", features = ["unescape"] }
+# The sitemap reading (`crates/nr-parser/src/parsers/sitemap`): an XML
+# sitemap read as it streams, a gzip file decompressed as it is read, and a
+# robots.txt's `Sitemap:` lines.
+quick-xml = "0.42.0"
+flate2 = "1.1.11"
+texting_robots = "0.2.2"
+zstd = "0.14"
+brotli = "9.1"
+# The light engine's relay proxy: HTTP proxy + CONNECT with TLS terminated by
+# leaf certificates from a configured CA; it never connects out itself.
+http-mitm-proxy = { version = "0.18", default-features = false }
+rcgen = { version = "0.14", features = ["x509-parser"] }
+# The wire-capture endpoint (`crates/nr-scraper/src/net/capture`): TLS
+# terminated with a self-signed certificate, HTTP/2 header blocks decoded.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+loona-hpack = "0.4"
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+# CDP carries bodies as base64; proxy credentials are sent as Basic auth.
+base64 = "0.23"
+# The heavy screenshot's frames laid into the page's picture
+# (`crates/nr-scraper/src/engine/cdp/shot/compose.rs`, its only user): PNG
+# alone, no threads of its own.
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+tempfile = "3.27"
+# The resource store of scripts, style sheets and fonts
+# (`crates/nr-scraper/src/engine/requests/resources`): the cache rules of
+# RFC 9111 (named only in `resources/cache.rs`), and each body's digest.
+http-cache-semantics = "3.0"
+sha2 = "0.11"
+# What a step's reply is when its type does not say
+# (`crates/nr-scraper/src/content`, named only in `content/adapt.rs`): the
+# format its magic bytes show, else whether it is text.
+infer = "0.22.0"
+content_inspector = "0.2.4"
+
+# CDP, used by `cdp-pilot` alone: drives Chromium (and lighter browsers
+# speaking CDP) without `Runtime.enable` and leaves request interception to
+# us. No default features: no bundled TLS, executable lookup, simd JSON,
+# caching or adblock.
+chromey = { version = "3.0.0", default-features = false }
+# A WebSocket server standing in for a browser's DevTools endpoint, in
+# `cdp-pilot`'s tests alone: the version chromey speaks.
+tokio-tungstenite = "0.29"
+# A page's bytes read as text, used by `html-encoding` alone: decoding by the
+# Encoding Standard.
+encoding_rs = "0.8.44"
+# HTML to Markdown, used by `html-markdown` alone: the tree of the HTML
+# Standard's parse (`ego-tree`); the selectors and CSS tokens `scraper` is
+# built on, at the versions it names, for the package's own selector type
+# and the inline `style` read.
+ego-tree = "0.11.1"
+selectors = "0.41.0"
+cssparser = "0.38.0"
+# The colours of a page's own style, used by `html-markdown` alone, read in
+# one place (`src/cascade/colour.rs`): keywords, hex and CSS Color 4's
+# colour functions, in sRGB, each channel a byte.
+csscolorparser = "0.9.2"
+# Unicode's word boundaries (UAX #29): the words the glance counts.
+unicode-segmentation = "1.13.3"
+# Tests only: what the writer writes, read back as CommonMark.
+pulldown-cmark = { version = "0.13.6", default-features = false }
+
+# The light scrapers' HTTP client. The maintained wreq line (0.16 /
+# wreq-util 0.2; the 6.0.0-rc line is abandoned). wreq-util and wreq, btls
+# under it (`[patch.crates-io]` below), are pinned to unreleased upstream
+# revisions: the released wreq-util stops at Chrome 149, whose TLS differs
+# from Chrome 150+ (three ML-DSA signature algorithms, the trust-anchors
+# extension); these revisions reproduce Chrome 158 exactly with the
+# Chrome 154 profile. Return to crates.io releases (and drop the patch) once
+# a wreq-util release has the Chrome 154 profile.
+wreq = { version = "0.16", features = ["stream", "gzip", "brotli", "zstd", "deflate", "socks"] }
+wreq-util = { git = "https://github.com/0x676e67/wreq-util", rev = "917d2581d6761a94db66466caa6c2eb4d4cdbd43" }
+# wreq's own HTTP/2 layer (the version wreq resolves to), named for its
+# error type alone: what the site did to a stream.
+http2 = "0.5.20"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[patch.crates-io]
+# The revisions wreq-util 917d258 is built against (see `wreq` above):
+# remove with the move back to released crates.
+wreq = { git = "https://github.com/0x676e67/wreq", rev = "cd76bcdf1307153de289d34e072528bdf0510a3b" }
+btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+# chromey 3.0.0 with one fix: `Handler::run` (the CDP connection's loop,
+# `packages/cdp-pilot/src/browser`) sent every `Page.navigate` twice.
+# `packages/chromey-patches/chromey` is the crates.io release with
+# `0001-handler-run-sends-page-navigate-once.patch` applied (and its
+# examples, tests and benches left out of the manifest); `UPSTREAM.md` there
+# is the report for spider-rs/chromey. Drop this line and the folder once a
+# chromey release sends one `Page.navigate` per navigation from
+# `Handler::run` (check its `TargetEvent::Command` branch). A patch belongs
+# to the workspace that is built: every workspace that builds chromey
+# repeats the line.
+chromey = { path = "packages/chromey-patches/chromey" }

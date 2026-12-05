@@ -1,0 +1,26 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Folded sections</title>
+<style>
+.collapsed .body { display: none; }
+.tip-body { display: none; }
+</style></head>
+<body><main>
+<h1>Folded sections</h1>
+<p>A paragraph shown before the sections, long enough to read as the page's own content.</p>
+<h2>Delivery</h2>
+<button aria-expanded="false" aria-controls="panel-named">Delivery</button>
+<div id="panel-named" style="display: none"><p>Delivery takes three to five working days across the country.</p><p style="display: none">Hidden inside the named panel.</p></div>
+<h2>Specifications</h2>
+<button aria-expanded="false" aria-controls="spec">Specifications</button>
+<div id="spec" class="collapsed"><div class="body"><table><tbody><tr><th>Weight</th><td>1.2 kg</td></tr><tr><th>Width</th><td>30 cm</td></tr><tr><th>Frame material</th><td>Recycled aluminium</td></tr></tbody></table></div></div>
+<h2>Care</h2>
+<span><a href="#care" aria-expanded="false">Materials and care</a></span>
+<div class="collapsed"><div class="body"><p>Wipe clean with a damp cloth and keep the frame away from direct heat.</p></div></div>
+<h2>Help</h2>
+<button aria-expanded="false">Help</button>
+<span class="tip"><span class="tip-body">Short tip</span></span>
+<details><summary>More details</summary><p>Details body text that a reader opens.</p></details>
+<div role="tablist"><button role="tab" id="tab-1" aria-selected="true">One</button><button role="tab" id="tab-2">Two</button></div>
+<div role="tabpanel" aria-labelledby="tab-1"><p>The first tab's text.</p></div>
+<div role="tabpanel" aria-labelledby="tab-2" hidden=""><p>The second tab's text, folded away.</p></div>
+</main>
+</body></html>

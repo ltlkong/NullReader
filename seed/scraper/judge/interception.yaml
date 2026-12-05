@@ -1,0 +1,76 @@
+# Requests kept from a page on both engines (`block`). The light relay does not send a
+# blocked request; the browser fails it. A request any rule names, or an anti-bot vendor's
+# (vendors.yaml), never counts as the page's activity. Items of every set are merged; ids are
+# unique across sets. See rules.yaml for how a seed directory is loaded.
+#
+#   id      the item's name
+#   rule    a request rule in EasyList syntax with its request types ($script, $xhr ...);
+#           it blocks on any site, the page's own too
+#   media   instead of `rule`: requests that bring media ($xhr,media ...), failed as media on
+#           any site, data requests too; never the page's own document
+#   why     what the requests bring a page
+#   leaves  (optional) a CSS selector of the placeholder a failed request leaves; readiness
+#           does not wait for loaders it matches
+#
+# A `rule`, `media` or `leaves` that does not compile refuses the set.
+#
+# The block lists (`worker.block_lists`) are downloaded daily by the worker and kept in Valkey;
+# their rules block only requests to other sites. A list that fails to download keeps its last
+# copy; with none, it blocks nothing.
+#
+# Never blocked: the page's own document, its data requests (XHR, fetch), anti-bot vendors'
+# requests and images. The one exception: a data request a `media` item names.
+
+block:
+  # Feedback and push prompts no list names; some are served from the site's own host.
+  - id: medallia-survey
+    rule: '||resources.digital-cloud*.medallia.com^$script'
+    why: "Medallia's survey: its scripts at its regional hosts draw a feedback prompt, no page content."
+  - id: medallia-survey-served-by-site
+    rule: '/medallia/embed.$script'
+    why: "Medallia's survey loader under its own name on a site's host (/scripts/medallia/embed.*.js)."
+  # A consent manager that holds the page after its content has loaded.
+  - id: liveramp-consent-manager
+    rule: '||privacymanager.io^$script'
+    why: "LiveRamp's consent manager (Privacy Manager): it draws the cookie consent notice, no page content."
+  - id: pushly-push-prompt
+    rule: '/pushly-sdk.$script'
+    why: "Pushly's SDK, which asks the visitor to take push notifications (/scripts/pushly/pushly-sdk.*.js)."
+
+  # Prebid.js served from a site's own host as `pb.js`; the lists block only other sites.
+  - id: prebid-served-by-site
+    rule: '/pb.js^$script'
+    why: "Prebid.js under the name pb.js on a site's own host: it runs the ad auction, no page content."
+
+  # A site's own clickstream posts. Data requests still go out; named, they no longer hold the page.
+  - id: clickstream-sends
+    rule: '/clickstream-$xhr,ping'
+    why: "A site's clickstream sends: the visitor's clicks and views posted for analytics, no page content."
+
+  # A tag manager (let through by an EasyList exception) and an ad verifier.
+  - id: adobe-launch
+    rule: '||assets.adobedtm.com^$script'
+    why: "Adobe's tag manager (Launch): it loads a site's analytics and marketing tags, no page content."
+  - id: doubleverify-tag
+    rule: '||doubleverify.com^$script'
+    why: "DoubleVerify's tag: it measures where ads are seen and whether by people, no page content."
+
+  # Sign-in widgets (nothing here signs in).
+  - id: google-sign-in
+    rule: '||accounts.google.com/gsi/$script'
+    why: "Google's sign-in client: it draws a sign-in button and prompt, no page content."
+  - id: apple-sign-in
+    rule: '||appleid.cdn-apple.com/appleauth/$script'
+    why: "Apple's sign-in script: it draws a sign-in button, no page content."
+
+  # A video player: its placeholder stays when the script is blocked, so readiness skips it.
+  - id: youtube-player
+    rule: '||youtube.com/s/player/*/base.js$script'
+    why: "YouTube's video player: it plays the video, no page content."
+    leaves: '#player.skeleton'
+
+  # Video segments fetched as data; another page build shows a spinner while they fail.
+  - id: youtube-video-segments
+    media: '||googlevideo.com/videoplayback$xhr,media'
+    why: "YouTube's video segments: the video's bytes, no page content."
+    leaves: '#movie_player'

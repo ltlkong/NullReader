@@ -1,0 +1,20 @@
+--- a/src/conn.rs
++++ b/src/conn.rs
+@@ -259,12 +259,13 @@
+         retries: u32,
+         headers: &ConnectHeaders,
+     ) -> Result<Self> {
++        // The write buffer is left unbounded, tungstenite's default: a cap
++        // refuses any one command larger than it (`WriteBufferFull`), which
++        // ends the writer and fails every later command on the
++        // connection, and a command is as large as what it carries (a
++        // `Fetch.fulfillRequest` body, as base64).
+         let mut config = WebSocketConfig::default();
+ 
+-        // Cap the internal write buffer so a slow receiver cannot cause
+-        // unbounded memory growth (default is usize::MAX).
+-        config.max_write_buffer_size = 4 * 1024 * 1024;
+-
+         if !*WEBSOCKET_DEFAULTS {
+             config.max_message_size = None;
+             config.max_frame_size = None;

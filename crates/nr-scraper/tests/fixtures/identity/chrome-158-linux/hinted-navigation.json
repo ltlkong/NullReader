@@ -1,0 +1,27 @@
+{
+  "about": "Google Chrome 158.0.8127.88 on Linux (arm64), a fresh profile: its second navigation to an origin whose first response had Accept-CH with these hints (a script setting location.href), as the drift check's endpoint received it. Pseudo-headers left out; the referer's port removed.",
+  "accept_ch": ["Sec-CH-UA-Arch", "Sec-CH-UA-Bitness", "Sec-CH-UA-Full-Version-List", "Sec-CH-UA-Model", "Sec-CH-UA-Platform-Version", "Sec-CH-UA-WoW64", "Sec-CH-UA-Full-Version", "Sec-CH-UA-Form-Factors"],
+  "headers": [
+    ["sec-ch-ua", "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\""],
+    ["sec-ch-ua-mobile", "?0"],
+    ["sec-ch-ua-full-version", "\"158.0.8127.88\""],
+    ["sec-ch-ua-arch", "\"arm\""],
+    ["sec-ch-ua-platform", "\"Linux\""],
+    ["sec-ch-ua-platform-version", "\"\""],
+    ["sec-ch-ua-model", "\"\""],
+    ["sec-ch-ua-bitness", "\"64\""],
+    ["sec-ch-ua-wow64", "?0"],
+    ["sec-ch-ua-full-version-list", "\"Chromium\";v=\"158.0.8127.88\", \"Not.A/Brand\";v=\"24.0.0.0\", \"Google Chrome\";v=\"158.0.8127.88\""],
+    ["sec-ch-ua-form-factors", "\"Desktop\""],
+    ["upgrade-insecure-requests", "1"],
+    ["user-agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"],
+    ["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"],
+    ["sec-fetch-site", "same-origin"],
+    ["sec-fetch-mode", "navigate"],
+    ["sec-fetch-dest", "document"],
+    ["referer", "https://localhost/"],
+    ["accept-encoding", "gzip, deflate, br, zstd"],
+    ["accept-language", "en-US,en;q=0.9"],
+    ["priority", "u=0, i"]
+  ]
+}

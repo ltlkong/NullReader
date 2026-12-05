@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<title>Pricing – Acme</title>
+<meta name="description" content="Plans for every team.">
+<meta property="og:site_name" content="Acme">
+<meta property="og:description" content="Plans for every team.">
+<meta property="og:image" content="/images/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="theme-color" content="#0b5fff">
+<meta name="msapplication-TileColor" content="rgb(11 95 255)">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="mask-icon" href="/mask.svg" color="hsl(220 100% 52%)">
+<script type="application/ld+json">
+{"@context": "https://schema.org", "@graph": [
+  {"@type": "WebSite", "name": "Acme", "url": "https://acme.example/"},
+  {"@type": "Organization", "name": "Acme Inc.", "slogan": "Tools that last",
+   "logo": {"@type": "ImageObject", "url": "/images/logo-512.png", "width": 512, "height": 512}}
+]}
+</script>
+<style>
+:root { --brand: #0b5fff; --ink: #1a1a2e; --font: "Inter", system-ui, sans-serif; background: #fafafa }
+body { color: var(--ink); font: 16px/1.5 var(--font) }
+a { color: var(--brand) }
+.hidden-link { display: none }
+.cta { background: var(--brand); color: white; font-weight: 600 }
+h1 { font-family: Georgia, serif; font-size: 2.5rem }
+h2 { color: var(--missing, #444) }
+</style>
+</head>
+<body>
+<header>
+  <a href="/" class="home"><img src="/images/acme.svg" alt="Acme" width="120" height="32"></a>
+  <nav><a class="hidden-link" href="/secret">Hidden</a><a href="/pricing">Pricing</a></nav>
+</header>
+<main>
+<h1>Pricing</h1>
+<p>Simple plans for every team, billed monthly.</p>
+<button class="cta">Start free</button>
+<h2>Questions</h2>
+<p>Write to us any time.</p>
+</main>
+</body>
+</html>

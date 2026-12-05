@@ -1,0 +1,36 @@
+# Clippy's settings. The scrapers' crates and packages/cdp-pilot have a
+# clippy.toml of their own, which repeats these but the `redis` rule (no
+# scraper's manifest names `redis`) and adds the scrapers' rule, no fixed
+# waits: clippy reads the nearest file alone.
+
+# A test may unwrap and print.
+allow-unwrap-in-tests = true
+allow-print-in-tests = true
+
+# Names the docs write as words, not code.
+doc-valid-idents = [
+    "AngularJS", "BoringSSL", "ClearURLs", "ClientHello", "CommonMark",
+    "DevTools", "DOMContentLoaded", "EasyList", "EasyPrivacy", "MathML", "OpenAPI",
+    "PyPI", "RDFa", "SimHash", "XPath", "..",
+]
+
+# Valkey is spoken to in one place, the storage layer's folder
+# (crates/nr-shared/src/valkey/), which expects these where it is declared;
+# only nr-shared's manifest names `redis`.
+disallowed-types = [
+    { path = "redis::Client", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::Cmd", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::Pipeline", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::Script", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::Value", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::RedisError", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::aio::ConnectionManager", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::aio::MultiplexedConnection", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+]
+disallowed-methods = [
+    { path = "redis::cmd", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::pipe", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::Client::open", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::Script::new", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "redis::from_redis_value", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+]

@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>https://shop.test/sitemap-1.xml</loc><lastmod>2026-11-01T00:00:00+00:00</lastmod></sitemap>
+  <sitemap><loc> https://shop.test/sitemap-2.xml.gz </loc></sitemap>
+  <sitemap><loc>sitemap-3.xml</loc></sitemap>
+  <sitemap><loc>https://shop.test/sitemap-1.xml</loc></sitemap>
+  <url><loc>https://shop.test/not-a-sitemap-entry</loc></url>
+</sitemapindex>

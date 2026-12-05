@@ -1,0 +1,29 @@
+--- a/src/handler/mod.rs
++++ b/src/handler/mod.rs
+@@ -877,19 +877,17 @@
+                                 if msg.is_navigation() {
+                                     let (req, tx) = msg.split();
+                                     let nav_id = self.next_navigation_id();
++                                    // Only queued, as `on_target_message` does
++                                    // on the `Stream` path: the frame manager
++                                    // sends it once, with the frame id set, as
++                                    // `TargetEvent::NavigationRequest` below.
++                                    // Sending it here as well put every
++                                    // `Page.navigate` on the wire twice.
+                                     target.goto(FrameRequestedNavigation::new(
+                                         nav_id,
+-                                        req.clone(),
++                                        req,
+                                         self.config.request_timeout,
+                                     ));
+-                                    if let Ok(call_id) =
+-                                        ws_submit!(req.method.clone(), req.session_id, req.params)
+-                                    {
+-                                        self.pending_commands.insert(
+-                                            call_id,
+-                                            (PendingRequest::Navigate(nav_id), req.method, now),
+-                                        );
+-                                    }
+                                     self.navigations.insert(
+                                         nav_id,
+                                         NavigationRequest::Navigate(

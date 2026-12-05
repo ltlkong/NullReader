@@ -1,0 +1,74 @@
+# Config for the Docker deployment (compose.yml). Every service reads this file.
+# Addresses are compose service names. entrypoint.sh can override them from
+# VALKEY_URL, POSTGRES_URL, PLANNER_URL, WORKER_URL and S3_ENDPOINT.
+# To use your own file instead, mount it and set NR_CONFIG to its path.
+# The credentials match the compose containers, which are not published.
+# See config.example.yaml for every key.
+
+valkey_url: redis://valkey:6379
+postgres_url: postgres://nullreader:nullreader@postgres:5432/nullreader
+planner_url: http://planner:8090
+worker_url: http://worker:8092
+# Log format: text or json.
+# log_format: text
+
+# gateway:
+#   addr: 0.0.0.0:8088
+
+planner:
+  # addr: 0.0.0.0:8090
+  # Formats for a request that names none.
+  default_formats: [markdown]
+  # default_country: US
+  # Scrapers that serve requests, lightest first.
+  ladder: [wreqlightpanda, chrome]
+  formats:
+    links: links
+    sitemap: sitemap
+    selected: selected
+  # Scraper used for robots.txt and sitemap files.
+  files_kind: wreqonly
+
+# Requests go out directly from this machine unless proxies are added
+# (POST /v1/proxies, or a file at /var/lib/nullreader/proxies.yaml before first start).
+# proxies:
+#   use_local: true
+
+worker:
+  # addr: 0.0.0.0:8092
+  proxies_file: /var/lib/nullreader/proxies.yaml
+  seeds:
+    judge:
+      - { name: base, dir: /opt/nullreader/seed/scraper/judge }
+    actions:
+      - { name: base, dir: /opt/nullreader/seed/scraper/actions }
+    planner:
+      - { name: base, dir: /opt/nullreader/seed/planner }
+    url-clean:
+      - { name: base, dir: /opt/nullreader/seed/url-clean }
+    parser:
+      - { name: base, dir: /opt/nullreader/seed/parser }
+  # Results are stored in the `s3` container. Keep exactly one endpoint line.
+  stores:
+    local:
+      - id: local
+        endpoint: http://s3:9000
+        bucket: nullreader
+        access_key: nullreader
+        secret_key: nullreader-secret
+
+# Relay for rendered pages. entrypoint.sh sets host to the container name;
+# keep exactly one host line. The CA comes from the relay-ca service.
+light:
+  relay:
+    host: 127.0.0.1
+    ca_cert: /var/lib/nullreader/relay-ca/ca.pem
+    ca_key: /var/lib/nullreader/relay-ca/ca.key
+
+# Renderer of the wreqlightpanda scraper.
+lightpanda:
+  cdp_url: ws://lightpanda:9222/
+
+# Browser of the chrome scraper; it shares the chrome container's network.
+chrome:
+  cdp_url: http://127.0.0.1:9222

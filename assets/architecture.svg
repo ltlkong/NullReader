@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 866" width="1320" height="866" role="img" aria-labelledby="title desc">
+  <title id="title">NullReader service topology</title>
+  <desc id="desc">API clients and agents reach the Gateway through REST or MCP over HTTP. The Gateway forwards task creation to the Planner, and task reads and downloads to the Worker. The Planner and Worker connect to the SQL task database and task coordinator. Scrapers and parsers claim jobs and report outcomes through the task coordinator. They exchange source and result objects with the Worker over internal HTTP, and the Worker reads and writes object storage.</desc>
+  <defs>
+    <path id="head" d="M-8 -5L0 0L-8 5Z"/>
+    <style>
+      text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: #14253e; }
+      .title { font-size: 38px; font-weight: 740; }
+      .label { font-size: 17px; font-weight: 650; }
+      .node { font-size: 23px; font-weight: 720; }
+      .body { font-size: 17px; fill: #38536e; }
+      .note { font-size: 16px; fill: #38536e; }
+      .service { fill: #fff; stroke: #b4c7e2; stroke-width: 1.5; }
+      .store { fill: #eaf5f1; stroke: #a8d1c4; stroke-width: 1.5; }
+      .bus { fill: #f0ebfb; stroke: #c8b4e8; stroke-width: 1.5; }
+      .external { fill: #edf2f8; stroke: #cbd8e7; stroke-width: 1.5; }
+      .line { fill: none; stroke-width: 2.8; stroke-linejoin: round; }
+      .http { stroke: #225cc0; }
+      .coord { stroke: #7642a8; stroke-dasharray: 7 6; }
+      .data { stroke: #237460; }
+      .http-fill { fill: #225cc0; }
+      .coord-fill { fill: #7642a8; }
+      .data-fill { fill: #237460; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1318" height="864" rx="26" fill="#f8faff" stroke="#c9d7ea"/>
+  <text x="59" y="61" class="title">NullReader service topology</text>
+  <text x="59" y="94" class="body">Default deployment · API, task coordination, and artifact storage</text>
+
+  <g aria-label="Connection legend">
+    <path d="M743 89h24" class="line http"/>
+    <text x="777" y="95" class="note">HTTP / CDP</text>
+    <path d="M879 89h24" class="line coord"/>
+    <text x="912" y="95" class="note">Queue / Pub/Sub</text>
+    <path d="M1044 89h24" class="line data"/>
+    <text x="1077" y="95" class="note">SQL / object API</text>
+  </g>
+
+  <g aria-label="HTTP connections">
+    <path d="M265 177H359" class="line http"/>
+    <use href="#head" x="359" y="177" class="http-fill"/>
+    <text x="312" y="165" text-anchor="middle" class="note">REST / MCP</text>
+
+    <path d="M417 226V266H191V309" class="line http"/>
+    <use href="#head" transform="translate(191 309) rotate(90)" class="http-fill"/>
+    <text x="221" y="255" class="label http-fill">Create task</text>
+
+    <path d="M611 177H927V284H1029V309" class="line http"/>
+    <use href="#head" transform="translate(1029 309) rotate(90)" class="http-fill"/>
+    <text x="644" y="165" class="label http-fill">Task status / downloads</text>
+
+    <path d="M294 425V452H1008V431" class="line http"/>
+    <use href="#head" transform="translate(1008 431) rotate(-90)" class="http-fill"/>
+    <text x="440" y="441" class="label http-fill">Read child artifacts / write map and search lists</text>
+
+    <path d="M253 674H219V635" class="line http"/>
+    <use href="#head" transform="translate(219 635) rotate(-90)" class="http-fill"/>
+    <text x="230" y="647" class="note">CDP</text>
+
+    <path d="M253 703H207" class="line http"/>
+    <use href="#head" transform="translate(207 703) rotate(180)" class="http-fill"/>
+
+    <path d="M380 754V798H1219V431M951 754V798" class="line http"/>
+    <use href="#head" transform="translate(1219 431) rotate(-90)" class="http-fill"/>
+    <text x="411" y="827" class="label http-fill">Blob HTTP · Scraper PUTs source · Parser GETs source and PUTs outputs</text>
+  </g>
+
+  <g aria-label="Persistent store connections">
+    <path d="M320 367H529" class="line data"/>
+    <use href="#head" x="529" y="367" class="data-fill"/>
+    <text x="339" y="353" class="label data-fill">Create / finalize tasks</text>
+
+    <path d="M985 367H775" class="line data"/>
+    <use href="#head" transform="translate(775 367) rotate(180)" class="data-fill"/>
+    <text x="797" y="353" class="label data-fill">Read / maintain tasks</text>
+
+    <path d="M1135 315V232" class="line data"/>
+    <use href="#head" transform="translate(1135 232) rotate(-90)" class="data-fill"/>
+    <text x="1150" y="271" class="label data-fill">GET / PUT</text>
+  </g>
+
+  <g aria-label="Task coordinator connections">
+    <path d="M190 425V526H497" class="line coord"/>
+    <use href="#head" x="497" y="526" class="coord-fill"/>
+    <text x="223" y="512" class="label coord-fill">Enqueue · read route stats</text>
+
+    <path d="M1080 425V526H808" class="line coord"/>
+    <use href="#head" transform="translate(808 526) rotate(180)" class="coord-fill"/>
+    <text x="824" y="512" class="label coord-fill">Read live state · maintenance</text>
+
+    <path d="M380 649V621H559V589" class="line coord"/>
+    <use href="#head" transform="translate(559 589) rotate(-90)" class="coord-fill"/>
+    <text x="317" y="609" class="label coord-fill">Claim scrape · report outcome</text>
+
+    <path d="M951 649V621H746V589" class="line coord"/>
+    <use href="#head" transform="translate(746 589) rotate(-90)" class="coord-fill"/>
+    <text x="762" y="609" class="label coord-fill">Claim parse · report artifacts</text>
+  </g>
+
+  <g aria-label="Client">
+    <rect x="60" y="137" width="205" height="80" rx="13" class="external"/>
+    <text x="77" y="169" class="node">Client</text>
+    <text x="77" y="195" class="body">Submit tasks, get files</text>
+  </g>
+  <g aria-label="Gateway">
+    <rect x="365" y="130" width="246" height="96" rx="13" class="service"/>
+    <text x="383" y="165" class="node">Gateway</text>
+    <text x="383" y="193" class="body">REST API and MCP tools</text>
+  </g>
+  <g aria-label="Object storage">
+    <rect x="985" y="130" width="270" height="96" rx="13" class="store"/>
+    <text x="1003" y="165" class="node">Object storage</text>
+    <text x="1003" y="193" class="body">Source documents and artifacts</text>
+  </g>
+  <g aria-label="Planner">
+    <rect x="60" y="315" width="260" height="110" rx="13" class="service"/>
+    <text x="78" y="351" class="node">Planner</text>
+    <text x="78" y="380" class="body">Schedule tasks · rank routes</text>
+    <text x="78" y="403" class="body">Apply attempt feedback</text>
+  </g>
+  <g aria-label="SQL task database">
+    <rect x="535" y="320" width="234" height="100" rx="13" class="store"/>
+    <text x="553" y="355" class="node">Task database</text>
+    <text x="553" y="383" class="body">Durable task records</text>
+  </g>
+  <g aria-label="Storage and tasks Worker">
+    <rect x="985" y="315" width="270" height="110" rx="13" class="service"/>
+    <text x="1003" y="351" class="node">Worker</text>
+    <text x="1003" y="380" class="body">Serve blobs and task details</text>
+    <text x="1003" y="403" class="body">Manage objects and retention</text>
+  </g>
+  <g aria-label="Work queues and live state">
+    <rect x="503" y="478" width="299" height="105" rx="13" class="bus"/>
+    <text x="521" y="514" class="node">Task coordinator</text>
+    <text x="521" y="541" class="body">Work pools · live state · events</text>
+    <text x="521" y="564" class="body">Storage keys and route statistics</text>
+  </g>
+  <g aria-label="Browser renderers">
+    <rect x="58" y="563" width="230" height="66" rx="13" class="external"/>
+    <text x="75" y="591" class="node">Browser renderers</text>
+    <text x="75" y="615" class="body">Light and full-browser</text>
+  </g>
+  <g aria-label="Target websites">
+    <rect x="58" y="661" width="143" height="83" rx="13" class="external"/>
+    <text x="75" y="694" class="node">Websites</text>
+    <text x="75" y="721" class="body">Page content</text>
+  </g>
+  <g aria-label="Scraper replicas">
+    <rect x="253" y="649" width="255" height="105" rx="13" class="service"/>
+    <text x="271" y="685" class="node">Scrapers</text>
+    <text x="271" y="713" class="body">Fetch, render, judge pages</text>
+    <text x="271" y="736" class="body">Write source and screenshots</text>
+  </g>
+  <g aria-label="Parser replicas">
+    <rect x="831" y="649" width="263" height="105" rx="13" class="service"/>
+    <text x="849" y="685" class="node">Parsers</text>
+    <text x="849" y="713" class="body">Read captured pages by key</text>
+    <text x="849" y="736" class="body">Emit Markdown, HTML, JSON</text>
+  </g>
+</svg>

@@ -1,0 +1,40 @@
+# Proxy seeds, loaded into Valkey the first time a worker starts (copy this
+# file to seed/proxies.yaml, the file `worker.proxies_file` names by default,
+# which git ignores: it holds credentials).
+#
+# Each item has the fields of the body of POST /v1/proxies and is validated
+# the same way:
+#
+#   id           1-128 of letters, digits, `-`, `_`, `.`; not only dots
+#   kind         `isp` (one fixed exit) or `rotating` (a gateway where a session
+#                token picks the exit). `local`, this machine's own IP, is built
+#                in and cannot be defined here.
+#   url          the proxy URL. A rotating seed's contains `{session}` where the
+#                provider expects the session token; an isp seed's does not.
+#   market       optional ISO country code the seed is bought for (the country
+#                an exit comes out in is the one its check measures)
+#   sticky_ms    required of a rotating seed, a second (1000) or more: how long
+#                a session keeps its exit IP, in milliseconds
+#   group        optional: seeds from one provider that sites tend to judge
+#                together (1-128 of letters, digits, `-`, `_`, `.`). Their uses
+#                count against the per-site limit together as well as each
+#                apart, and a proxy that refuses a site's tunnel leaves the whole
+#                group out there for a while. Without it a seed is its own group.
+#
+# The file is read once: after the first load Valkey holds the seeds, and
+# changes go through the proxy API (/v1/proxies). Seeds deleted there stay
+# deleted; editing this file later has no effect. An invalid item stops the
+# worker from starting. Seeds are stored unchecked; the periodic proxy check
+# measures them.
+
+- id: isp-example
+  kind: isp
+  url: http://user:password@proxy.example.invalid:8080
+  market: US
+  group: example-isp-us
+
+- id: rotating-example
+  kind: rotating
+  url: http://user-session-{session}:password@gateway.example.invalid:7000
+  market: DE
+  sticky_ms: 600000

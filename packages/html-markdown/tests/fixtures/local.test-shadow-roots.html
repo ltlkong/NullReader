@@ -1,0 +1,9 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Shadow roots</title></head>
+<body><main>
+<h1>Shadow roots</h1>
+<product-card><template shadowrootmode="open"><style>h2 { margin: 0; }</style><h2><slot name="title"></slot></h2><p>Declarative shadow text inside the card.</p><slot></slot></template><span slot="title">Slotted card title</span><span>The card's own child, slotted by default.</span></product-card>
+<price-tag><template shadowrootmode="open"><span class="currency">$</span><span class="amount">12</span><span class="cents">.99</span></template></price-tag>
+<script-card><template shadowrootmode="open"><p>Text a script put in an open shadow root.</p></template></script-card>
+<script>customElements.define('script-card', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<p>Text a script put in an open shadow root.</p>'; } });</script>
+</main>
+</body></html>

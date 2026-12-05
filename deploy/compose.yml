@@ -1,0 +1,182 @@
+# nullreader: our services from one image (Dockerfile here, our binaries
+# only), everything else from its own upstream image: Valkey, Postgres, RustFS
+# (S3), Lightpanda and Chromium.
+#
+#   docker compose -f deploy/compose.yml up -d --build
+#   curl -s localhost:8088/healthz
+#
+# Only the gateway is published: on 127.0.0.1:8088, or NULLREADER_PORT
+# (`8080`, `0.0.0.0:8088`, ...). The parser and the light and wreq scrapers
+# take their work from Valkey and scale: `up -d --scale parser=2`. The chrome
+# scraper shares its browser's network and does not.
+name: nullreader
+
+x-service: &service
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: ${NULLREADER_IMAGE:-nullreader:latest}
+  restart: unless-stopped
+  environment:
+    RUST_LOG: ${RUST_LOG:-info}
+  depends_on:
+    valkey: { condition: service_healthy }
+    postgres: { condition: service_healthy }
+    s3: { condition: service_started }
+
+services:
+  # ---- infrastructure ------------------------------------------------------
+  valkey:
+    image: valkey/valkey:9.2.1-alpine   # 9 or later: the services use HSETEX
+    command: ["valkey-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
+    volumes: ["valkey:/data"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 3s
+      retries: 20
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: nullreader
+      POSTGRES_PASSWORD: nullreader
+      POSTGRES_DB: nullreader
+      TZ: UTC
+      PGTZ: UTC
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nullreader -d nullreader"]
+      interval: 3s
+      retries: 20
+    restart: unless-stopped
+
+  s3:
+    image: rustfs/rustfs:1.0.7
+    environment:
+      RUSTFS_ACCESS_KEY: nullreader
+      RUSTFS_SECRET_KEY: nullreader-secret
+    volumes: ["s3:/data"]
+    restart: unless-stopped
+
+  # ---- the relay CA ----------------------------------------------------------
+  # Made once, then this container exits. The scrapers get the key and the
+  # certificate; the renderers get the certificate alone.
+  relay-ca:
+    <<: *service
+    command: ["relay-ca"]
+    restart: "no"
+    depends_on: {}
+    volumes:
+      - relay-ca:/var/lib/nullreader/relay-ca
+      - relay-ca-public:/var/lib/nullreader/relay-ca-public
+
+  # ---- the renderers, from their own images ----------------------------------
+  # Lightpanda (AGPL-3.0) is pulled from its official image by whoever runs
+  # this file; nullreader does not contain or distribute it. It never reaches
+  # a site itself: each page's requests go through the scraper's relay.
+  lightpanda:
+    image: lightpanda/browser:1.0.6
+    command:
+      - /bin/lightpanda
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "9222"
+      - --advertise-host
+      - lightpanda
+      - --ca-cert
+      - /relay-ca/ca.pem
+      - --http-timeout
+      - "0"
+      - --http-connect-timeout
+      - "0"
+      - --load-resources
+      - iframe
+      - --log-level
+      - info
+    environment:
+      LIGHTPANDA_DISABLE_TELEMETRY: "true"
+    volumes: ["relay-ca-public:/relay-ca:ro"]
+    depends_on:
+      relay-ca: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  # Chromium (headless-shell), for the chrome scraper, which runs in this
+  # container's network: the scraper's local ports (its proxy forwarder, its
+  # identity capture) are on 127.0.0.1 for both. DevTools listens there only.
+  # The flag is the scraper's own for a browser it launches (stock Chrome
+  # passing as a person's: navigator.webdriver false).
+  chrome:
+    image: chromedp/headless-shell:159.0.8154.59
+    entrypoint: ["/headless-shell/headless-shell"]
+    command:
+      - --no-sandbox
+      - --use-gl=angle
+      - --use-angle=swiftshader
+      - --remote-debugging-address=127.0.0.1
+      - --remote-debugging-port=9222
+      - --disable-blink-features=AutomationControlled
+    init: true
+    # Chromium's tabs share /dev/shm; Docker's default 64 MB is too little.
+    shm_size: 1gb
+    restart: unless-stopped
+
+  # ---- nullreader ------------------------------------------------------------
+  # The worker first: it applies the migrations and loads the seeds; each
+  # other service waits for it (entrypoint.sh).
+  worker:
+    <<: *service
+    command: ["worker"]
+
+  gateway:
+    <<: *service
+    command: ["gateway"]
+    ports: ["${NULLREADER_PORT:-127.0.0.1:8088}:8088"]
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "-o", "/dev/null", "http://127.0.0.1:8088/healthz"]
+      interval: 10s
+      start_period: 60s
+
+  planner:
+    <<: *service
+    command: ["planner"]
+
+  parser:
+    <<: *service
+    command: ["parser"]
+
+  scraper-wreq:
+    <<: *service
+    command: ["scraper-wreq"]
+
+  scraper-wreqlightpanda:
+    <<: *service
+    command: ["scraper-wreqlightpanda"]
+    volumes: ["relay-ca:/var/lib/nullreader/relay-ca:ro"]
+    depends_on:
+      lightpanda: { condition: service_started }
+      relay-ca: { condition: service_completed_successfully }
+      valkey: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      s3: { condition: service_started }
+
+  scraper-chrome:
+    <<: *service
+    command: ["scraper-chrome"]
+    # In the browser's network (see `chrome`): no ports, networks or scaling
+    # of its own. It is restarted when the browser container is.
+    network_mode: "service:chrome"
+    depends_on:
+      chrome: { condition: service_started, restart: true }
+      valkey: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      s3: { condition: service_started }
+
+volumes:
+  valkey:
+  postgres:
+  s3:
+  relay-ca:
+  relay-ca-public:

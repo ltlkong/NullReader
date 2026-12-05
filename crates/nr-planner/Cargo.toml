@@ -1,0 +1,69 @@
+[package]
+name = "nr-planner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The tasks' records in Postgres (`nr_shared::records`): a task's two
+# writes, and the answers its sync requests missed.
+nr-shared = { workspace = true, features = ["postgres"] }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+# What its planning trait fails with (`PlanError`).
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+url.workspace = true
+# The site template an address is under (`services/templates`).
+url-templates.workspace = true
+# Its seed: the site actions, read from YAML, each `site` a pattern over
+# the task's address.
+serde-saphyr.workspace = true
+arc-swap.workspace = true
+# A crawl's `include` and `exclude` too (`services/crawl/patterns.rs`).
+regex.workspace = true
+# A crawl that keeps to the site's robots.txt asks each address of its
+# rules (`services/robots/`).
+texting_robots.workspace = true
+# A crawl's, a map's or a search's state kept as JSON under the parent,
+# the pages' links, the sitemap files' addresses and the result pages'
+# values read, and a map's or a search's list written (`services/site_walk/`,
+# `services/child_files/`, `services/search/`), as bytes the worker's storage takes.
+serde_json.workspace = true
+bytes.workspace = true
+# Bing's redirect of a result's link carries its target in base64url
+# (`services/search/engines/bing.rs`).
+base64.workspace = true
+# The requests the gateway forwards (`POST /v1/scrape`, `POST /v1/crawl`,
+# `POST /v1/map`, `POST /v1/search`, `GET /v1/capabilities`), served as the gateway serves
+# its own.
+axum.workspace = true
+# The sync requests waiting for their answers (`services/requests/waiters`).
+dashmap.workspace = true
+# A request's selectors checked as their parser reads them
+# (`helpers/selectors.rs`): a CSS selector compiled, an XPath parsed.
+scraper.workspace = true
+parsec-xpath.workspace = true
+
+[dev-dependencies]
+# What its tests against a Valkey of their own do with it (`valkey::Kv`).
+nr-shared = { workspace = true, features = ["postgres", "testing"] }
+nr-testing.workspace = true
+# Paused, manually advanced time in async tests (`start_paused`), and the
+# tests' own channels.
+tokio = { workspace = true, features = ["sync", "test-util"] }
+# Requests sent to its routes in its tests (`ServiceExt::oneshot`).
+tower = { workspace = true, features = ["util"] }
+# A Postgres not reached, as the records tell it (`records::Error`), in
+# its tests' records in memory.
+sqlx.workspace = true

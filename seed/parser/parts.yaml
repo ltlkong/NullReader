@@ -1,0 +1,144 @@
+# The parsers' seed (the seed kind `parser`, worker.seeds.parser; read and checked only by the
+# parsers, nr_parser's page side): the parts of a page a parser reads apart from its
+# content (nr_parser::PageParts). What it draws otherwise than its markup says, its frame, the
+# dialogs open over it, the lines of short links at the ends of its Markdown, and its pager's
+# links to the next and previous page: the parsers leave out what is drawn otherwise, the
+# Markdown leaves the frame and the notices out, the links parser says where a link stands
+# and which leads to the next and previous page, and the records parser tells a pager by its
+# words. Each is read of what the page shows, the parse's one reading of it by its markup and
+# its own style (html_markdown::ParsedPage), which no seed names. In one set only. The rules but `drawn_otherwise` name
+# the frame, the notices, the frame lines and the pager's words.
+#
+# A directory is the starting content of one named set of the kind: loaded, uploaded and
+# followed as every kind of seed data is (nr_shared::seed), stored as written and checked by
+# each parser that takes it (refused: the parts in use stay; no parser starts without it).
+#
+# The judge's own counts keep the coarse frame (the judge seed's lists.yaml `page-frame`: every
+# header, nav and footer, read by `unframed_shown_text`, the conditions that name it and the
+# in-page probe's `frame`). The finer rule below keeps a header that titles the page and a
+# header or footer of a section; read by the judge, it would turn a page whose only content is
+# a site banner in an `<article>` (donotcall.gov, the conformance case
+# donotcall.gov-drawn-200-content-element-empty-site-banner-in-an-article) from frame-only into
+# whole, if that banner were counted as the page's content: a page's frame for its judgement is not what a reader skips.
+
+# What a page draws otherwise than its markup says, by style sheets its HTML does not carry:
+# its markup is not what a reader sees, so the parsers leave it out with all it holds.
+#   - YouTube's rolling number (a watch page's view count): each of its places holds the digits
+#     0 to 9 three times, of which the site's style sheets show one; read from the markup, every
+#     digit is written, one a line. The count is on the page besides (its holder's
+#     `aria-label`, the description's table).
+drawn_otherwise:
+  - yt-animated-rolling-number
+
+# The page's frame, by the site's own marking, never guessed from where a block sits. An element
+# is, in this order:
+#   - its navigation (`navigation`): left out, but what it holds of `article_or_main` (shown and
+#     not over the page as a notice), and all of it when it shows a heading of its own (out of a
+#     navigation inside it) and more than `off_site_share` of its shown links lead to another
+#     host than the page's (a directory of other sites, such as a portal's language lists);
+#   - a footer wherever it stands (`footer_anywhere`);
+#   - a sidebar (`sidebar`) in no `article_or_main` whose text stands mostly in its links: more
+#     than `sidebar_link_share` of its characters, white space collapsed (a site's category list,
+#     not a note it marked complementary);
+#   - nothing more inside a section (`sections`, by their tags);
+#   - a footer (`footer`);
+#   - a banner (`banner`) that shows no heading (`headings`, shown, out of a navigation inside
+#     it): one that shows a heading titles the page.
+# A link is `links`; one inside another counts as the outer one.
+frame:
+  navigation: [nav, '[role=navigation]']
+  footer_anywhere: ['[role=contentinfo]']
+  sidebar: [aside, '[role=complementary]']
+  sidebar_link_share: 0.5
+  sections: [article, aside, main, section]
+  footer: [footer]
+  banner: [header, '[role=banner]']
+  headings: [h1, h2, h3, h4, h5, h6, '[role=heading]']
+  article_or_main: [article, main, '[role=article]', '[role=main]']
+  links: ['a[href]']
+  off_site_share: 0.5
+
+# The dialogs open over the page that no notice list names (a consent, sign-in, newsletter or
+# promotion dialog of the site's own making), each left out as a notice with its lone holder:
+# what holds it up to the body with no content of the page beside it, its backdrop too.
+#   - a dialog: an element `selectors` selects, the outermost of each;
+#   - over the page: shown (neither it nor an element around it hidden), holding content (text
+#     with characters, or an element drawn with no text, `content`), and with content of the
+#     page beside its lone holder (a dialog holding all the page's content is the page);
+#   - not named by the title: none of its headings (frame `headings`) reads, white space
+#     collapsed and case aside, as a part of the document's `<title>` split by
+#     `title_separators` (a pattern): an address opened to show a dialog's content (a product
+#     over a listing) puts its name in the title; a notice does not.
+# A box fixed over the page with no dialog's markup is not told: a parsed page has no drawing.
+dialogs:
+  selectors: ['dialog[open]', '[role="dialog"]', '[role="alertdialog"]', '[aria-modal="true"]']
+  content:
+    - img
+    - picture
+    - video
+    - audio
+    - canvas
+    - iframe
+    - object
+    - embed
+    - textarea
+    - select
+    - svg
+    - input
+  title_separators: ' [|\-–—] |: '
+
+# The page's frame where its markup names none, on a page holding no `article_or_main`
+# (pages laid out in tables): the lines of short links at the Markdown's start and end
+# (its logo, its menu, its login, its footer's links) are left out. A line is the frame's when it
+# holds nothing but links and images, at most `line_most_links` links, each of at most
+# `link_most_characters` characters and `link_most_words` words (`Apply to YC`, `Terms of
+# Service`; a title is longer), and the marks set between them; an end whose lines hold more
+# than `most_links` links and images is an index the page opens or closes on (fifty states, a
+# link a line), kept whole. The line work is the Markdown package's.
+frame_lines:
+  line_most_links: 12
+  link_most_characters: 24
+  link_most_words: 4
+  most_links: 24
+
+# Which of a page's links lead to its next and previous page, read in this order, the first
+# that tells: the link's `rel` (HTML's link types `next`, `prev` and `previous`, on a link or
+# on the head's `<link>`); the pager's numbers (the link labelled one more, or one less, than
+# the page number the pager marks current with `aria-current`, in the nearest block holding
+# both); else the link's label alone: arrows alone (`›`, `»`, `→`, `>`, `⟩`, `⇒` the next page;
+# `‹`, `«`, `←`, `<`, `⟨`, `⇐` the previous), or, its arrows taken off, one of the words below
+# (by language, as a page writes them), matched whole, in any case, white space folded ("Next
+# steps" is not "Next"). The rel, the arrows and the numbers are the parsers' code; the words
+# are these, by which the records parser also tells a pager's items. A word is the next page's
+# or the previous page's, never both, and none is blank. No link is followed and no address
+# guessed: a page that marks none of these has no next page.
+paging:
+  next:
+    en: [next, next page, go to next page, older, older posts, older entries]
+    de: [weiter, nächste, nächste seite]
+    fr: [suivant, page suivante]
+    es: [siguiente, página siguiente]
+    it: [successivo, pagina successiva]
+    pt: [próximo, próxima]
+    nl: [volgende]
+    sv: [nästa]
+    'no': [neste]
+    pl: [następna]
+    zh: [下一页, 下一頁, 下页]
+    ja: [次へ, 次のページ]
+    ko: [다음, 다음 페이지]
+    ru: [следующая, далее]
+  previous:
+    en: [previous, prev, previous page, go to previous page, newer, newer posts, newer entries]
+    de: [zurück, vorherige, vorherige seite]
+    fr: [précédent, page précédente]
+    es: [anterior, página anterior]
+    it: [precedente, pagina precedente]
+    nl: [vorige]
+    sv: [föregående]
+    'no': [forrige]
+    pl: [poprzednia]
+    zh: [上一页, 上一頁, 上页]
+    ja: [前へ, 前のページ]
+    ko: [이전, 이전 페이지]
+    ru: [предыдущая, назад]

@@ -1,0 +1,33 @@
+# Site actions: the actions stored for the pages of an address pattern, the
+# planner's seed. A request that sends no actions runs those stored for its address
+# as if it had sent them: the planner gives them to the task when it first plans it,
+# the first whose `site` the task's address matches, so the kinds that serve it are
+# those that run every verb they use, every route of the task runs them (after what
+# is done about the page as judged: a consent wall answered, a check passed), and
+# the page is walked only by their own `scroll`. A request that sends its own runs
+# those alone.
+#
+# An entry: `id` (unique across the sets), `site` (a pattern over the task's
+# address) and `steps`, written as a request's actions are (no `wait`). A step's
+# target (a `wait_for`'s, or the element a `click`, `type` or `select` acts on) is
+# waited for while the page is active, and no longer once the page is at rest
+# without it; its timeout bounds only a page that stays active. A step whose target
+# a page may lack says `optional: true`, and is passed over on such a page; any
+# other that does not fit the page fails the step as the site's, and another route
+# is tried.
+
+# A video's watch page: its comments come in as the page is walked down, and its
+# transcript, with its chapters, shows once the description is opened and the
+# transcript asked for. The walk goes 7 screens, about 5,000 px (5 to 7
+# screens of a view), at the browsers' 1366x768 window. A
+# video without a transcript (a live stream, one whose owner gave none) lacks the
+# button and the segment: each is passed over once the page is at rest without it,
+# and the page is delivered as it stands. The segment's 5 s bound a page
+# that stays active.
+- id: youtube-watch
+  site: '^https://([^/]+\.)?youtube\.com/watch([?#]|$)'
+  steps:
+    - { type: scroll, screens: 7 }
+    - { type: click, selector: 'ytd-watch-metadata #description-inline-expander #expand', optional: true }
+    - { type: click, selector: 'ytd-video-description-transcript-section-renderer button', optional: true }
+    - { type: wait_for, selector: 'transcript-segment-view-model', optional: true }

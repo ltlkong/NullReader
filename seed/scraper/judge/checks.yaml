@@ -1,0 +1,25 @@
+# The kinds of check a rule may name (`check`), by how each behaves and what it asks of a
+# visitor, and how a visitor gets past it (`passes`):
+#   unattended   with no hand on the page, only by waiting: what a browser waits out
+#   by-acting    by acting on it: a press of its one button, an answer to what it asks
+#   by-a-person  only by a person
+# Every `challenged` rule names one.
+
+# Lets the page through by itself.
+- id: passes-by-itself
+  passes: unattended
+# Submits its own form as it loads.
+- id: submits-itself
+  passes: unattended
+# Asks for nothing but a press of its one button.
+- id: one-button
+  passes: by-acting
+# Asks a person to solve a puzzle.
+- id: captcha
+  passes: by-a-person
+# Asks the visitor to answer a consent notice first.
+- id: consent
+  passes: by-acting
+# Asks the visitor to choose a country, market or language.
+- id: choose-market
+  passes: by-acting

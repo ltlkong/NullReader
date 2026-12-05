@@ -1,0 +1,1053 @@
+[
+ {
+  "name": "not found",
+  "html": "pages/not-found.html",
+  "status": 404,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "not_found",
+   "rule": "status-404",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "unauthorized",
+  "html": "pages/sign-in-required.html",
+  "status": 401,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "refused",
+   "rule": "status-401",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "forbidden status",
+  "html": "pages/sign-in-required.html",
+  "status": 403,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "refused",
+   "rule": "status-403",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "service unavailable",
+  "html": "pages/service-unavailable.html",
+  "status": 503,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "refused",
+   "rule": "status-5xx",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "status outside http",
+  "html": "pages/plain-empty.html",
+  "status": 999,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "refused",
+   "rule": "status-above-599",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "bare 4xx",
+  "html": "pages/blank.html",
+  "status": 418,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "refused",
+   "rule": "status-4xx-bare",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "too many requests status",
+  "html": "pages/sign-in-required.html",
+  "status": 429,
+  "headers": {
+   "retry-after": "30"
+  },
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "rate_limited",
+   "rule": "status-429",
+   "vendor": null,
+   "check": null,
+   "retry_after_ms": 30000
+  }
+ },
+ {
+  "name": "gone",
+  "html": "pages/not-found.html",
+  "status": 410,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "not_found",
+   "rule": "status-410",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "sent home",
+  "html": "pages/home.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/",
+  "document": "sent",
+  "expect": {
+   "means": "sent_home",
+   "rule": "sent-home",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "search sorry page with 429",
+  "html": "pages/sorry-check.html",
+  "status": 429,
+  "asked_url": "https://search.example/search?q=blue+mug",
+  "final_url": "https://search.example/sorry/index?continue=https://search.example/search%3Fq%3Dblue%2Bmug&q=EgQAAAAA",
+  "document": "drawn",
+  "expect": {
+   "means": "blocked",
+   "rule": "check-address-429",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "sent to a check address",
+  "html": "pages/site-check-form.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/verify?return=%2Fproducts%2Fblue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "challenged",
+   "rule": "check-address",
+   "vendor": null,
+   "check": "passes-by-itself"
+  }
+ },
+ {
+  "name": "sent to a sign-in page that carries the way back",
+  "html": "pages/sign-in-required.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/accounts/login/?next=/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "blocked",
+   "rule": "sent-to-sign-in",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "sent to another host's sign-in page that carries the way back",
+  "html": "pages/sign-in-required.html",
+  "status": 200,
+  "asked_url": "https://www.shop.example/products/blue-mug",
+  "final_url": "https://accounts.shop.example/signin?continue=https%3A%2F%2Fwww.shop.example%2Fproducts%2Fblue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "blocked",
+   "rule": "sent-to-sign-in",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "sent to a sign-in page with no way back",
+  "html": "pages/sign-in-required.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/login",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "a sign-in page asked for itself",
+  "html": "pages/sign-in-required.html",
+  "status": 200,
+  "asked_url": "https://shop.example/login?next=/products/blue-mug",
+  "final_url": "https://shop.example/login?next=/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "just a moment of the site's own",
+  "html": "pages/site-just-a-moment.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "challenged",
+   "rule": "challenge-heading",
+   "vendor": null,
+   "check": "passes-by-itself"
+  }
+ },
+ {
+  "name": "verifying text",
+  "html": "pages/site-verifying-text.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "challenged",
+   "rule": "challenge-text",
+   "vendor": null,
+   "check": "one-button"
+  }
+ },
+ {
+  "name": "check form",
+  "html": "pages/site-check-form.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "challenged",
+   "rule": "check-form",
+   "vendor": null,
+   "check": "one-button"
+  }
+ },
+ {
+  "name": "self-submitting form",
+  "html": "pages/site-self-submitting.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "challenged",
+   "rule": "self-submitting-form",
+   "vendor": null,
+   "check": "submits-itself"
+  }
+ },
+ {
+  "name": "script check",
+  "html": "pages/site-script-check.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "challenged",
+   "rule": "script-check",
+   "vendor": null,
+   "check": "passes-by-itself"
+  }
+ },
+ {
+  "name": "captcha widget",
+  "html": "pages/site-captcha-widget.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "challenged",
+   "rule": "captcha-widget",
+   "vendor": null,
+   "check": "captcha"
+  }
+ },
+ {
+  "name": "captcha vendor frame",
+  "html": "pages/site-captcha-frame.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "challenged",
+   "rule": "captcha-vendor-frame",
+   "vendor": null,
+   "check": "captcha"
+  }
+ },
+ {
+  "name": "captcha asked",
+  "html": "pages/site-captcha-asked.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "challenged",
+   "rule": "captcha-asked",
+   "vendor": null,
+   "check": "captcha"
+  }
+ },
+ {
+  "name": "forbidden page",
+  "html": "pages/forbidden.html",
+  "status": 456,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "blocked",
+   "rule": "forbidden-first-line",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "app crashed",
+  "html": "pages/app-crashed.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "drawn",
+  "expect": {
+   "means": "error",
+   "rule": "app-crashed",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "rate limit heading",
+  "html": "pages/too-many-requests.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "rate_limited",
+   "rule": "rate-limit-heading",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "maintenance",
+  "html": "pages/maintenance.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "error",
+   "rule": "maintenance-text",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "access denied heading",
+  "html": "pages/access-denied.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "blocked",
+   "rule": "access-denied-heading",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "automated access denied",
+  "html": "pages/automated-access.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "blocked",
+   "rule": "automated-access-denied",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "region refused",
+  "html": "pages/region-refused.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "address_denied",
+   "rule": "region-refused",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "server error heading",
+  "html": "pages/server-error-heading.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "error",
+   "rule": "server-error-heading",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "error page heading",
+  "html": "pages/error-page-heading.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "error",
+   "rule": "error-page-heading",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "unsupported browser",
+  "html": "pages/unsupported-browser.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "blocked",
+   "rule": "unsupported-browser",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "consent wall",
+  "html": "pages/consent.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://consent.shop.example/consent?continue=https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "consent-wall-needs-browser",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "drawn and still loading",
+  "html": "pages/drawn-loading.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "drawn",
+  "expect": {
+   "means": "incomplete",
+   "rule": "shell",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "sent frame",
+  "html": "pages/sent-frame.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "empty-shell",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "redirect stub",
+  "html": "pages/redirect-stub.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "redirect-stub",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "noscript notice",
+  "html": "pages/noscript-notice.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "noscript-notice",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "content failed",
+  "html": "pages/content-failed.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "content-failed",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "captcha not drawn yet",
+  "html": "pages/captcha-unshown.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "captcha-unshown",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "article",
+  "html": "pages/article.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "article drawn",
+  "html": "pages/article.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "drawn",
+  "expect": null
+ },
+ {
+  "name": "product",
+  "html": "pages/product.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "article behind cloudflare",
+  "html": "pages/article.html",
+  "status": 200,
+  "headers": {
+   "cf-ray": "8f1a2b3c4d5e6f70-AMS",
+   "server": "cloudflare"
+  },
+  "cookies": [
+   "__cf_bm",
+   "cf_clearance"
+  ],
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "article behind akamai",
+  "html": "pages/article.html",
+  "status": 200,
+  "cookies": [
+   "_abck",
+   "bm_sz"
+  ],
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "sign-in page with a captcha",
+  "html": "pages/sign-in-with-captcha.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "article about blocks",
+  "html": "pages/article-about-blocks.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "json",
+  "html": "pages/json.html",
+  "status": 200,
+  "headers": {
+   "content-type": "application/json"
+  },
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": null,
+  "expect": null
+ },
+ {
+  "name": "noscript notice on a drawn page",
+  "html": "pages/noscript-notice.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "drawn",
+  "expect": null
+ },
+ {
+  "name": "noscript notice past the window, in a shadow root",
+  "html": "pages/noscript-notice-far.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "noscript-notice",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "main empty behind a loader",
+  "html": "pages/tree-main-empty.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "main-empty",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "frame only",
+  "html": "pages/tree-frame-only.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "frame-only",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "list with its rows template unstamped",
+  "html": "pages/tree-list-unstamped.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "list-unstamped",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "streamed part not put in its place",
+  "html": "pages/tree-streamed-part-unplaced.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "streamed-part-unplaced",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "content parked in a hidden part",
+  "html": "pages/tree-content-parked.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "content-parked",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "a part failed to load",
+  "html": "pages/tree-load-failed.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "load-failed",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "open tab with an empty panel",
+  "html": "pages/tree-open-tab-empty.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "open-tab-empty",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "components that carry data and draw nothing",
+  "html": "pages/tree-components-undrawn.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "components-undrawn",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "country chooser as sent",
+  "html": "pages/tree-country-chooser-needs-browser.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "country-chooser-needs-browser",
+   "vendor": null,
+   "check": "choose-market"
+  }
+ },
+ {
+  "name": "own data request sent to a check",
+  "html": "pages/article.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "drawn",
+  "own_requests": [
+   {
+    "asked_url": "https://shop.example/api/prices",
+    "status": 500
+   },
+   {
+    "asked_url": "https://shop.example/api/reviews?product=blue-mug",
+    "status": 302,
+    "headers": {
+     "location": "/captcha/verify?return=%2Fproducts%2Fblue-mug"
+    }
+   }
+  ],
+  "expect": {
+   "means": "blocked",
+   "rule": "check-address-own-request",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "own data requests refused on a page that came",
+  "html": "pages/article.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "drawn",
+  "own_requests": [
+   {
+    "asked_url": "https://shop.example/api/reviews?product=blue-mug",
+    "status": 403,
+    "headers": {
+     "content-type": "application/json"
+    },
+    "body": "{\"error\":\"forbidden\"}"
+   },
+   {
+    "asked_url": "https://shop.example/api/prices",
+    "reset": true
+   },
+   {
+    "asked_url": "https://shop.example/api/stock",
+    "status": 301,
+    "headers": {
+     "location": "/api/v2/stock"
+    }
+   },
+   {
+    "asked_url": "https://shop.example/api/verify",
+    "status": 403
+   }
+  ],
+  "expect": null
+ },
+ {
+  "name": "language chooser as sent",
+  "html": "pages/tree-language-chooser-needs-browser.html",
+  "status": 200,
+  "asked_url": "https://mobile.example/",
+  "final_url": "https://mobile.example/",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "country-chooser-needs-browser",
+   "vendor": null,
+   "check": "choose-market"
+  }
+ },
+ {
+  "name": "product with its price a blank skeleton",
+  "html": "pages/tree-main-placeholder.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "main-placeholder",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "product with its price shown in its main content",
+  "html": "pages/product-in-main.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "a slot another site's script fills, holding only a link to that site",
+  "html": "pages/tree-embed-slot-unfilled.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "embed-slot-unfilled",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "the same slot on the site its link goes to",
+  "html": "pages/tree-embed-slot-unfilled.html",
+  "status": 200,
+  "asked_url": "https://reviews.example/products/blue-mug",
+  "final_url": "https://reviews.example/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "the same slot on a page drawn: what the scripts left is what it is",
+  "html": "pages/tree-embed-slot-unfilled.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "drawn",
+  "expect": null
+ },
+ {
+  "name": "a holder configured by ids around a script's link alone: a javascript: link goes to no site",
+  "html": "pages/tree-embed-slot-script-link.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "test hooks beside a link to another site",
+  "html": "pages/test-hooks-beside-a-link.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "a renderer's page at rest that drew its player alone",
+  "html": "pages/drawn-player-only.html",
+  "status": 200,
+  "asked_url": "https://video.example/watch?v=r0b0tc4m",
+  "final_url": "https://video.example/watch?v=r0b0tc4m",
+  "document": "drawn",
+  "runs": "renderer",
+  "expect": {
+   "means": "incomplete",
+   "rule": "drawn-unfilled",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "the same page a browser drew, at rest: what it shows is final",
+  "html": "pages/drawn-player-only.html",
+  "status": 200,
+  "asked_url": "https://video.example/watch?v=r0b0tc4m",
+  "final_url": "https://video.example/watch?v=r0b0tc4m",
+  "document": "drawn",
+  "runs": "browser",
+  "expect": null
+ },
+ {
+  "name": "prices still a script's templates, as sent",
+  "html": "pages/template-values-unfilled.html",
+  "status": 200,
+  "asked_url": "https://shop.example/mugs",
+  "final_url": "https://shop.example/mugs",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "template-values-unfilled",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "prices still a script's templates on a renderer's page at rest",
+  "html": "pages/template-values-unfilled.html",
+  "status": 200,
+  "asked_url": "https://shop.example/mugs",
+  "final_url": "https://shop.example/mugs",
+  "document": "drawn",
+  "runs": "renderer",
+  "expect": {
+   "means": "incomplete",
+   "rule": "template-values-unfilled",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "the same on a browser's page at rest: what it shows is final",
+  "html": "pages/template-values-unfilled.html",
+  "status": 200,
+  "asked_url": "https://shop.example/mugs",
+  "final_url": "https://shop.example/mugs",
+  "document": "drawn",
+  "runs": "browser",
+  "expect": null
+ },
+ {
+  "name": "prices their templates filled",
+  "html": "pages/template-values-filled.html",
+  "status": 200,
+  "asked_url": "https://shop.example/mugs",
+  "final_url": "https://shop.example/mugs",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "a search that found nothing, its own search refused",
+  "html": "pages/results-none.html",
+  "status": 200,
+  "asked_url": "https://shop.example/search?q=blue+mugg",
+  "final_url": "https://shop.example/search?q=blue+mugg",
+  "document": "drawn",
+  "runs": "renderer",
+  "own_requests": [
+   {
+    "asked_url": "https://api.shop.example/catalog/search",
+    "status": 429
+   }
+  ],
+  "expect": {
+   "means": "blocked",
+   "rule": "results-none-data-refused",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "a search that found nothing, nothing refused",
+  "html": "pages/results-none.html",
+  "status": 200,
+  "asked_url": "https://shop.example/search?q=blue+mugg",
+  "final_url": "https://shop.example/search?q=blue+mugg",
+  "document": "drawn",
+  "runs": "renderer",
+  "expect": null
+ },
+ {
+  "name": "a search that found nothing, as sent",
+  "html": "pages/results-none.html",
+  "status": 200,
+  "asked_url": "https://shop.example/search?q=blue+mugg",
+  "final_url": "https://shop.example/search?q=blue+mugg",
+  "document": "sent",
+  "expect": null
+ }
+]
