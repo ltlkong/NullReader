@@ -12,6 +12,7 @@ mod state;
 
 pub use cookie::{Cookie, SameSite};
 pub use format::{BundleError, Manifest, SessionBundle};
+pub(crate) use hints::AskedHints;
 pub use hints::{AskedByOrigin, Hint};
 pub use identity::{
     Brand, BrowserIdentity, BrowserReport, ClientHints, Http2, Priority, Tls, Transport,

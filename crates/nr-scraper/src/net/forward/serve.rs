@@ -16,7 +16,10 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::record::{Failures, UpstreamFailure};
+use super::ways::Ways;
 use super::{Until, Upstream};
+use crate::interfaces::WayOpening;
+use crate::net::accept::BrowserAddress;
 
 /// Headers a request or an answer may carry through a forwarder.
 const MOST_HEADERS: usize = 1024;
@@ -24,9 +27,13 @@ const MOST_HEADERS: usize = 1024;
 /// A forwarder's upstream, and what it shares with every connection.
 pub(super) struct Route {
     pub upstream: Upstream,
+    /// The one address a connection is taken from.
+    pub browser: BrowserAddress,
     /// The latest deadline of the steps the forwarder served.
     pub until: Arc<Until>,
     pub failures: Arc<Failures>,
+    /// The steps watching their way to a site through it.
+    pub ways: Arc<Ways>,
     /// Cancelled when the forwarder closes: every connection and tunnel stops.
     pub stop: CancellationToken,
 }
@@ -48,7 +55,8 @@ impl std::error::Error for Closed {}
 /// Take connections until the forwarder closes (its task is aborted, every connection with it:
 /// [`crate::net::accept::serve`]).
 pub(super) async fn accept(listener: TcpListener, route: Arc<Route>) {
-    crate::net::accept::serve(listener, "proxy forwarder", move |stream| {
+    let browser = route.browser.clone();
+    crate::net::accept::serve(listener, "proxy forwarder", Some(browser), move |stream| {
         connection(stream, route.clone())
     })
     .await;
@@ -142,10 +150,18 @@ async fn tunnel(mut req: Request<Incoming>, route: &Route) -> Result<Response<Bo
     // The browser's header case, which hyper keeps among them.
     *connect.extensions_mut() = std::mem::take(req.extensions_mut());
     let deadline = route.until.at();
+    // The steps watching their way to the target stand at their exit until the upstream answers;
+    // the tunnel it opens is their way open.
+    let opening = route.ways.opening(&target);
     let response = match exchange(route, connect, deadline, Some(deadline)).await {
         Ok(response) => response,
         Err(failure) => return Err(failed(route, &target, failure)),
     };
+    if response.status() == StatusCode::OK {
+        opening.into_iter().for_each(WayOpening::opened);
+    } else {
+        drop(opening);
+    }
     match response.status() {
         StatusCode::OK => {
             let stop = route.stop.clone();
@@ -169,8 +185,8 @@ async fn tunnel(mut req: Request<Incoming>, route: &Route) -> Result<Response<Bo
         status => {
             route
                 .failures
-                .record(&target, UpstreamFailure::Refused(status.as_u16()));
-            tracing::debug!(%target, %status, "upstream proxy refused the tunnel");
+                .record(&target, UpstreamFailure::Answered(status.as_u16()));
+            tracing::debug!(%target, %status, "upstream proxy did not open the tunnel");
             let mut refused = answer(status);
             refused
                 .headers_mut()

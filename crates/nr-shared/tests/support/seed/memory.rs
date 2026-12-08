@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use nr_shared::bus::{BusError, Hear, Heard};
 use nr_shared::seed::{SeedStore, Stored, Swap};
+use nr_shared::stores::{BusError, Hear, Heard};
 
 /// Every kind of seed data in memory.
 #[derive(Clone)]
@@ -75,16 +75,6 @@ impl SeedStore for MemorySeedStore {
     async fn names(&self, kind: &str) -> Result<(Option<String>, Vec<String>), BusError> {
         let stored = self.stored(kind);
         Ok((stored.version, stored.sets.into_keys().collect()))
-    }
-
-    async fn sets(
-        &self,
-        kind: &str,
-        names: &[String],
-    ) -> Result<(Option<String>, Vec<Option<String>>), BusError> {
-        let stored = self.stored(kind);
-        let sets = names.iter().map(|n| stored.sets.get(n).cloned()).collect();
-        Ok((stored.version, sets))
     }
 
     async fn swap(&self, kind: &str, swap: &Swap<'_>) -> Result<bool, BusError> {

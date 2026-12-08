@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use crate::bus::{BusError, Hear};
+use crate::stores::{BusError, Hear};
 
 /// Everything stored of a kind, read in one step.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,13 +44,6 @@ pub trait SeedStore: Send + Sync + 'static {
     /// `kind`'s version stamp and the names of the sets stored, read in one step.
     async fn names(&self, kind: &str) -> Result<(Option<String>, Vec<String>), BusError>;
 
-    /// `kind`'s version stamp and each of the sets `names`, read in one step (`None`: no such set).
-    async fn sets(
-        &self,
-        kind: &str,
-        names: &[String],
-    ) -> Result<(Option<String>, Vec<Option<String>>), BusError>;
-
     /// In one atomic step, and only when `kind`'s stamp is still `swap.read_at`.
     async fn swap(&self, kind: &str, swap: &Swap<'_>) -> Result<bool, BusError>;
 
@@ -68,14 +61,6 @@ impl<S: SeedStore + ?Sized> SeedStore for Arc<S> {
 
     async fn names(&self, kind: &str) -> Result<(Option<String>, Vec<String>), BusError> {
         (**self).names(kind).await
-    }
-
-    async fn sets(
-        &self,
-        kind: &str,
-        names: &[String],
-    ) -> Result<(Option<String>, Vec<Option<String>>), BusError> {
-        (**self).sets(kind, names).await
     }
 
     async fn swap(&self, kind: &str, swap: &Swap<'_>) -> Result<bool, BusError> {

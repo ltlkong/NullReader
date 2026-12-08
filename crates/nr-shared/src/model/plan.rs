@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{Action, EngineClass, ProxyRef, ScraperKind, StepId};
+use super::{Action, EngineClass, ProxyRef, ScraperKind, StepId, TaskId};
 use crate::producer::Assignment;
 
 /// Identity of the site a URL belongs to, at two granularities.
@@ -40,10 +40,24 @@ impl SessionRef {
 
 /// What a scraper is to the site on a route.
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::EnumString,
+    strum::VariantArray,
 )]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum RouteState {
     /// A new visitor: no session, a fresh page.
     #[default]
@@ -52,6 +66,9 @@ pub enum RouteState {
     Session,
     /// On the kind's warm state on the origin.
     Warm,
+    /// Served from the page an earlier task's step stored: no scraper runs it, the planner ends it
+    /// ([`Route::Cached`]).
+    Cached,
 }
 
 /// What a step is to the site on its route, with what it carries.
@@ -68,6 +85,26 @@ pub enum Route {
         /// The instance (its registry id) that holds the warm state.
         instance: String,
     },
+    /// Served from the page step `step` of an earlier task fetched and stored: the planner runs it,
+    /// through no pool.
+    Cached {
+        /// The step whose stored page it takes.
+        step: ServedFrom,
+    },
+}
+
+/// The step of an earlier task whose stored page a task was served from, and when that step fetched
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ServedFrom {
+    /// The earlier task.
+    #[cfg_attr(feature = "openapi", schema(value_type = uuid::Uuid))]
+    pub task_id: TaskId,
+    /// Its step that fetched the page.
+    pub step_id: StepId,
+    /// When that step fetched it: when its scraper claimed it (unix ms).
+    pub fetched_at_ms: u64,
 }
 
 impl Route {
@@ -77,6 +114,7 @@ impl Route {
             Route::New => RouteState::New,
             Route::Session(_) => RouteState::Session,
             Route::Warm { .. } => RouteState::Warm,
+            Route::Cached { .. } => RouteState::Cached,
         }
     }
 
@@ -84,7 +122,7 @@ impl Route {
     pub fn session(&self) -> Option<&SessionRef> {
         match self {
             Route::Session(session) => Some(session),
-            Route::New | Route::Warm { .. } => None,
+            Route::New | Route::Warm { .. } | Route::Cached { .. } => None,
         }
     }
 }
@@ -109,9 +147,15 @@ pub struct Step {
     /// The time the step is given from when it is set in its pool (never past the task's own
     /// deadline).
     pub timeout_ms: u64,
-    /// The step is late when its document has not come this long after its scraper took it.
+    /// The step is late when its document has not come whole and been parsed this long after its
+    /// scraper took it (owner, 2026-12-08; `Timings::document_ms`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_after_ms: Option<u64>,
+    /// The step is late at its exit when its way through its exit is not open this long after it
+    /// was first asked (owner, 2026-12-08). None directly, nor through an exit whose time to open a
+    /// way is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_late_after_ms: Option<u64>,
     /// When the planner's write set the step in its pool (unix ms; set by that write,
     /// [`crate::tasks::Tasks::planned`]).
     #[serde(default)]
@@ -119,6 +163,10 @@ pub struct Step {
     /// Who makes each requested format on this step: the scraper itself, or a parser it hands a
     /// file to.
     pub work: Assignment,
+    /// The step hands its parses the style sheets its page links to: a format asked is made by a
+    /// producer that declares it reads how the page looks ([`crate::model::FormatSpec::looks`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheets: bool,
 }
 
 /// The routes the planner set in the pools for a task so far, in the order it set them.

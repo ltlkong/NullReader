@@ -1,13 +1,23 @@
-//! The handle a service starts with.
+//! The storage layer's own types: the handle a service starts with ([`Stores`]), the failure of
+//! every storage interface ([`BusError`]), what a store's follower hears ([`Heard`]), and the two
+//! interfaces that are nothing but their store: counts by minute ([`MinuteCountStore`]) and leases
+//! ([`LeaseStore`]).
+
+mod counts;
+mod error;
+mod heard;
+mod lease;
 
 use std::sync::Arc;
 
-use crate::bus::BusError;
+pub use counts::MinuteCountStore;
+pub use error::BusError;
+pub use heard::{Changes, Hear, Heard, changes};
+pub use lease::LeaseStore;
+
 use crate::config::InfraConfig;
-use crate::counts::HourCountStore;
 use crate::element_traces::ElementTraceStore;
 use crate::learning::LearningStore;
-use crate::lease::LeaseStore;
 use crate::proxy_pool::ProxyStore;
 use crate::registry::RegistryStore;
 use crate::resources::ResourceHeadStore;
@@ -18,7 +28,7 @@ use crate::tasks::Tasks;
 use crate::templates::TemplateStore;
 use crate::time::Clock;
 use crate::valkey::{
-    Kv, ValkeyElementTraceStore, ValkeyHourCountStore, ValkeyLearningStore, ValkeyLeaseStore,
+    Kv, ValkeyElementTraceStore, ValkeyLearningStore, ValkeyLeaseStore, ValkeyMinuteCountStore,
     ValkeyProxyStore, ValkeyRegistryStore, ValkeyResourceHeadStore, ValkeySeedStore,
     ValkeySessionStore, ValkeyTaskStore, ValkeyTemplateStore, ValkeyTimetableStore,
 };
@@ -38,7 +48,7 @@ pub struct Stores {
     element_traces: Arc<dyn ElementTraceStore>,
     proxies: Arc<dyn ProxyStore>,
     leases: Arc<dyn LeaseStore>,
-    hour_counts: Arc<dyn HourCountStore>,
+    minute_counts: Arc<dyn MinuteCountStore>,
 }
 
 impl std::fmt::Debug for Stores {
@@ -72,7 +82,7 @@ impl Stores {
             element_traces: Arc::new(ValkeyElementTraceStore::new(kv.clone())),
             proxies: Arc::new(ValkeyProxyStore::new(kv.clone())),
             leases: Arc::new(ValkeyLeaseStore::new(kv.clone())),
-            hour_counts: Arc::new(ValkeyHourCountStore::new(kv.clone())),
+            minute_counts: Arc::new(ValkeyMinuteCountStore::new(kv.clone())),
             kv,
         }
     }
@@ -127,9 +137,9 @@ impl Stores {
         self.leases.clone()
     }
 
-    /// Where the counts by hour are kept.
-    pub fn hour_counts(&self) -> Arc<dyn HourCountStore> {
-        self.hour_counts.clone()
+    /// Where the counts by minute are kept.
+    pub fn minute_counts(&self) -> Arc<dyn MinuteCountStore> {
+        self.minute_counts.clone()
     }
 
     /// The timetable `name` (open: each user names its own).

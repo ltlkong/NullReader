@@ -1,6 +1,6 @@
 //! Forwarders on loopback sockets, in front of a fake upstream proxy.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -104,6 +104,7 @@ impl FakeUpstream {
             place: None,
             group: None,
             exit_ip: None,
+            token: None,
         }
     }
 
@@ -133,6 +134,11 @@ async fn until_closed(stream: &mut TcpStream) -> String {
 
 /// The time a leasing step has left.
 const STEP: Duration = Duration::from_secs(30);
+
+/// Forwarders on loopback, for a browser this process started.
+fn forwarders() -> Forwarders {
+    Forwarders::on(BrowserAddress::default())
+}
 
 fn lease(forwarders: &Forwarders, proxy: &ProxyRef) -> Forwarded {
     forwarders
@@ -164,7 +170,7 @@ fn header<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
 #[tokio::test]
 async fn a_tunnel_carries_the_upstreams_credentials_not_the_browsers() {
     let upstream = FakeUpstream::start(Answer::Tunnel).await;
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let forwarded = lease(&forwarders, &upstream.proxy("us%40er:pa%3Ass"));
     assert!(forwarded.server().starts_with("http://127.0.0.1:"));
     let mut browser = client(&forwarded).await;
@@ -204,7 +210,7 @@ async fn a_tunnel_carries_the_upstreams_credentials_not_the_browsers() {
 #[tokio::test]
 async fn a_plain_http_request_is_passed_on_with_the_upstreams_credentials() {
     let upstream = FakeUpstream::start(Answer::Page).await;
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let forwarded = lease(&forwarders, &upstream.proxy("user:pw"));
     let mut browser = client(&forwarded).await;
     browser
@@ -236,7 +242,7 @@ async fn a_plain_http_request_is_passed_on_with_the_upstreams_credentials() {
 #[tokio::test]
 async fn requests_that_are_not_a_proxys_are_refused_and_go_nowhere() {
     let upstream = FakeUpstream::start(Answer::Page).await;
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let forwarded = lease(&forwarders, &upstream.proxy("user:pw"));
     for request in [
         "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
@@ -281,8 +287,9 @@ async fn an_unreachable_upstream_closes_with_nothing_sent_and_is_recorded() {
         place: None,
         group: None,
         exit_ip: None,
+        token: None,
     };
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let forwarded = lease(&forwarders, &proxy);
     let since = Instant::now();
     for request in [CONNECT, PLAIN] {
@@ -309,7 +316,7 @@ async fn an_unreachable_upstream_closes_with_nothing_sent_and_is_recorded() {
 #[tokio::test]
 async fn rejected_credentials_close_with_nothing_sent_and_are_recorded() {
     let upstream = FakeUpstream::start(Answer::Status(407)).await;
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let forwarded = lease(&forwarders, &upstream.proxy("user:wrong"));
     let since = Instant::now();
     for request in [CONNECT, PLAIN] {
@@ -333,7 +340,7 @@ async fn rejected_credentials_close_with_nothing_sent_and_are_recorded() {
 #[tokio::test]
 async fn an_unanswered_connect_closes_at_the_steps_deadline_and_is_recorded() {
     let upstream = FakeUpstream::start(Answer::Silent).await;
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let forwarded = lease(&forwarders, &upstream.proxy("user:pw"));
     let since = Instant::now();
     let mut browser = client(&forwarded).await;
@@ -352,7 +359,7 @@ async fn an_unanswered_connect_closes_at_the_steps_deadline_and_is_recorded() {
 #[tokio::test]
 async fn a_connect_waits_for_the_latest_deadline_of_the_steps_served() {
     let upstream = FakeUpstream::start(Answer::Silent).await;
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let forwarded = lease(&forwarders, &upstream.proxy("user:pw"));
     // The page is taken for a later step, with more time.
     forwarded.serves_until(Instant::now() + 3 * STEP);
@@ -377,9 +384,9 @@ async fn a_connect_waits_for_the_latest_deadline_of_the_steps_served() {
 }
 
 #[tokio::test]
-async fn another_connect_status_is_passed_to_the_browser_as_a_refused_destination() {
+async fn the_proxys_refusal_is_passed_to_the_browser_as_a_refused_destination() {
     let upstream = FakeUpstream::start(Answer::Status(403)).await;
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let forwarded = lease(&forwarders, &upstream.proxy("user:pw"));
     let since = Instant::now();
     let mut browser = client(&forwarded).await;
@@ -399,10 +406,90 @@ async fn another_connect_status_is_passed_to_the_browser_as_a_refused_destinatio
     );
 }
 
+/// A gateway's error at the tunnel is the site not reached through the exit, the step held up there,
+/// not the proxy's refusal of it: read as the light clients read it (`tunnel_answer`).
+#[tokio::test]
+async fn a_gateways_error_at_the_tunnel_is_the_site_not_reached() {
+    for status in [502, 503, 504] {
+        let upstream = FakeUpstream::start(Answer::Status(status)).await;
+        let forwarders = forwarders();
+        let forwarded = lease(&forwarders, &upstream.proxy("user:pw"));
+        let since = Instant::now();
+        let mut browser = client(&forwarded).await;
+        browser.write_all(CONNECT).await.unwrap();
+        let answer = until_closed(&mut browser).await;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{answer}"
+        );
+        assert_eq!(
+            reported(&forwarded, "https://site.example/", since),
+            Some(FailureReason::Connect),
+            "{status}"
+        );
+    }
+}
+
+/// A step watching its way to a site stands at its exit while the upstream holds the tunnel there
+/// unanswered (2026-12-07: some proxies held `CONNECT` up to 10 s); a tunnel to another site,
+/// or opened after its watch was dropped, is none of its.
+#[tokio::test]
+async fn a_step_watching_its_way_stands_at_its_exit_while_the_upstream_holds_its_tunnel() {
+    let upstream = FakeUpstream::start(Answer::Silent).await;
+    let forwarders = forwarders();
+    let forwarded = lease(&forwarders, &upstream.proxy("user:pw"));
+    let (notes, other) = (EngineNotes::default(), EngineNotes::default());
+    let watch = forwarded
+        .watch_way("https://site.example/", &notes)
+        .unwrap();
+    let _elsewhere = forwarded
+        .watch_way("https://other.example/", &other)
+        .unwrap();
+    assert!(!notes.noted().at_exit(), "no tunnel yet");
+    let mut browser = client(&forwarded).await;
+    browser.write_all(CONNECT).await.unwrap();
+    upstream.received.notified().await;
+    assert!(notes.noted().at_exit(), "the upstream holds its tunnel");
+    assert!(!other.noted().at_exit(), "another site's way");
+    drop(watch);
+    let mut again = client(&forwarded).await;
+    again.write_all(CONNECT).await.unwrap();
+    upstream.received.notified().await;
+    assert_eq!(notes.noted().opening_ways, 1, "opened after its watch");
+    notes.document_came();
+    assert!(!notes.noted().at_exit(), "its document came");
+}
+
+/// A tunnel the upstream opens to the site is the watching step's way open (owner, 2026-12-08:
+/// its bound at its exit no longer holds); a tunnel it does not open is no way open.
+#[tokio::test]
+async fn a_tunnel_the_upstream_opens_is_the_watching_steps_way_open() {
+    for (answer, opens) in [
+        (Answer::Tunnel, true),
+        (Answer::Status(403), false),
+        (Answer::Status(502), false),
+    ] {
+        let upstream = FakeUpstream::start(answer).await;
+        let forwarders = forwarders();
+        let forwarded = lease(&forwarders, &upstream.proxy("user:pw"));
+        let notes = EngineNotes::default();
+        let _watch = forwarded
+            .watch_way("https://site.example/", &notes)
+            .unwrap();
+        let mut browser = client(&forwarded).await;
+        browser.write_all(CONNECT).await.unwrap();
+        let head = read_head(&mut browser).await;
+        let noted = notes.noted();
+        assert!(noted.way_asked, "{head}");
+        assert_eq!(noted.way_opened, opens, "{head}");
+        assert!(!noted.at_exit(), "answered: {head}");
+    }
+}
+
 #[tokio::test]
 async fn forwarders_are_shared_per_upstream_and_close_with_their_last_holder() {
     let upstream = FakeUpstream::start(Answer::Tunnel).await;
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let a = lease(&forwarders, &upstream.proxy("user:pw"));
     let b = lease(&forwarders, &upstream.proxy("user:pw"));
     let other = lease(&forwarders, &upstream.proxy("user:other"));
@@ -430,10 +517,35 @@ async fn forwarders_are_shared_per_upstream_and_close_with_their_last_holder() {
 }
 
 #[tokio::test]
+async fn a_connection_not_from_the_browser_is_closed_with_nothing_sent() {
+    let upstream = FakeUpstream::start(Answer::Tunnel).await;
+    // The browser is elsewhere: a connection from loopback is not the browser's.
+    let browser = BrowserAddress::new("192.0.2.7".parse().unwrap());
+    let forwarders = Forwarders::on(browser.clone());
+    let forwarded = lease(&forwarders, &upstream.proxy("user:pw"));
+    let mut stranger = client(&forwarded).await;
+    let _ = stranger.write_all(CONNECT).await;
+    assert_eq!(until_closed(&mut stranger).await, "", "nothing answered");
+    assert_eq!(
+        upstream.connections.load(Ordering::SeqCst),
+        0,
+        "nothing went out with the upstream's credentials"
+    );
+
+    // The browser found again at this address: its connection is taken.
+    browser.set(Ipv4Addr::LOCALHOST.into());
+    let mut found = client(&forwarded).await;
+    found.write_all(CONNECT).await.unwrap();
+    let answer = read_head(&mut found).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(upstream.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn a_forwarder_only_ever_connects_to_its_upstream() {
     let upstream = FakeUpstream::start(Answer::Page).await;
     let elsewhere = FakeUpstream::start(Answer::Page).await;
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let forwarded = lease(&forwarders, &upstream.proxy("user:pw"));
     let target = elsewhere.addr;
     for request in [
@@ -469,7 +581,7 @@ fn which_proxies_go_through_a_forwarder() {
         .build()
         .unwrap();
     let _inside = rt.enter();
-    let forwarders = Forwarders::default();
+    let forwarders = forwarders();
     let seed = |url: &str| ProxyRef {
         id: "s".into(),
         kind: ProxyKind::Isp,
@@ -479,6 +591,7 @@ fn which_proxies_go_through_a_forwarder() {
         place: None,
         group: None,
         exit_ip: None,
+        token: None,
     };
     let until = Instant::now() + STEP;
     assert!(

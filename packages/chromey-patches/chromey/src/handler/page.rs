@@ -168,6 +168,22 @@ impl PageInner {
         .await
     }
 
+    /// Execute a PDL command on `session`, a session of a target attached to
+    /// this page, and return its response
+    pub(crate) async fn execute_on<T: Command>(
+        &self,
+        session: SessionId,
+        cmd: T,
+    ) -> Result<CommandResponse<T::Response>> {
+        execute(
+            cmd,
+            self.sender.clone(),
+            Some(session),
+            self.request_timeout,
+        )
+        .await
+    }
+
     /// Execute a PDL command without waiting for the response.
     pub(crate) async fn send_command<T: Command>(&self, cmd: T) -> Result<&Self> {
         let _ = send_command(

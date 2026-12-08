@@ -1,13 +1,17 @@
 # nullreader: our services from one image (Dockerfile here, our binaries
-# only), everything else from its own upstream image: Valkey, Postgres, RustFS
-# (S3), Lightpanda and Chromium.
+# only), Studio, the web console, from its own (studio/Dockerfile: nginx with
+# its static build), everything else from its own upstream image: Valkey,
+# Postgres, RustFS (S3), Lightpanda, Chromium's headless-shell, and moli (a
+# small image built from moli/Dockerfile, as moli publishes none).
 #
 #   docker compose -f deploy/compose.yml up -d --build
 #   curl -s localhost:8088/healthz
 #
-# Only the gateway is published: on 127.0.0.1:8088, or NULLREADER_PORT
-# (`8080`, `0.0.0.0:8088`, ...). The parser and the light and wreq scrapers
-# take their work from Valkey and scale: `up -d --scale parser=2`.
+# Two services are published: the gateway on 127.0.0.1:8088, or
+# NULLREADER_PORT (`8080`, `0.0.0.0:8088`, ...), and Studio on
+# 127.0.0.1:3000, or NULLREADER_STUDIO_PORT. The parser and the light and
+# wreq scrapers take their work from Valkey and scale: `up -d --scale
+# parser=2`.
 name: nullreader
 
 x-service: &service
@@ -36,14 +40,16 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: postgres:17-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_USER: nullreader
       POSTGRES_PASSWORD: nullreader
       POSTGRES_DB: nullreader
       TZ: UTC
       PGTZ: UTC
-    volumes: ["postgres:/var/lib/postgresql/data"]
+    # Postgres 18 and later keep their data under a folder of their major
+    # version in /var/lib/postgresql; a volume of its own for this major.
+    volumes: ["postgres19:/var/lib/postgresql"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U nullreader -d nullreader"]
       interval: 3s
@@ -72,10 +78,19 @@ services:
 
   # ---- the renderers, from their own images ----------------------------------
   # Lightpanda (AGPL-3.0) is pulled from its official image by whoever runs
-  # this file; nullreader does not contain or distribute it. It never reaches
-  # a site itself: each page's requests go through the scraper's relay.
+  # this file; nullreader does not contain or distribute it. The renderers
+  # never reach a site themselves: each page's requests go through the
+  # scraper's relay, and they sit only on `render`, which has no outbound
+  # route; their scrapers join it too. Each opens to one host as many
+  # requests as its whole pool (Lightpanda's `--http-max-host-open 0`, moli's
+  # `--http-max-host-connections 0`: no per-host cap, so only the pool bounds
+  # them, `--http-max-concurrent`: Lightpanda's 8 per `--cdp-max-connections`,
+  # 128; moli's 256): the relay serves them over HTTP/1 and sends each
+  # request on the step's session (HTTP/2 to the site), so a browser's
+  # HTTP/1 cap of 6 per host would only hold a page's requests behind its
+  # slow ones.
   lightpanda:
-    image: lightpanda/browser:1.0.6
+    image: lightpanda/browser:1.0.7
     command:
       - /bin/lightpanda
       - serve
@@ -91,13 +106,36 @@ services:
       - "0"
       - --http-connect-timeout
       - "0"
+      - --cdp-max-message-size
+      - "4294967295"
       - --load-resources
       - iframe
+      - --load-resources
+      - stylesheet
+      - --http-max-host-open
+      - "0"
       - --log-level
       - info
     environment:
       LIGHTPANDA_DISABLE_TELEMETRY: "true"
     volumes: ["relay-ca-public:/relay-ca:ro"]
+    networks: [render]
+    depends_on:
+      relay-ca: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  moli:
+    profiles: [moli]
+    build: moli
+    image: nullreader-moli:1.1.31
+    command: ["serve", "--host", "0.0.0.0", "--port", "9222", "--ca-cert", "/relay-ca/ca.pem",
+              "--http-timeout", "0", "--http-connect-timeout", "0",
+              "--http-max-host-connections", "0"]
+    volumes: ["relay-ca-public:/relay-ca:ro"]
+    networks:
+      render:
+        # moli answers only a Host that is an IP or `localhost` / `*.localhost`.
+        aliases: [moli.localhost]
     depends_on:
       relay-ca: { condition: service_completed_successfully }
     restart: unless-stopped
@@ -141,12 +179,34 @@ services:
     <<: *service
     command: ["scraper-wreq"]
 
+  # A light scraper's relay listens on its address on `render`: the one its
+  # name there, an alias on that network alone, resolves to (entrypoint.sh).
   scraper-wreqlightpanda:
     <<: *service
     command: ["scraper-wreqlightpanda"]
     volumes: ["relay-ca:/var/lib/nullreader/relay-ca:ro"]
+    networks:
+      default:
+      render:
+        aliases: [relay-wreqlightpanda]
     depends_on:
       lightpanda: { condition: service_started }
+      relay-ca: { condition: service_completed_successfully }
+      valkey: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      s3: { condition: service_started }
+
+  scraper-wreqmoli:
+    profiles: [moli]
+    <<: *service
+    command: ["scraper-wreqmoli"]
+    volumes: ["relay-ca:/var/lib/nullreader/relay-ca:ro"]
+    networks:
+      default:
+      render:
+        aliases: [relay-wreqmoli]
+    depends_on:
+      moli: { condition: service_started }
       relay-ca: { condition: service_completed_successfully }
       valkey: { condition: service_healthy }
       postgres: { condition: service_healthy }
@@ -162,12 +222,30 @@ services:
       postgres: { condition: service_healthy }
       s3: { condition: service_started }
 
+  # ---- Studio, the web console -----------------------------------------------
+  # nginx serves its static build and proxies /v1, /docs and /mcp to the
+  # gateway, keeping the caller's Host: the browser sees one origin.
+  studio:
+    build:
+      context: ..
+      dockerfile: deploy/studio/Dockerfile
+    image: ${NULLREADER_STUDIO_IMAGE:-nullreader-studio:latest}
+    environment:
+      NULLREADER_GATEWAY: http://gateway:8088
+    ports: ["${NULLREADER_STUDIO_PORT:-127.0.0.1:3000}:80"]
+    depends_on:
+      gateway: { condition: service_started }
+    restart: unless-stopped
+
 networks:
   browser:
+  # The renderers' network: no outbound route.
+  render:
+    internal: true
 
 volumes:
   valkey:
-  postgres:
+  postgres19:
   s3:
   relay-ca:
   relay-ca-public:

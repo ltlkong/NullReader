@@ -6,12 +6,10 @@ use bytes::Bytes;
 use futures::Stream;
 use tokio::sync::mpsc;
 
-use crate::clients::{ClientError, WorkerClient};
-use crate::model::{Artifact, FormatSpec, StepId, StoredSnapshot, TaskId};
-use crate::storage_key;
-
-/// A snapshot's type: the page's HTML as its tool wrote it, in UTF-8.
-const SNAPSHOT_CONTENT_TYPE: &str = "text/html; charset=utf-8";
+use crate::api::client::ClientError;
+use crate::content;
+use crate::model::{Artifact, FormatSpec, StepId, StoredSheet, StoredSnapshot, TaskId};
+use crate::storage::{self, WorkerClient};
 
 enum Piece {
     Chunk(Bytes),
@@ -124,7 +122,7 @@ impl OutputStore {
         S: Stream<Item = Result<Bytes, E>> + Send + 'static,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let key = storage_key::artifact(task, step, format);
+        let key = storage::key::artifact(task, step, format);
         let stored = self
             .worker
             .put_blob(&key, &format.content_type, body)
@@ -149,14 +147,40 @@ impl OutputStore {
         name: &str,
         html: Bytes,
     ) -> Result<StoredSnapshot, ClientError> {
-        let key = storage_key::snapshot(task, step, index);
+        let key = storage::key::snapshot(task, step, index);
         let body = futures::stream::once(async move { Ok::<_, io::Error>(html) });
         let stored = self
             .worker
-            .put_blob(&key, SNAPSHOT_CONTENT_TYPE, body)
+            .put_blob(&key, content::SERIALISED_PAGE, body)
             .await?;
         Ok(StoredSnapshot {
             name: name.to_string(),
+            storage_key: stored.storage_key,
+            size: stored.size,
+        })
+    }
+
+    /// Store the style sheet at `url` a step's page links to, its `body` as it came, the `index`th
+    /// the step stores.
+    ///
+    /// # Errors
+    /// As [`OutputStore::store`].
+    pub async fn store_sheet(
+        &self,
+        task: TaskId,
+        step: StepId,
+        index: usize,
+        url: &str,
+        body: Bytes,
+    ) -> Result<StoredSheet, ClientError> {
+        let key = storage::key::sheet(task, step, index);
+        let body = futures::stream::once(async move { Ok::<_, io::Error>(body) });
+        let stored = self
+            .worker
+            .put_blob(&key, content::STYLE_SHEET, body)
+            .await?;
+        Ok(StoredSheet {
+            url: url.to_string(),
             storage_key: stored.storage_key,
             size: stored.size,
         })

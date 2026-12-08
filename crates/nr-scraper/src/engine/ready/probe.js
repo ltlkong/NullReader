@@ -12,7 +12,7 @@
 // are never negative. The main thread's work it marks is the page's parse
 // and its long animation frames; an end of a request of the page's
 // activity is work too, which its engine marks (`Activity`): a request
-// that is none (a pixel, a prefetch, a style sheet) is no work.
+// that is none (a pixel, a prefetch, a font) is no work.
 //
 // The main thread is idle once the tasks queued ahead ran and, when the
 // page did something since it was last idle, once the browser's idle time
@@ -25,6 +25,17 @@
 //
 // What it counts as shown, as a loader and as the page's frame are the
 // judge's seed's (`probe.yaml`), given as `P` (`probe.rs` writes the call).
+//
+// A reading's new content is what the page's Markdown writes that the page
+// did not show before (2026-12-08: readiness measures what is
+// delivered): each text it adds, digits and all; each image by every
+// attribute the Markdown reads its address from (`doc_markdown`'s own
+// lists, given as `WRITTEN`) and by its alternative text; each link by its
+// address, its label being its text. An address is read as written. The
+// text a text node or an image's alternative text changes to (a counter
+// ticking, a clock) is read with its digits as one, so its ticks are not
+// new; a node whose text or children, or an image or a link whose address,
+// is put in place `rewrites_animated` times is an animation, not content.
 //
 // It also tells the walk (`nr_scraper::actions::Walk`, through the engine's sight,
 // `sight.rs`) where the window and the loaders stand (`sight()`), and is
@@ -44,17 +55,25 @@
 // carry either past it), from the `taken`-th on (`next`'s third argument,
 // how many the engine has read).
 //
-// Four patches, each for a renderer's own gap, named where they stand: a
-// renderer that is no browser lacks some of the browser APIs the probe
-// reads (`scheduler.postTask`, `requestIdleCallback`, `PerformanceObserver`,
-// `checkVisibility`), and the probe then reads the page as the patch says.
-// A browser has all four and takes none of them.
-((P, RENDERED) => {
+// Five patches, each for a renderer's own gap or fault, named where they
+// stand: a renderer that is no browser lacks some of the browser APIs the
+// probe reads (`requestIdleCallback`, `PerformanceObserver`,
+// `checkVisibility`), and the probe then reads the page as the patch says;
+// one drops the task the probe posts (`scheduler.postTask`), so every
+// renderer's page posts it otherwise, whatever the renderer offers; and
+// on the page of a renderer that gives the elements of a shadow tree the
+// document's style rules (`UNSCOPED`, as its adaptor says:
+// `RenderTool::scopes_styles`), what it hides is read as a browser draws
+// it (`drawn`). A browser has all four APIs and takes none of the
+// patches. `WRITTEN` says what the page's Markdown writes of an image.
+((P, RENDERED, WRITTEN, UNSCOPED) => {
   if (window !== window.top || globalThis.__nrProbe) return;
 
   const SHOWN_COUNTED = P.shown_counted;
   const LOADER_TEXT = P.loader_text_max;
   const REWRITES_ANIMATED = P.rewrites_animated;
+  // The attributes the Markdown reads an image's address from.
+  const IMAGE_ADDRESSES = WRITTEN.image_addresses;
   const SEEN_AT_MOST = 50000;
   // How many of the last texts the page shows its content's lower edge is
   // read from (the walk's loaders below): a footer holds dozens, a bar
@@ -133,11 +152,14 @@
   }
 
   // `then` once the main thread ran the tasks queued ahead of it: a task
-  // of the lowest priority (`scheduler.postTask`). A patch for a renderer
-  // that lacks `scheduler.postTask`: a task posted behind them (a
-  // message).
+  // of the lowest priority (`scheduler.postTask`). A patch for a
+  // renderer's page, whatever the renderer offers: a task posted behind
+  // them by message. A renderer may have `scheduler.postTask` and still
+  // drop a task posted from an isolated world, as the probe's is: bound to
+  // the isolated world's realm, it is retired unrun when it comes due, its
+  // promise never settled (measured 2026-12-07; `readiness.md` names it).
   function afterTasks(then) {
-    if (globalThis.scheduler && typeof scheduler.postTask === 'function') {
+    if (!RENDERED) {
       scheduler.postTask(then, { priority: 'background' });
       return;
     }
@@ -191,12 +213,49 @@
     armIdle();
   }
 
-  function piece(text) {
-    const t = text.replace(/\s+/g, ' ').trim().replace(/[0-9]+/g, '0');
-    if (!t) return;
-    if (seen.has(t)) return;
-    if (seen.size < SEEN_AT_MOST) seen.add(t);
+  // A piece of content the page shows, by `key`: new content when the
+  // document did not show it before.
+  function seenFirst(key) {
+    if (seen.has(key)) return;
+    if (seen.size < SEEN_AT_MOST) seen.add(key);
     pieces += 1;
+  }
+
+  // A text the page shows, its spaces collapsed. One a text changed to in
+  // place (`inPlace`: a counter ticking, a clock) is read with its digits
+  // as one, so its ticks are not new; one added is read digits and all,
+  // as the Markdown writes it (a list's next rows may differ in them
+  // alone: dates, prices, numbered episodes).
+  function piece(text, inPlace) {
+    let t = text.replace(/\s+/g, ' ').trim();
+    if (!t) return;
+    if (inPlace) t = t.replace(/[0-9]+/g, '0');
+    seenFirst(t);
+  }
+
+  // An address `of` an image or a link, as written: digits and all.
+  function address(of, value) {
+    const v = value && value.trim();
+    if (v) seenFirst(of + ' ' + v);
+  }
+
+  // What the Markdown writes of an element besides its text: an image by
+  // each address it reads it from and by its alternative text, a link by
+  // its address. `inPlace`: its alternative text changed in place.
+  function written(e, inPlace) {
+    if (e.tagName === 'IMG') {
+      for (const name of IMAGE_ADDRESSES) address('img', e.getAttribute(name));
+      const alt = e.getAttribute('alt');
+      if (alt) piece(alt, inPlace);
+    } else if (e.tagName === 'A') {
+      address('a', e.getAttribute('href'));
+    }
+  }
+
+  // Whether the attribute `name` of `e` is one the Markdown writes it by.
+  function writes(e, name) {
+    if (e.tagName === 'IMG') return name === 'alt' || IMAGE_ADDRESSES.includes(name);
+    return e.tagName === 'A' && name === 'href';
   }
 
   function shownParent(node) {
@@ -206,20 +265,22 @@
     return true;
   }
 
+  // What a node the page added brings: its texts, and what the Markdown
+  // writes of its elements.
   function collect(node) {
     if (node.nodeType === 3) {
-      if (shownParent(node)) piece(node.data);
+      if (shownParent(node)) piece(node.data, false);
       return;
     }
     if (node.nodeType !== 1 || UNSHOWN.has(node.tagName)) return;
-    if (node.tagName === 'IMG' && node.getAttribute('src')) piece('img ' + node.getAttribute('src'));
+    written(node, false);
     const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode: (n) =>
         n.nodeType === 1 && UNSHOWN.has(n.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
     });
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-      if (n.nodeType === 3) piece(n.data);
-      else if (n.tagName === 'IMG' && n.getAttribute('src')) piece('img ' + n.getAttribute('src'));
+      if (n.nodeType === 3) piece(n.data, false);
+      else written(n, false);
     }
   }
 
@@ -234,6 +295,9 @@
     changes += 1;
     const before = pieces;
     let moved = false;
+    // The images and links whose address or alternative text changed, each
+    // read once a change.
+    const rewrote = new Set();
     for (const r of records) {
       if (r.type === 'childList') {
         if (RENDERED) for (const n of r.addedNodes) scriptsIn(n);
@@ -243,14 +307,15 @@
         if (r.target.nodeType === 1 && r.addedNodes.length && r.removedNodes.length && rewritten(r.target)) continue;
         for (const n of r.addedNodes) collect(n);
       } else if (r.type === 'characterData') {
-        if (!rewritten(r.target) && shownParent(r.target)) piece(r.target.data);
+        if (!rewritten(r.target) && shownParent(r.target)) piece(r.target.data, true);
       } else {
         moved = true;
-        if (r.attributeName === 'src' && r.target.tagName === 'IMG' && r.target.getAttribute('src')) {
-          piece('img ' + r.target.getAttribute('src'));
-        }
+        if (writes(r.target, r.attributeName)) rewrote.add(r.target);
       }
     }
+    // An image or a link whose address is put in place again and again (a
+    // slideshow, a picture refreshed) is an animation, not content.
+    for (const e of rewrote) if (!rewritten(e)) written(e, true);
     if (pieces !== before) {
       // Read again once the main thread is idle: what came may be all.
       armIdle();
@@ -263,7 +328,9 @@
     childList: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ['class', 'id', 'hidden', 'aria-busy', 'aria-valuenow', 'value', 'role', 'src'],
+    attributeFilter: [
+      ...new Set(['class', 'id', 'hidden', 'aria-busy', 'aria-valuenow', 'value', 'role', 'href', 'alt', ...IMAGE_ADDRESSES]),
+    ],
   });
 
   // The page's work the browser tells of as entries (its long animation
@@ -294,12 +361,292 @@
 
   // Whether the browser draws `e` (visible, not transparent). A patch for
   // a renderer that lacks `checkVisibility` (it lays nothing out): every
-  // element is shown.
+  // element is shown. On the page of a renderer that gives a shadow tree's
+  // elements the document's style rules, as a browser draws it (`drawn`).
   function shownBox(e) {
-    if (typeof e.checkVisibility === 'function' && !e.checkVisibility({ visibilityProperty: true, opacityProperty: true })) {
+    if (typeof e.checkVisibility !== 'function') return true;
+    if (UNSCOPED) return drawn(e);
+    return e.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+  }
+
+  // A patch for a renderer that gives the elements of a shadow tree the
+  // document's style rules, where a browser gives each tree its own alone
+  // (Lightpanda 1.0.7: reddit's `:not(:defined) { visibility: hidden }`
+  // hid an undefined wrapper in its app's shadow tree, and with it all the
+  // page slotted into it; `readiness.md` names it). What the renderer
+  // hides of `e` is read as a browser draws it:
+  //
+  // - a value hiding it that starts on it (its display; its visibility
+  //   where its flat-tree parent's is not hidden; its opacity where its
+  //   parent is opaque) stands, but one the document's rules gave an
+  //   element of a shadow tree and its own styles do not (`leaked`);
+  // - what it has from its flat-tree ancestors is as its parent is drawn;
+  // - under a parent drawn, a value its own styles give it hides it
+  //   (`own`): what the renderer reads of it there is its parent's.
+  //
+  // An element neither of a shadow tree nor slotted, nor under one that
+  // is, is read as the renderer reads it. Each element is read once a
+  // reading.
+  function drawn(e) {
+    const known = styles().drawn;
+    let is = known.get(e);
+    if (is === undefined) {
+      is = e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) || (shadowed(e) && drawnHidden(e));
+      known.set(e, is);
+    }
+    return is;
+  }
+
+  // `e`, which the renderer hides, as a browser draws it (`drawn`).
+  function drawnHidden(e) {
+    const parent = flatParent(e);
+    if (parent === null) return false;
+    const style = getComputedStyle(e);
+    const invisible = HIDES.visibility(style.visibility);
+    const parentInvisible = HIDES.visibility(getComputedStyle(parent).visibility);
+    const rendered = e.checkVisibility();
+    // Its own opacity is read where it is rendered and its parent opaque.
+    const opacityRead = rendered && parent.checkVisibility({ opacityProperty: true });
+    if (HIDES.display(style.display)) {
+      if (!leaked(e, 'display')) return false;
+    } else if (!rendered && style.display !== 'contents' && parent.checkVisibility()) {
+      // Not rendered by a style of its own, its parent rendered: a host's
+      // child that no slot holds.
       return false;
     }
-    return true;
+    if (invisible && !parentInvisible && !leaked(e, 'visibility')) return false;
+    if (opacityRead && !e.checkVisibility({ opacityProperty: true }) && !leaked(e, 'opacity')) return false;
+    if (!drawn(parent)) return false;
+    if (invisible && parentInvisible && own(e, 'visibility')) return false;
+    return opacityRead || !own(e, 'opacity');
+  }
+
+  // The values that hide an element, by property: not rendered,
+  // invisible, transparent.
+  const HIDES = {
+    display: (v) => v === 'none',
+    visibility: (v) => v === 'hidden' || v === 'collapse',
+    opacity: (v) => v !== '' && Number.parseFloat(v) === 0,
+  };
+
+  // What one reading found of the page's styles, kept for it alone (a
+  // reading is made at once, in one task): whether each element is drawn
+  // and under a shadow tree, each tree's style sheets and the elements its
+  // own rules hide, and each sheet's rules that hide.
+  let stylesRead = null;
+  function styles() {
+    if (stylesRead === null) {
+      stylesRead = { drawn: new Map(), shadowed: new Map(), sheets: new Map(), given: new Map(), rules: new Map() };
+      queueMicrotask(() => {
+        stylesRead = null;
+      });
+    }
+    return stylesRead;
+  }
+
+  // Whether `e` is of a shadow tree or slotted, or under one that is.
+  function shadowed(e) {
+    const known = styles().shadowed;
+    let is = known.get(e);
+    if (is === undefined) {
+      const parent = e.parentElement;
+      is = !!e.assignedSlot || (parent ? shadowed(parent) : !!(e.parentNode && e.parentNode.host));
+      known.set(e, is);
+    }
+    return is;
+  }
+
+  // `e`'s parent in the flat tree: the slot it is assigned to, else its
+  // parent, else the host of the shadow root it is in.
+  function flatParent(e) {
+    if (e.assignedSlot) return e.assignedSlot;
+    if (e.parentElement) return e.parentElement;
+    const node = e.parentNode;
+    return node && node.host ? node.host : null;
+  }
+
+  // Whether the value hiding `e` by `property` is the document's rules'
+  // given to an element of a shadow tree: one of them gives it, and none
+  // of its own styles does.
+  function leaked(e, property) {
+    return e.getRootNode() !== document && gives(document, 'own', e, property, false) && !own(e, property);
+  }
+
+  // Whether `e`'s own styles give it a value hiding it by `property`: its
+  // style attribute, its tree's rules, its shadow root's rules for its
+  // host, and the rules for what is slotted of the tree it is slotted
+  // into. A rule the probe cannot test on it gives it.
+  function own(e, property) {
+    if (e.style && HIDES[property](e.style.getPropertyValue(property))) return true;
+    const given = givenIn(e.getRootNode(), property);
+    if (given === null || given.has(e)) return true;
+    if (e.shadowRoot && gives(e.shadowRoot, 'host', e, property, true)) return true;
+    return !!e.assignedSlot && gives(e.assignedSlot.getRootNode(), 'slotted', e, property, true);
+  }
+
+  // The elements of a tree (`root`: the document or a shadow root) its
+  // own rules give a value hiding them by `property`, found once a
+  // reading; `null` when one of those rules the probe cannot test.
+  function givenIn(root, property) {
+    const known = styles().given;
+    let byProperty = known.get(root);
+    if (byProperty === undefined) {
+      byProperty = {};
+      known.set(root, byProperty);
+    }
+    if (!(property in byProperty)) byProperty[property] = findGiven(root, property);
+    return byProperty[property];
+  }
+
+  function findGiven(root, property) {
+    const given = new Set();
+    for (const sheet of sheetsOf(root)) {
+      for (const [aimed, selector] of hidingRules(sheet)[property]) {
+        if (aimed !== 'own') continue;
+        if (selector === null) return null;
+        try {
+          for (const e of root.querySelectorAll(selector)) given.add(e);
+        } catch (_) {
+          return null;
+        }
+      }
+    }
+    return given;
+  }
+
+  // Whether a rule of the style sheets of `root` (the document or a shadow
+  // root) aimed at `e` as `aim` (`aimOf`) gives it a value hiding it by
+  // `property`; one the probe cannot test on it gives `unsure`.
+  function gives(root, aim, e, property, unsure) {
+    for (const sheet of sheetsOf(root)) {
+      for (const [aimed, selector] of hidingRules(sheet)[property]) {
+        if (aimed !== aim) continue;
+        if (selector === null) {
+          if (unsure) return true;
+          continue;
+        }
+        try {
+          if (selector === '' || e.matches(selector)) return true;
+        } catch (_) {
+          if (unsure) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // A tree's style sheets: the document's (a renderer may list a shadow
+  // root's style elements' among them, as Lightpanda does), or a shadow
+  // root's style elements' and those it adopted.
+  function sheetsOf(root) {
+    const known = styles().sheets;
+    let sheets = known.get(root);
+    if (sheets === undefined) {
+      const listed =
+        root === document
+          ? [...document.styleSheets].filter((s) => !s.ownerNode || s.ownerNode.getRootNode() === document)
+          : [...root.querySelectorAll('style, link[rel~="stylesheet" i]')].map((e) => e.sheet).filter(Boolean);
+      sheets = listed.concat([...(root.adoptedStyleSheets || [])]).filter((s) => !s.disabled);
+      known.set(root, sheets);
+    }
+    return sheets;
+  }
+
+  // A sheet's rules that hide, by property, each complex selector of them
+  // as its aim (`aimOf`). The rules it lists at its top alone: a renderer
+  // may list none inside a grouping rule (Lightpanda lists an `@media`,
+  // `@supports` or `@layer` rule with none).
+  function hidingRules(sheet) {
+    const known = styles().rules;
+    let rules = known.get(sheet);
+    if (rules === undefined) {
+      rules = { display: [], visibility: [], opacity: [] };
+      let listed = [];
+      try {
+        listed = sheet.cssRules;
+      } catch (_) {}
+      for (const rule of listed) {
+        if (!rule.style || typeof rule.selectorText !== 'string') continue;
+        for (const property in rules) {
+          if (!HIDES[property](rule.style.getPropertyValue(property))) continue;
+          for (const complex of complexSelectors(rule.selectorText)) rules[property].push(aimOf(complex));
+        }
+      }
+      known.set(sheet, rules);
+    }
+    return rules;
+  }
+
+  // A selector list's complex selectors, each as written and plain (its
+  // escapes and the text of its strings blanked out, as long): split at
+  // its commas outside parentheses, brackets and strings.
+  function complexSelectors(list) {
+    const out = [];
+    let plain = '';
+    let depth = 0;
+    let quote = '';
+    let from = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      let c = list[i];
+      if (c === '\\') {
+        c = i + 1 < list.length ? '__' : '_';
+        i += 1;
+      } else if (quote) {
+        if (c === quote) quote = '';
+        else c = '_';
+      } else if (c === '"' || c === "'") {
+        quote = c;
+      } else if (c === '(' || c === '[') {
+        depth += 1;
+      } else if (c === ')' || c === ']') {
+        depth -= 1;
+      } else if (c === ',' && depth === 0) {
+        out.push(trimmed(list.slice(from, i), plain));
+        plain = '';
+        from = i + 1;
+        continue;
+      }
+      plain += c;
+    }
+    out.push(trimmed(list.slice(from), plain));
+    return out;
+  }
+
+  // A complex selector and its plain text, both without the white space
+  // around it.
+  function trimmed(text, plain) {
+    const start = plain.length - plain.trimStart().length;
+    const end = plain.trimEnd().length;
+    return [text.slice(start, end), plain.slice(start, end)];
+  }
+
+  // What a complex selector of a tree's sheet is aimed at, and what its
+  // target must match: `['host', S]` for `:host(S)` (`''` for `:host`),
+  // `['slotted', S]` for `::slotted(S)`, `['own', the selector]` for an
+  // element of the tree, `['none', null]` for a pseudo-element (or a
+  // part of another tree, `::part()`). `null` for what the probe cannot
+  // test: `:host-context()`, `:host` before a combinator, `::slotted()`
+  // after another compound.
+  function aimOf([text, plain]) {
+    if (/::(?!slotted\()|:(?:before|after|first-line|first-letter)$/i.test(plain)) return ['none', null];
+    if (plain === ':host') return ['host', ''];
+    if (plain.startsWith(':host(') && closing(plain, 5) === plain.length - 1) return ['host', text.slice(6, -1)];
+    if (plain.startsWith(':host-context(') && closing(plain, 13) === plain.length - 1) return ['host', null];
+    const slotted = plain.indexOf('::slotted(');
+    if (slotted !== -1) {
+      return ['slotted', slotted === 0 && closing(plain, 9) === plain.length - 1 ? text.slice(10, -1) : null];
+    }
+    return ['own', plain.includes(':host') ? null : text];
+  }
+
+  // Where the parenthesis opened at `at` in `plain` closes, or -1.
+  function closing(plain, at) {
+    let depth = 0;
+    for (let i = at; i < plain.length; i += 1) {
+      if (plain[i] === '(') depth += 1;
+      else if (plain[i] === ')' && --depth === 0) return i;
+    }
+    return -1;
   }
 
   function characters() {

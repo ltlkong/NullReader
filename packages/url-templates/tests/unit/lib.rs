@@ -7,7 +7,7 @@
 use std::borrow::Borrow;
 
 use crate::{AddressShape, SIMILARITY, Template, match_of, merge, of_page, similarity, text_of};
-use html_markdown::{ParseOptions, ParsedPage};
+use doc_markdown::{ParseOptions, ParsedPage};
 use url::Url;
 
 fn url(text: &str) -> Url {
@@ -59,11 +59,11 @@ fn a_pages_template_is_its_address_literal_with_its_tag_paths() {
     let address = url("https://forum.example/r/rust/comments/1a/one/?sort=new&t=1#top");
     let page = ParsedPage::parse(
         "<body><main><h1>One</h1><section><article><p>a comment</p></article></section></main></body>",
-        &address,
+        Some(&address),
         &ParseOptions::default(),
     )
     .unwrap();
-    let own = of_page(&page);
+    let own = of_page(&page).unwrap();
     assert_eq!(own.text(), "/r/rust/comments/1a/one/?sort={a}&t={b}");
     assert_eq!(own.fixed(), 6);
     assert!(!own.has_wildcard(), "a query's values are no segment");

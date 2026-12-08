@@ -4,7 +4,8 @@ use uuid::Uuid;
 use super::*;
 use crate::model::made_up_kinds::{heavy_a, light_a};
 use crate::model::{
-    EngineClass, FailureReason, RouteState, SessionRef, SiteKeys, TaskEnd, Timings, Verdict,
+    CheckId, EngineClass, FailureReason, RouteState, SessionRef, SiteKeys, TaskEnd, Timings,
+    Verdict,
 };
 
 fn spec() -> TaskSpec {
@@ -19,6 +20,7 @@ fn spec() -> TaskSpec {
 
 fn report(id: u16, kind: ScraperKind, failure: Option<Failure>) -> StepRecord {
     StepRecord {
+        notes: Vec::new(),
         task_id: Uuid::nil(),
         step_id: id,
         scraper: kind,
@@ -30,7 +32,7 @@ fn report(id: u16, kind: ScraperKind, failure: Option<Failure>) -> StepRecord {
             template: None,
         },
         proxy_id: None,
-        sticky_session: false,
+        site_token: None,
         state: RouteState::New,
         identity: None,
         http_status: None,
@@ -40,6 +42,8 @@ fn report(id: u16, kind: ScraperKind, failure: Option<Failure>) -> StepRecord {
         bytes: 0,
         traffic_bytes: 0,
         page_opened: false,
+        passed_check: None,
+        stopped_on: None,
         artifacts: Vec::new(),
         document: None,
         requests: None,
@@ -47,6 +51,9 @@ fn report(id: u16, kind: ScraperKind, failure: Option<Failure>) -> StepRecord {
         capture_failure: None,
         answer: None,
         not_made: Vec::new(),
+        loops: Vec::new(),
+        late: None,
+        served_from: None,
     }
 }
 
@@ -77,8 +84,13 @@ fn each_step_is_told_with_the_session_its_plan_gave_it() {
     heavy.http_status = Some(200);
     heavy.verdict = Some(Verdict::whole());
     heavy.claimed_at_ms = 2_000;
+    // Had its page once its document was first ready, not once the walk and its actions on it
+    // were done.
     heavy.timings.ttfb_ms = Some(8_500);
-    heavy.timings.hold_ms = Some(500);
+    heavy.timings.hold_ms = Some(20_000);
+    heavy.timings.ready_ms = Some(9_000);
+    // Its first document was a check it got past.
+    heavy.passed_check = Some(CheckId::from_static("passes-by-itself"));
     heavy.session_captured = Some(SessionRef {
         storage_key: "s/b".into(),
         scraper: heavy_a(),
@@ -93,6 +105,8 @@ fn each_step_is_told_with_the_session_its_plan_gave_it() {
         total_ms: 12_000,
         pages: Vec::new(),
         not_made: Vec::new(),
+        results: Vec::new(),
+        served_from: None,
     };
     // Told in step-id order, whatever order they reported in.
     let ended = TaskEnded::of(
@@ -101,7 +115,8 @@ fn each_step_is_told_with_the_session_its_plan_gave_it() {
         &[heavy, light.clone()],
         Some(1),
         &held,
-    );
+    )
+    .unwrap();
     assert_eq!(
         (ended.country.as_str(), ended.created_at_ms, ended.total_ms),
         ("US", 1_000, 12_000)
@@ -116,7 +131,6 @@ fn each_step_is_told_with_the_session_its_plan_gave_it() {
                 scraper: light_a(),
                 class: EngineClass::Light,
                 claimed_at_ms: 1_100,
-                page_ms: None,
                 whole: false,
                 failure: light.failure.clone(),
                 session: Some(EndedSession {
@@ -127,9 +141,10 @@ fn each_step_is_told_with_the_session_its_plan_gave_it() {
                         expires_at_ms: 3_600_000,
                         proven: false,
                     },
-                    country: Some("DE".into()),
+                    country: Some(Country::from_static("DE")),
                 }),
                 state: RouteState::Session,
+                passed_check: None,
                 captured: None,
             },
             EndedStep {
@@ -137,17 +152,17 @@ fn each_step_is_told_with_the_session_its_plan_gave_it() {
                 scraper: heavy_a(),
                 class: EngineClass::Heavy,
                 claimed_at_ms: 2_000,
-                page_ms: Some(9_000),
                 whole: true,
                 failure: None,
                 session: None,
                 state: RouteState::New,
+                passed_check: Some(CheckId::from_static("passes-by-itself")),
                 captured: Some(heavy_a()),
             },
         ]
     );
     // Its plan lost with its live data: no step it holds is told.
-    let lost = TaskEnded::of(&spec(), None, &[light], Some(1), &held);
+    let lost = TaskEnded::of(&spec(), None, &[light], Some(1), &held).unwrap();
     assert!(lost.steps.is_empty(), "no step it knows of");
     assert_eq!(lost.winner(), None);
     assert_eq!(ended.ended, None);
@@ -161,11 +176,29 @@ fn a_failed_task_says_why_it_ended() {
         total_ms: 12_000,
         cause: refused.clone(),
         ended,
+        results: Vec::new(),
     };
     let to_the_end = TaskEnd::Refused { scraper: heavy_a() };
-    let ended = TaskEnded::of(&spec(), None, &[], None, &held(to_the_end.clone()));
+    let ended = TaskEnded::of(&spec(), None, &[], None, &held(to_the_end.clone())).unwrap();
     assert_eq!(ended.status, Ended::Failed);
     assert_eq!(ended.ended, Some(to_the_end));
-    let ended = TaskEnded::of(&spec(), None, &[], None, &held(TaskEnd::NoRoute));
+    let ended = TaskEnded::of(&spec(), None, &[], None, &held(TaskEnd::NoRoute)).unwrap();
     assert_eq!(ended.ended, Some(TaskEnd::NoRoute));
+}
+
+#[test]
+fn a_task_with_no_address_announces_no_end() {
+    let mut parse = spec();
+    (parse.url, parse.original_url, parse.origin) = (None, None, None);
+    let held = TaskResult::Success {
+        task_id: Uuid::nil(),
+        total_ms: 12_000,
+        artifacts: Vec::new(),
+        scraper: None,
+        pages: Vec::new(),
+        not_made: Vec::new(),
+        results: Vec::new(),
+        served_from: None,
+    };
+    assert_eq!(TaskEnded::of(&parse, None, &[], None, &held), None);
 }

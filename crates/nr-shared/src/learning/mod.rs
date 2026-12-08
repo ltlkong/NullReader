@@ -19,6 +19,7 @@ pub use rows::{Counter, Counts, Learned, Row, Rows, State};
 pub use store::{Changed, LearningStore};
 
 use crate::held::Weigh;
+use crate::model::Country;
 
 /// A day's counts are kept this many days.
 pub const KEPT_DAYS: u64 = 7;
@@ -35,7 +36,7 @@ pub fn weight(day: u64, today: u64) -> Option<f64> {
 pub enum Of {
     /// A template's or an origin's (a site key's) rows in a country.
     Site {
-        /// The tasks' country, lowercase.
+        /// The tasks' country as rows are keyed by it ([`Country::key`]); empty when not known.
         country: String,
         /// The template's or the origin's site key.
         key: String,
@@ -44,7 +45,7 @@ pub enum Of {
     Vendor(String),
     /// Every site's learned rows in a country.
     Everywhere {
-        /// The tasks' country, lowercase.
+        /// The tasks' country as rows are keyed by it ([`Country::key`]); empty when not known.
         country: String,
     },
     /// The vendor last named on an origin (the field `vendor`), kept [`KEPT_DAYS`] after it was.
@@ -57,10 +58,11 @@ pub const VENDOR_FIELD: &str = "vendor";
 /// Whether a row is counted at a level.
 type CountedHere = fn(&Row) -> bool;
 
-/// Where each of `counted`'s rows is counted, with what it adds there.
+/// Where each of `counted`'s rows is counted, with what it adds there: its template's and its
+/// origin's site keys, and everywhere. What is counted at its site's vendor is [`at_vendor`]'s.
 pub fn levels(counted: &Counted) -> Vec<(Of, Vec<&(Row, Counts)>)> {
-    let country = counted.country.clone().unwrap_or_default();
-    // Each level with the rows counted there (`Row::of_kind`, `Row::of_door`).
+    let country = counted.country.map_or_else(String::new, Country::key);
+    // Each level with the rows counted there (`Row::of_kind`).
     let mut levels: Vec<(Of, CountedHere)> = Vec::new();
     if let Some(template) = &counted.site.template {
         levels.push((
@@ -78,9 +80,6 @@ pub fn levels(counted: &Counted) -> Vec<(Of, Vec<&(Row, Counts)>)> {
         },
         |_| true,
     ));
-    if let Some(vendor) = &counted.vendor {
-        levels.push((Of::Vendor(vendor.clone()), |row| !row.of_door()));
-    }
     levels.push((Of::Everywhere { country }, Row::of_kind));
     levels
         .into_iter()
@@ -96,11 +95,26 @@ pub fn levels(counted: &Counted) -> Vec<(Of, Vec<&(Row, Counts)>)> {
         .collect()
 }
 
+/// What of `counted` is counted at its site's vendor: every row but a door's. The site's vendor is
+/// the one its page named, else the one last named on its origin ([`Of::VendorOf`], kept
+/// [`KEPT_DAYS`]), which the store reads as it counts; with none known, nothing is counted at a
+/// vendor (2026-12-08: a page that passes names no vendor, so a vendor's rows, counted at the
+/// vendor a step's own page named, had counted no passes).
+pub fn at_vendor(counted: &Counted) -> Vec<&(Row, Counts)> {
+    counted
+        .rows
+        .iter()
+        .filter(|(row, _)| !row.of_door())
+        .collect()
+}
+
 /// A level's rows as read and held.
 #[derive(Debug, Clone, Default)]
 pub struct Level {
     days: HashMap<Row, Vec<(u64, Counts)>>,
     vendor: Option<String>,
+    /// The newest day counted: the days no longer kept on it are dropped, as the store drops them.
+    newest: u64,
 }
 
 impl Level {
@@ -116,7 +130,9 @@ impl Level {
         Ok(level)
     }
 
-    /// A field written: a day's counter added to, or the vendor set.
+    /// A field written: a day's counter set to its total, or the vendor set. A field carries its
+    /// whole value, so hearing one twice changes nothing. A day newer than any counted drops the
+    /// days it leaves past [`KEPT_DAYS`]; a count of such a day is not kept.
     fn heard(&mut self, field: &str, value: &str) -> Result<(), String> {
         if field == VENDOR_FIELD {
             self.vendor = Some(value.to_string());
@@ -125,9 +141,16 @@ impl Level {
         let Some((row, day, counter)) = day_field(field) else {
             return Err(format!("field `{field}` is not `<row> <day> <counter>`"));
         };
-        let Ok(by) = value.parse::<f64>() else {
+        let Ok(total) = value.parse::<f64>() else {
             return Err(format!("field `{field}` holds `{value}`, not a count"));
         };
+        if day > self.newest {
+            self.newest = day;
+            self.forget_before(day);
+        }
+        if weight(day, self.newest).is_none() {
+            return Ok(());
+        }
         let days = self.days.entry(row).or_default();
         let at = if let Some(at) = days.iter().position(|(d, _)| *d == day) {
             at
@@ -135,8 +158,16 @@ impl Level {
             days.push((day, Counts::default()));
             days.len() - 1
         };
-        days[at].1.add(counter, by);
+        days[at].1.set(counter, total);
         Ok(())
+    }
+
+    /// Drop the days no longer kept on `today` ([`KEPT_DAYS`]), and the rows left with none.
+    fn forget_before(&mut self, today: u64) {
+        self.days.retain(|_, days| {
+            days.retain(|(day, _)| weight(*day, today).is_some());
+            !days.is_empty()
+        });
     }
 
     /// Each row's counts on `today`, each day weighed by its age ([`weight`]).
@@ -161,7 +192,7 @@ impl Level {
 /// A field `<row> <day> <counter>`.
 fn day_field(field: &str) -> Option<(Row, u64, Counter)> {
     let mut words = field.rsplitn(3, ' ');
-    let counter = Counter::parse(words.next()?)?;
+    let counter = words.next()?.parse().ok()?;
     let day = words.next()?.parse().ok()?;
     let row = Row::parse(words.next()?)?;
     Some((row, day, counter))

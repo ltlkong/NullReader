@@ -9,6 +9,7 @@ use crate::app::AppState;
 #[utoipa::path(
     post,
     path = paths::SEARCH,
+    operation_id = "search",
     tag = "Search",
     summary = "Search the web",
     description = "Creates a search: it reads the results of `query` from a search engine's result \

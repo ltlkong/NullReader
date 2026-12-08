@@ -1,23 +1,18 @@
 //! A picture of the page: `Page.captureScreenshot` of a document region as PNG, one image pixel per
-//! CSS pixel.
+//! CSS pixel, encoded for speed rather than size (`optimizeForSpeed`).
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use chromey::cdp::browser_protocol::dom::{GetDocumentParams, Node};
 use chromey::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, FrameId, Viewport,
 };
-use chromey::cdp::browser_protocol::target::{
-    ActivateTargetParams, AttachToTargetParams, DetachFromTargetParams, EventDetachedFromTarget,
-    EventReceivedMessageFromTarget, TargetId,
-};
-use futures::StreamExt;
-use serde::Deserialize;
+use chromey::cdp::browser_protocol::target::ActivateTargetParams;
 
 use super::Page;
-use super::frames::SendMessageToTarget;
+use super::frame_session::{FrameSession, target_of};
 use super::session::Session;
 use crate::browser::Browser;
-use crate::error::{Error, Result, chain};
+use crate::error::{Error, Result};
 
 /// The address of the document the browser shows in place of one whose load failed.
 const ERROR_PAGE: &str = "chrome-error:";
@@ -58,6 +53,7 @@ impl Page {
                     scale: 1.0,
                 }),
                 capture_beyond_viewport: Some(beyond_view),
+                optimize_for_speed: Some(true),
                 ..Default::default()
             })
             .await?;
@@ -129,15 +125,6 @@ fn marked(document: &Node, attribute: &str) -> Vec<(String, Drawn)> {
     found
 }
 
-/// A message of a frame's session: an answer has an id, an event none.
-#[derive(Deserialize)]
-struct Answer {
-    id: Option<u64>,
-    #[serde(default)]
-    result: serde_json::Value,
-    error: Option<serde_json::Value>,
-}
-
 /// Whether the frame tree `Page.getFrameTree` answered is an error page's.
 fn is_error_page(answered: &serde_json::Value) -> bool {
     answered
@@ -147,65 +134,23 @@ fn is_error_page(answered: &serde_json::Value) -> bool {
 
 /// Whether `frame`, drawn by another process, shows the browser's error page.
 async fn shows_error_page(browser: &Browser, frame: &FrameId) -> Result<bool> {
-    let cdp = browser.cdp();
-    // Listening before anything is sent: no answer can come first.
-    let mut answers = cdp
-        .event_listener::<EventReceivedMessageFromTarget>()
-        .await?;
-    let mut detached = cdp.event_listener::<EventDetachedFromTarget>().await?;
-    let attach = AttachToTargetParams::builder()
-        .target_id(TargetId::new(frame.inner().clone()))
-        .flatten(false)
-        .build()
-        .map_err(Error::Other)?;
-    let attached = match browser.call(attach).await {
-        Ok(attached) => attached,
+    let session = match FrameSession::attach(browser, target_of(frame)).await {
+        Ok(session) => session,
         // No such target any more: the frame went away.
         Err(Error::Gone(_)) => return Ok(false),
         Err(err) => return Err(err),
     };
-    let session = attached.session_id;
-    let message = serde_json::json!({ "id": 1, "method": "Page.getFrameTree", "params": {} });
-    let sent = browser
-        .call(SendMessageToTarget {
-            message: message.to_string(),
-            session_id: session.inner().clone(),
-        })
+    let tree = session
+        .send("Page.getFrameTree", &serde_json::json!({}))
         .await;
-    let shown = match sent {
-        Err(err) => Err(err),
-        Ok(_) => loop {
-            tokio::select! {
-                Some(m) = answers.next() => {
-                    if m.session_id != session {
-                        continue;
-                    }
-                    match serde_json::from_str::<Answer>(&m.message) {
-                        Ok(Answer { id: Some(1), error: None, result }) => break Ok(is_error_page(&result)),
-                        Ok(Answer { id: Some(1), error: Some(error), .. }) => {
-                            break Err(Error::Message(format!("the frame did not tell its frame tree: {error}")));
-                        }
-                        _ => {}
-                    }
-                }
-                Some(gone) = detached.next() => {
-                    if gone.session_id == session {
-                        break Ok(false);
-                    }
-                }
-                else => break Err(Error::Message("the browser's events ended".into())),
-            }
-        },
-    };
-    if let Err(err) = browser
-        .call(DetachFromTargetParams {
-            session_id: Some(session),
-        })
-        .await
-    {
-        tracing::warn!(error = %chain(&err), "a frame's session was not detached");
+    session.detach().await;
+    match tree {
+        Ok(tree) => Ok(is_error_page(&tree)),
+        Err(Error::Gone(_)) => Ok(false),
+        Err(err) => Err(Error::Message(format!(
+            "the frame did not tell its frame tree: {err}"
+        ))),
     }
-    shown
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 
 mod compose;
 mod frames;
+mod screens;
 
 use std::time::Duration;
 
@@ -11,13 +12,14 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use cdp_pilot::Clip;
 use nr_shared::error::chain;
+use nr_shared::model::{Failure, FailureReason, WaitedOn};
 use serde::Deserialize;
 use tokio::time::Instant;
 
 use self::frames::Laying;
 
 #[cfg(test)]
-#[path = "../../../../tests/unit/engine/cdp/shot.rs"]
+#[path = "../../../../tests/unit/engine/cdp/shot/mod.rs"]
 mod tests;
 
 /// The shot's in-page functions (`shot.js`), an object of them.
@@ -35,9 +37,6 @@ pub(super) trait Camera: Send + Sync {
     /// Evaluate `script` in the page's isolated world.
     async fn run(&self, script: &str) -> Result<serde_json::Value, ScrapeError>;
 
-    /// Take the window's top to `top`, CSS pixels down the page; why it could not.
-    async fn to(&self, top: f64) -> Result<(), String>;
-
     /// The region `clip` of the page as a PNG, drawn beyond the window too when `beyond_view`.
     async fn capture(&self, clip: Clip, beyond_view: bool) -> Result<Vec<u8>, ScrapeError>;
 
@@ -46,7 +45,7 @@ pub(super) trait Camera: Send + Sync {
     async fn failed_frames(&self, attribute: &str) -> Result<Vec<String>, String>;
 }
 
-/// Where the window stands once the page is dressed, CSS pixels.
+/// Where the window stands once the page is dressed, CSS pixels, and the page's own scroller.
 #[derive(Debug, Deserialize)]
 struct Stand {
     x: f64,
@@ -55,6 +54,31 @@ struct Stand {
     view: f64,
     height: f64,
     hidden: u32,
+    /// The element the page scrolls in where the window does not scroll it, at its top.
+    scroller: Option<Scroller>,
+}
+
+impl Stand {
+    /// The window's screen: the part of the page the window shows, no taller than the page.
+    fn screen(&self) -> Clip {
+        Clip {
+            x: self.x,
+            y: self.y,
+            width: self.width.max(1.0),
+            height: self.height.clamp(1.0, LOWEST_PX).min(self.view.max(1.0)),
+        }
+    }
+}
+
+/// The page's own scroller at its top: the box the window shows its content in (its padding box
+/// cut to the window), whole CSS pixels from the window's top left, and how far its content goes.
+#[derive(Debug, Deserialize)]
+struct Scroller {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    content: f64,
 }
 
 /// The picture as captured: the window's screen, or the whole page.
@@ -75,16 +99,39 @@ fn call(function: &str, arg: &str) -> String {
     format!("({}).{function}({arg})", SCRIPT.trim_end())
 }
 
-/// The page's screenshot through `camera` (see the module).
-pub(super) async fn screenshot(camera: &impl Camera) -> Result<Bytes, ScrapeError> {
-    let mut laying = Laying::begin();
+/// The page's screenshot through `camera` (see the module), made by `until`, the step's time to
+/// watch its page: the shot is one with its scrape, so each of its waits ends by then, and a shot
+/// not made by then fails its step (owner, 2026-12-06). No page goes without the shot it asked.
+pub(super) async fn screenshot(camera: &impl Camera, until: Instant) -> Result<Bytes, ScrapeError> {
+    let shot = tokio::time::timeout_at(until, taken(camera, until)).await;
+    match shot {
+        // A shot made only as one of its waits was cut by `until` is not the shot it would be.
+        Ok(Ok(_)) if Instant::now() >= until => Err(not_in_time()),
+        Ok(shot) => shot,
+        Err(_) => Err(not_in_time()),
+    }
+}
+
+/// The step's time ran out before its page's screenshot was made: the step fails as a whole.
+fn not_in_time() -> ScrapeError {
+    Failure::new(
+        FailureReason::Timeout,
+        "step deadline reached while the page's screenshot was made",
+    )
+    .waiting_on(WaitedOn::Site)
+    .into()
+}
+
+/// The shot itself, each of its waits ending by `until` too.
+async fn taken(camera: &impl Camera, until: Instant) -> Result<Bytes, ScrapeError> {
+    let mut laying = Laying::begin(until);
     frames::bring_in(camera, &mut laying).await?;
-    prepare(camera).await?;
+    prepare(camera, until).await?;
     let stand: Stand = serde_json::from_value(camera.run(&call("dress", "")).await?)
         .map_err(|e| ScrapeError::engine("dress the page for its screenshot", e))?;
-    let shot = match shoot(camera, &stand).await {
+    let shot = match shoot(camera, &stand, until).await {
         Ok(Shot::Whole(whole)) => frames::lay_in(camera, whole, &stand, laying).await,
-        Ok(Shot::Window(png)) => Ok(Bytes::from(png)),
+        Ok(Shot::Window(png)) => screens::lay_in(camera, png, &stand).await,
         Err(err) => Err(err),
     };
     if let Err(err) = camera.run(&call("undress", "")).await {
@@ -93,17 +140,21 @@ pub(super) async fn screenshot(camera: &impl Camera) -> Result<Bytes, ScrapeErro
     shot
 }
 
-/// Make the page ready for its picture (see the module).
-async fn prepare(camera: &impl Camera) -> Result<(), ScrapeError> {
+/// Make the page ready for its picture (see the module), by `until`: the window taken to the page's
+/// top at once by the shot's script (the page was walked already), the page drawing the move.
+async fn prepare(camera: &impl Camera, until: Instant) -> Result<(), ScrapeError> {
     let asked_at = Instant::now();
     camera.run(&call("ask", &LOWEST_PX.to_string())).await?;
     camera
-        .to(0.0)
+        .run(&call("to", "0"))
         .await
-        .map_err(|why| ScrapeError::engine("screenshot: the window to the page's top", why))?;
+        .map_err(|err| match err {
+            moved @ ScrapeError::Moved(_) => moved,
+            err => ScrapeError::engine("screenshot: the window to the page's top", err),
+        })?;
     let images = call("images", &LOWEST_PX.to_string());
-    if let Ok(arrived) = tokio::time::timeout_at(asked_at + IMAGES_WAIT, camera.run(&images)).await
-    {
+    let by = (asked_at + IMAGES_WAIT).min(until);
+    if let Ok(arrived) = tokio::time::timeout_at(by, camera.run(&images)).await {
         arrived.map(drop)
     } else {
         tracing::debug!("the screenshot's images did not all arrive in time");
@@ -111,28 +162,32 @@ async fn prepare(camera: &impl Camera) -> Result<(), ScrapeError> {
     }
 }
 
-/// The window's screen, then the whole page up to [`LOWEST_PX`] when it is taller (see the module).
-async fn shoot(camera: &impl Camera, stand: &Stand) -> Result<Shot, ScrapeError> {
-    let width = stand.width.max(1.0);
-    let height = stand.height.clamp(1.0, LOWEST_PX);
-    let screen = Clip {
-        x: stand.x,
-        y: stand.y,
-        width,
-        height: height.min(stand.view.max(1.0)),
-    };
+/// The window's screen, then the whole page up to [`LOWEST_PX`] when it is taller (see the module),
+/// by `until`. A page that scrolls in an element is its window's screen here: its scroller's
+/// further screens are laid below it (`screens.rs`).
+async fn shoot(camera: &impl Camera, stand: &Stand, until: Instant) -> Result<Shot, ScrapeError> {
+    let screen = stand.screen();
     let window = camera.capture(screen, false).await?;
-    if height <= screen.height {
+    let height = stand.height.clamp(1.0, LOWEST_PX);
+    if height <= screen.height || stand.scroller.is_some() {
         return Ok(Shot::Window(window));
     }
     let page = Clip {
         x: 0.0,
         y: 0.0,
-        width,
+        width: screen.width,
         height,
     };
-    let why = match tokio::time::timeout(WHOLE_WAIT, camera.capture(page, true)).await {
-        Ok(Ok(png)) => return Ok(Shot::Whole(Whole { png, width, height })),
+    let by = (Instant::now() + WHOLE_WAIT).min(until);
+    let why = match tokio::time::timeout_at(by, camera.capture(page, true)).await {
+        Ok(Ok(png)) => {
+            let whole = Whole {
+                png,
+                width: screen.width,
+                height,
+            };
+            return Ok(Shot::Whole(whole));
+        }
         Ok(Err(err)) => chain(&err).to_string(),
         Err(_) => format!("not taken within {WHOLE_WAIT:?}"),
     };

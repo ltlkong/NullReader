@@ -10,8 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::heartbeat::LIFE;
 use super::{Loaded, Registration, RegistryStore, Said, Snapshot};
-use crate::bus::BusError;
 use crate::held::{self, Follow};
+use crate::stores::BusError;
 
 /// The registry as this process holds it.
 #[derive(Debug, Clone)]

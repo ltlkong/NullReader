@@ -1,12 +1,16 @@
 //! Action programs: steps in the request action vocabulary, run on a page matching the program's
-//! `on`.
+//! `on`, and the program's runner ([`run`]); `choose`: the option a `select` of the country means.
 
-use std::sync::Arc;
+pub(crate) mod choose;
 
-use arc_swap::ArcSwap;
-use nr_shared::model::{Action, Verb};
+use nr_shared::model::{Action, Country, Failure, FailureReason, Seeded, Verb};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+
+use crate::actions::page::Page;
+use crate::actions::pace::Strokes;
+use crate::actions::run::{Place, Ran, Runs, Sight, action};
 
 /// What a step writes for the country it is for.
 pub const COUNTRY: &str = "{country}";
@@ -71,11 +75,11 @@ impl Ready {
             return Err("its `on` names no check, vendor or site".into());
         }
         if let Some(present) = on.present.as_deref() {
+            // Read by the page's own engine as it runs (`run::present`): one it reads as no
+            // selector does not fit the page.
             if present.trim().is_empty() {
                 return Err("its `on.present` is empty".into());
             }
-            scraper::Selector::parse(present)
-                .map_err(|e| format!("its `on.present` {present:?} is no CSS selector: {e}"))?;
         }
         let site = on
             .site
@@ -83,7 +87,7 @@ impl Ready {
             .map(Regex::new)
             .transpose()
             .map_err(|e| format!("its `on.site` is no pattern: {e}"))?;
-        crate::actions::check::seeded(&program.steps)?;
+        Action::check_seeded(&program.steps, Seeded::Program)?;
         let country = program.steps.iter().any(|s| writes(s, COUNTRY));
         Ok(Ready {
             verbs: Verb::of(&program.steps),
@@ -102,8 +106,9 @@ impl Ready {
             && self.verbs.iter().all(|v| can.contains(v))
     }
 
-    /// Its steps, `{country}` written as `country`.
-    pub(crate) fn steps(&self, country: &str) -> Vec<Action> {
+    /// Its steps, `{country}` written as `country` (as nothing for none).
+    pub(crate) fn steps(&self, country: Option<Country>) -> Vec<Action> {
+        let country = country.as_ref().map_or("", Country::as_str);
         if self.country {
             self.program
                 .steps
@@ -132,7 +137,10 @@ fn writes(step: &Action, what: &str) -> bool {
         | Action::Scroll { .. }
         | Action::Move { .. }
         | Action::Reload {}
-        | Action::Capture { .. } => false,
+        | Action::Capture { .. }
+        // Refused in a program's steps (`Action::check_seeded`).
+        | Action::Loop { .. }
+        | Action::Judge {} => false,
     }
 }
 
@@ -179,18 +187,20 @@ fn filled(step: &Action, country: &str) -> Action {
     }
 }
 
-/// The action programs' seed checked: its programs, in their order.
+/// The action programs' seed checked: its programs, in their order, and the hand's strokes.
 #[derive(Debug, Default)]
 pub struct Set {
     pub(crate) programs: Vec<Ready>,
+    strokes: Strokes,
 }
 
 impl Set {
-    /// The `programs`, checked.
+    /// The `programs`, checked, and the hand's `strokes`.
     ///
     /// # Errors
-    /// A message naming the first program that does not check.
-    pub fn new(programs: Vec<Program>) -> Result<Set, String> {
+    /// A message naming the first program that does not check, or saying why the strokes do not.
+    pub fn new(programs: Vec<Program>, strokes: Strokes) -> Result<Set, String> {
+        strokes.check()?;
         let mut ready: Vec<Ready> = Vec::with_capacity(programs.len());
         for program in programs {
             if ready.iter().any(|r| r.program.id == program.id) {
@@ -199,7 +209,15 @@ impl Set {
             let id = program.id.clone();
             ready.push(Ready::new(program).map_err(|why| format!("program {id:?}: {why}"))?);
         }
-        Ok(Set { programs: ready })
+        Ok(Set {
+            programs: ready,
+            strokes,
+        })
+    }
+
+    /// The hand's strokes over a page whose check measures it ([`crate::actions::pace::strokes`]).
+    pub fn strokes(&self) -> Strokes {
+        self.strokes
     }
 
     /// How many programs it has.
@@ -228,25 +246,28 @@ impl Set {
 }
 
 /// The set in use (its programs), shared by everything in a process that reads it, replaced whole
-/// when the seed changes.
-#[derive(Debug, Clone, Default)]
-pub struct Programs(Arc<ArcSwap<Set>>);
+/// when the seed changes: the actions seed as it is held.
+pub type Programs = nr_shared::seed::Held<crate::actions::seed::ActionSeed>;
 
-impl Programs {
-    /// The programs of `set`, in use until it is replaced.
-    pub fn new(set: Set) -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(set)))
+/// Run a program's `steps` on `page`, seen through `sight`, in order, for a step for `country` (its
+/// task's market): each as a step's own action runs ([`action`]); a step after which the page went
+/// to another document ends the program.
+pub(crate) async fn run(
+    page: &mut dyn Page,
+    sight: &mut dyn Sight,
+    steps: &[Action],
+    country: Option<Country>,
+    deadline: Instant,
+) -> Result<(), Failure> {
+    for (index, step) in steps.iter().enumerate() {
+        let at = Place::of(index);
+        let runs = Runs::Program { country };
+        let misfit = FailureReason::SiteActionMisfit;
+        if action(page, sight, at, step, misfit, runs, deadline).await? == Ran::Moved {
+            return Ok(());
+        }
     }
-
-    /// The set now.
-    pub fn set(&self) -> Arc<Set> {
-        self.0.load_full()
-    }
-
-    /// Act by `set` from now on.
-    pub fn replace(&self, set: Set) {
-        self.0.store(Arc::new(set));
-    }
+    Ok(())
 }
 
 #[cfg(test)]

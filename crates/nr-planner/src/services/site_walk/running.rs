@@ -9,12 +9,11 @@ use nr_shared::model::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::SiteWalkError;
+use super::crawl::{Crawl, Patterns};
+use super::map::{Map, MapList};
+use super::sitemaps::FileEnd;
 use crate::services::addresses::{Addr, Found, NOT_ASKED, Writing};
-use crate::services::crawl::{Crawl, Patterns};
-use crate::services::map::{Map, MapList};
-use crate::services::parent::Cut;
-use crate::services::sitemaps::FileEnd;
+use crate::services::parent::{self, Cut, ParentError};
 
 /// What a turn decides by: the parent's request, the formats a page's links and a sitemap file's
 /// addresses are read by, how an address is written, a crawl's patterns, and when the turn is made.
@@ -28,27 +27,43 @@ pub(crate) struct Rules<'a> {
 }
 
 impl Rules<'_> {
+    /// The start address as its request was checked: a crawl's and a map's request names one.
+    pub(crate) fn url(&self) -> &str {
+        self.spec
+            .url
+            .as_deref()
+            .expect("a crawl or a map is made of an address")
+    }
+
+    /// The start address as its request sent it.
+    pub(crate) fn original_url(&self) -> &str {
+        self.spec
+            .original_url
+            .as_deref()
+            .expect("a crawl or a map is made of an address")
+    }
+
     /// The start address, written one way.
     pub(crate) fn start(&self) -> Result<Found, Failure> {
-        self.writing.of(&self.spec.url).ok_or_else(|| {
+        self.writing.of(self.url()).ok_or_else(|| {
             Failure::new(
                 FailureReason::Internal,
-                format!("{}: {NOT_ASKED}", self.spec.url),
+                format!("{}: {NOT_ASKED}", self.url()),
             )
         })
     }
 
     /// The start address as its request was checked, parsed.
-    pub(crate) fn start_url(&self) -> Result<Url, SiteWalkError> {
-        Url::parse(&self.spec.url).map_err(|_| SiteWalkError::Address(self.spec.url.clone()))
+    pub(crate) fn start_url(&self) -> Result<Url, ParentError> {
+        Url::parse(self.url()).map_err(|_| ParentError::Address(self.url().to_owned()))
     }
 
     /// The request's `under`, as the planner cleaned it.
-    pub(crate) fn under(reach: &Reach) -> Result<Option<Url>, SiteWalkError> {
+    pub(crate) fn under(reach: &Reach) -> Result<Option<Url>, ParentError> {
         reach
             .under
             .as_deref()
-            .map(|under| Url::parse(under).map_err(|_| SiteWalkError::Address(under.to_owned())))
+            .map(|under| Url::parse(under).map_err(|_| ParentError::Address(under.to_owned())))
             .transpose()
     }
 
@@ -112,19 +127,15 @@ pub(crate) struct LinkRead {
     pub places: Vec<String>,
 }
 
-/// How a parent ends: a crawl's pages, a map's list, each with its closing words, or its failure.
+/// What a crawl or a map delivers: a crawl's pages, a map's list.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Over {
-    Pages {
-        pages: Vec<CrawlPage>,
-        words: String,
-    },
-    List {
-        list: MapList,
-        words: String,
-    },
-    Failed(Failure),
+pub(crate) enum Walked {
+    Pages(Vec<CrawlPage>),
+    List(MapList),
 }
+
+/// How a crawl or a map ends.
+pub(crate) type Over = parent::Over<Walked>;
 
 /// What a turn reads of a child that ended, by what it was asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,7 +144,8 @@ pub(crate) enum Pending {
     Unknown,
     /// A page: its links artifact's key, when its links are read.
     Page(Option<String>),
-    /// A sitemap file: its artifact's key, or the child's failure.
+    /// A sitemap file: its artifact's key, or why it gave nothing (the child's failure, or its
+    /// artifact not made).
     File(Result<String, Failure>),
 }
 
@@ -175,7 +187,7 @@ impl Running {
     pub(crate) fn begin(
         rules: &Rules<'_>,
         new_id: &mut dyn FnMut() -> TaskId,
-    ) -> Result<Decided, SiteWalkError> {
+    ) -> Result<Decided, ParentError> {
         let (of, asks) = match &rules.spec.type_spec {
             TaskTypeSpec::Crawl(request) => {
                 let start = match rules.start() {
@@ -191,7 +203,12 @@ impl Running {
                 let (map, asks) = Map::begin(rules, request)?;
                 (Of::Map(Box::new(map)), asks)
             }
-            TaskTypeSpec::Scrape | TaskTypeSpec::Search(_) => return Err(SiteWalkError::Kind),
+            TaskTypeSpec::Scrape
+            | TaskTypeSpec::Search(_)
+            | TaskTypeSpec::Batch(_)
+            | TaskTypeSpec::Parse(_) => {
+                return Err(ParentError::Kind);
+            }
         };
         let mut running = Self {
             open: BTreeMap::new(),
@@ -206,7 +223,7 @@ impl Running {
         &self,
         rules: &Rules<'_>,
         ends: &[ChildEnd],
-    ) -> Result<Vec<Pending>, SiteWalkError> {
+    ) -> Result<Vec<Pending>, ParentError> {
         ends.iter()
             .map(|end| {
                 let Some(asked) = self.open.get(&end.task_id) else {
@@ -214,7 +231,9 @@ impl Running {
                 };
                 let success = end.status == Ended::Success;
                 Ok(match asked.purpose {
-                    Purpose::File if success => Pending::File(Ok(key(end, rules.sitemap)?)),
+                    Purpose::File if success => Pending::File(
+                        made(end, rules.sitemap).ok_or_else(|| not_made(rules.sitemap)),
+                    ),
                     Purpose::File => Pending::File(Err(failure_of(end)?)),
                     Purpose::Start | Purpose::Page(_) if success && asked.links => {
                         Pending::Page(made(end, rules.links))
@@ -233,7 +252,7 @@ impl Running {
         cut: Option<&Cut>,
         new_id: &mut dyn FnMut() -> TaskId,
         notes: &mut Vec<String>,
-    ) -> Result<Decided, SiteWalkError> {
+    ) -> Result<Decided, ParentError> {
         let mut made = Vec::new();
         for (end, brought) in heard {
             // A child it does not hold open is none of this parent's turns made.
@@ -281,12 +300,17 @@ impl Running {
     }
 
     /// Closes the parent now (`cut`: why, before it is over by its own rules).
-    pub(crate) fn close(self, rules: &Rules<'_>, cut: Option<&Cut>) -> Result<Over, SiteWalkError> {
-        let open = self.open.len();
+    pub(crate) fn close(self, rules: &Rules<'_>, cut: Option<&Cut>) -> Result<Over, ParentError> {
+        // Its pages still out: the sitemap files open are none of them.
+        let out = self
+            .open
+            .values()
+            .filter(|asked| asked.purpose != Purpose::File)
+            .count();
         match (self.of, &rules.spec.type_spec) {
-            (Of::Crawl(crawl), TaskTypeSpec::Crawl(request)) => Ok(crawl.close(request, cut, open)),
-            (Of::Map(map), TaskTypeSpec::Map(request)) => Ok(map.close(rules, request, cut, open)),
-            _ => Err(SiteWalkError::Kind),
+            (Of::Crawl(crawl), TaskTypeSpec::Crawl(request)) => Ok(crawl.close(request, cut, out)),
+            (Of::Map(map), TaskTypeSpec::Map(request)) => Ok(map.close(rules, request, cut, out)),
+            _ => Err(ParentError::Kind),
         }
     }
 
@@ -298,7 +322,7 @@ impl Running {
         end: &ChildEnd,
         brought: Heard,
         notes: &mut Vec<String>,
-    ) -> Result<Option<Failure>, SiteWalkError> {
+    ) -> Result<Option<Failure>, ParentError> {
         match (&mut self.of, &rules.spec.type_spec, brought) {
             (_, _, Heard::Unknown) => Ok(None),
             (Of::Crawl(crawl), TaskTypeSpec::Crawl(request), Heard::File(file)) => {
@@ -315,19 +339,19 @@ impl Running {
                 map.take_start(rules, asked, end, &links)?;
                 Ok(None)
             }
-            _ => Err(SiteWalkError::Kind),
+            _ => Err(ParentError::Kind),
         }
     }
 
     /// What the parent asks now, and whether it is over.
-    fn next(&mut self, rules: &Rules<'_>) -> Result<(Vec<Ask>, bool), SiteWalkError> {
+    fn next(&mut self, rules: &Rules<'_>) -> Result<(Vec<Ask>, bool), ParentError> {
         let open = self.open.len();
         match (&mut self.of, &rules.spec.type_spec) {
             (Of::Crawl(crawl), TaskTypeSpec::Crawl(request)) => {
                 Ok(crawl.next(rules, request, open))
             }
             (Of::Map(map), TaskTypeSpec::Map(request)) => Ok(map.next(rules, request, open)),
-            _ => Err(SiteWalkError::Kind),
+            _ => Err(ParentError::Kind),
         }
     }
 
@@ -355,12 +379,13 @@ impl Running {
     }
 }
 
-/// The key of the artifact of `format` a child that succeeded holds.
-fn key(end: &ChildEnd, format: &Format) -> Result<String, SiteWalkError> {
-    made(end, format).ok_or_else(|| SiteWalkError::End {
-        task: end.task_id,
-        what: format!("holding no {format} artifact"),
-    })
+/// Why a sitemap file that succeeded gave nothing: its artifact of `format` was not made, as a page
+/// whose links were not made gives none.
+fn not_made(format: &Format) -> Failure {
+    Failure::new(
+        FailureReason::NotMade,
+        format!("its {format} artifact was not made"),
+    )
 }
 
 /// The storage key of `end`'s artifact of `format`, when it was made.
@@ -372,32 +397,38 @@ fn made(end: &ChildEnd, format: &Format) -> Option<String> {
 }
 
 /// Why a child that failed failed.
-pub(crate) fn failure_of(end: &ChildEnd) -> Result<Failure, SiteWalkError> {
-    end.error.clone().ok_or_else(|| SiteWalkError::End {
+pub(crate) fn failure_of(end: &ChildEnd) -> Result<Failure, ParentError> {
+    end.error.clone().ok_or_else(|| ParentError::End {
         task: end.task_id,
-        what: "failed, with no failure".to_owned(),
+        what: "failed, with no failure",
     })
 }
 
-/// The address a child that was collected replied at, written one way.
-pub(crate) fn replied(
+/// The address a child that was collected replied at, as it replied, and written one way or, when
+/// it is none the planner writes, that page's failure.
+pub(crate) fn replied<'e>(
     rules: &Rules<'_>,
-    asked: &Asked,
-    end: &ChildEnd,
-) -> Result<Found, SiteWalkError> {
-    end.replied_url
-        .as_deref()
-        .and_then(|url| rules.writing.of(url))
-        .or_else(|| asked.addr.found())
-        .ok_or_else(|| SiteWalkError::Address(asked.addr.url.clone()))
+    end: &'e ChildEnd,
+) -> Result<(&'e str, Result<Found, Failure>), ParentError> {
+    let url = end.replied_url.as_deref().ok_or(ParentError::End {
+        task: end.task_id,
+        what: "collected, with no address it replied at",
+    })?;
+    let written = rules.writing.of(url).ok_or_else(|| {
+        Failure::new(
+            FailureReason::BadAddress,
+            format!("it replied at {url}, no address the planner writes"),
+        )
+    });
+    Ok((url, written))
 }
+
+/// What a parent whose start page was not collected says before why.
+pub(crate) const START_NOT_COLLECTED: &str = "the start page was not collected";
 
 /// A parent's failure for its start page's.
 pub(crate) fn not_collected(failure: &Failure) -> Failure {
-    Failure {
-        message: format!("the start page was not collected: {}", failure.message),
-        ..failure.clone()
-    }
+    failure.said_after(START_NOT_COLLECTED)
 }
 
 #[cfg(test)]

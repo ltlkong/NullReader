@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use url::{Host, ParseError, Url};
 use urlnorm::{Options, UrlNormalizer};
 
-use super::{Refused, UrlCleaner, is_hash_route};
+use super::{Refused, UrlCleaner, is_hash_route, origin_of};
 
 /// Why a URL is not one to scrape.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -119,7 +119,7 @@ pub fn normalize(
         url.set_fragment(Some(route));
     }
     Ok(NormalizedUrl {
-        origin: url.origin().ascii_serialization(),
+        origin: origin_of(&url),
         host: host.to_string(),
         path: url.path().to_string(),
         query_keys,

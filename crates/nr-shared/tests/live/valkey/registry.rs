@@ -5,11 +5,11 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, MutexGuard};
 
 use super::*;
-use crate::bus::Heard;
 use crate::model::made_up_formats::{DOC, PAGE, TEXT_A};
 use crate::model::{EngineClass, Feature, ScraperKind, ScraperStatus, WarmKey};
 use crate::producer::Declaration;
-use crate::registry::{Changes, Directory, spawn_heartbeat};
+use crate::registry::{Always, Changes, Directory, spawn_heartbeat};
+use crate::stores::Heard;
 
 /// How long a heartbeat keeps a registration (`registry::heartbeat`).
 const TTL_MS: i64 = 15_000;
@@ -112,6 +112,7 @@ async fn a_heartbeat_registers_with_an_expiry_and_withdraws_at_shutdown() {
     spawn_heartbeat(
         store(&kv),
         move || current.clone(),
+        Always,
         Changes::default(),
         shutdown.clone(),
     );
@@ -260,6 +261,7 @@ async fn a_directory_follows_what_instances_say() {
             }
             other @ Registration::Parser { .. } => other,
         },
+        Always,
         changes.clone(),
         shutdown.clone(),
     );

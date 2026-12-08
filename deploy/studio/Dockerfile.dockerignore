@@ -1,0 +1,12 @@
+# The build context of deploy/studio/Dockerfile (BuildKit reads this file in
+# place of a root .dockerignore): Studio's source and this folder alone.
+# Never its node_modules, its build nor TypeScript's build state.
+*
+!frontend/studio
+!deploy/studio
+!LICENSE
+!NOTICE
+!THIRD_PARTY_LICENSES.md
+frontend/studio/node_modules
+frontend/studio/dist
+frontend/studio/*.tsbuildinfo

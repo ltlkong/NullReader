@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{Action, ProxyRef, Route, SiteKeys, StepId, TaskId};
+use super::{Action, Country, ProxyRef, Route, SiteKeys, StepId, TaskId};
 
 /// What a scraper's step delivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,9 +52,9 @@ pub struct ScrapeJob {
     /// market: its task's ([`crate::model::TaskSpec::country`]); for a
     /// background job, the one its setter names. What an action program's
     /// `{country}` is, whatever country its exit is in.
-    /// Empty only in the job of a browser's own measurement, which is no
+    /// None only in the job of a browser's own measurement, which is no
     /// step of any task or unit and whose page nothing acts on.
-    pub country: String,
+    pub country: Option<Country>,
     /// The proxy the step goes out through; none: directly, with no seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyRef>,
@@ -87,6 +87,10 @@ pub struct ScrapeJob {
     /// false for every task's step.
     #[serde(default)]
     pub may_ask_outside: bool,
+    /// Whether the step hands its parses the style sheets its page links to, as its plan says
+    /// ([`crate::model::Step::sheets`]); false for a background step.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheets: bool,
     /// Absolute unix-ms deadline for this step.
     pub deadline_at_ms: u64,
     /// The bytes the step may send and receive through its exit: what its

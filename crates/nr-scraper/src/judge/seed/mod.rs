@@ -1,7 +1,9 @@
 //! The judge's seed: what the seed directories' files say, merged into one set, a kind of seed data
 //! (`kind`, loaded, uploaded and followed by [`nr_shared::seed`]; its sets are
-//! `worker.seeds.judge`).
+//! `worker.seeds.judge`); and the block lists the worker downloads, the judge's fetched kind
+//! (`block_lists`).
 
+pub(crate) mod block_lists;
 mod kind;
 mod load;
 mod rule;
@@ -10,14 +12,15 @@ mod schema;
 use serde::{Deserialize, Serialize};
 
 pub use self::kind::JudgeSeed;
-pub use self::load::{Dir, FILES, Read, merge};
+pub use self::load::FILES;
+use self::load::merge;
 pub use self::rule::{
-    Condition, CookieTest, DocumentKind, FactTest, HeaderTest, ListRef, Literal, Of, Rule,
+    Condition, CookieTest, DocumentKind, FactTest, HeaderTest, ListRef, Literal, Of, Pattern, Rule,
     Selection, UrlTest,
 };
 pub use self::schema::{
     ActivityRules, Check, Heartbeat, Intercept, InterceptionSeed, List, Loaders, NamedCondition,
-    Passes, Prefetch, ProbeParams, ReadyRules, Statuses, Vendor, VendorHost,
+    Passes, Prefetch, ProbeParams, ReadyRules, SharedHosting, Statuses, Vendor, VendorHost,
 };
 
 /// Every seed directory's items, merged: the set the worker stores and scrapers compile.

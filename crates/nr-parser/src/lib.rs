@@ -15,12 +15,10 @@ mod services;
 
 pub use app::run;
 pub use config::Config;
-pub use interfaces::{
-    Asked, Document, DocumentPage, ElementTraces, OutputSink, Outputs, PageRead, ParseError,
+pub(crate) use interfaces::{
+    Asked, Document, DocumentPage, ElementTraces, Makes, OutputSink, Outputs, PageRead, ParseError,
     Parser, Snapshot, Stop,
 };
-pub use page::{
-    FramePart, LeavingOut, ListSide, NoticeLists, PageCaller, PageLink, PageNotices, PageParts,
-    PageReading, Pages, Paging, ParserSeed, Refused,
-};
+pub(crate) use page::{FramePart, PageLink, Paging};
+pub use page::{LeavingOut, NoticeLists, OnePage, PageParts, Pages, ParserSeed};
 pub use parsers::Parsers;

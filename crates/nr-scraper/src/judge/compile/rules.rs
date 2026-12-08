@@ -13,7 +13,7 @@ use crate::judge::page::{Conditions, Expression, PageSet};
 use crate::judge::ready::Runs;
 use crate::judge::seed::Check;
 use crate::judge::seed::{
-    Condition, CookieTest, DocumentKind, FactTest, HeaderTest, ListRef, Literal, Of, Rule,
+    Condition, CookieTest, DocumentKind, FactTest, HeaderTest, ListRef, Literal, Of, Pattern, Rule,
     Selection, UrlTest,
 };
 
@@ -57,7 +57,7 @@ pub(crate) struct RuleSet {
     /// The page facts the rules test.
     facts: HashSet<Fact>,
     /// What the rules of own requests are and read ([`Ready::own`]).
-    own: super::own::Own,
+    own: crate::judge::own::Own,
 }
 
 /// One rule, ready.
@@ -71,6 +71,10 @@ pub(crate) struct Ready {
     pub tree: bool,
     /// A rule of own requests (`of: own-request`), numbered among the set's.
     pub own: Option<usize>,
+    /// Every condition reads the reply alone (its status, headers, cookies, addresses, what the
+    /// scraper measured), none its document: what the page's reply shows decides it before any of
+    /// its document is read.
+    pub reply_alone: bool,
 }
 
 /// A condition, ready.
@@ -223,9 +227,40 @@ impl RuleSet {
             Ok(selectors.len() - 1)
         }
 
+        // The patterns of conditions.yaml the rules name (`$<id>`), each the one compiled pattern a
+        // rule's xpath reads by that name.
+        let mut words: HashMap<String, Regex> = HashMap::new();
+        for rule in &rules {
+            let mut named = Vec::new();
+            for condition in &rule.when {
+                conditions_named(condition, &mut named);
+            }
+            for id in named {
+                if words.contains_key(id) {
+                    continue;
+                }
+                let compiled = conditions
+                    .get(id)
+                    .map(|source| pages.condition_pattern(source))
+                    .transpose()
+                    .map_err(|problem| RuleError {
+                        id: rule.id.clone(),
+                        problem: format!("${id}: {problem}"),
+                    })?
+                    .flatten();
+                if let Some(compiled) = compiled {
+                    words.insert(id.to_string(), compiled);
+                }
+            }
+        }
+        let said = |id: &str| -> Result<Regex, String> {
+            words.get(id).cloned().ok_or_else(|| {
+                format!("${id}: no condition of conditions.yaml written as one string (a pattern)")
+            })
+        };
         let mut selectors: Vec<(String, bool)> = Vec::new();
         let mut empties: Vec<(String, Option<usize>)> = Vec::new();
-        let mut patterns: Vec<(String, Regex)> = Vec::new();
+        let mut patterns: Vec<(Pattern, Regex)> = Vec::new();
         let counted = |count: &Option<FactTest>| -> Result<Op, String> {
             Ok(match count {
                 None => Op::AtLeast(1),
@@ -242,14 +277,9 @@ impl RuleSet {
                     unframed,
                     count,
                 } => {
-                    let selector = match selector {
-                        Selection::Selector(selector) => selector.as_str(),
-                        Selection::List(ListRef { list }) => pages.list(list).ok_or_else(|| {
-                            format!("seen {{ list: {list} }}: no selector list of lists.yaml")
-                        })?,
-                    };
+                    let selector = selection(pages, selector, "seen")?;
                     Ok(Test::Seen {
-                        index: seen_at(&mut selectors, selector, *unframed)?,
+                        index: seen_at(&mut selectors, &selector, *unframed)?,
                         op: counted(count)?,
                     })
                 }
@@ -258,6 +288,7 @@ impl RuleSet {
                     holding,
                     count,
                 } => {
+                    let selector = selection(pages, selector, "empty")?;
                     let holding = match holding {
                         None => None,
                         Some(held) if ElementSelectors::default().add(held)?.is_none() => {
@@ -276,7 +307,7 @@ impl RuleSet {
                             ));
                         }
                         None => {
-                            if ElementSelectors::default().add(selector)?.is_none() {
+                            if ElementSelectors::default().add(&selector)?.is_none() {
                                 return Err(format!(
                                     "empty {selector:?}: takes a selector of an element by itself \
                                      (a tag, attribute tests, `:not()` of one)"
@@ -303,7 +334,7 @@ impl RuleSet {
                             ));
                         }
                         None => {
-                            patterns.push((written.clone(), pattern(written)?));
+                            patterns.push((written.clone(), text_pattern(written, &said)?));
                             patterns.len() - 1
                         }
                     };
@@ -327,11 +358,11 @@ impl RuleSet {
         };
         let mut facts = HashSet::new();
         let mut slots = 0;
-        let mut owns = super::own::Own::default();
+        let mut owns = crate::judge::own::Own::default();
         let mut ready = Vec::with_capacity(rules.len());
         for rule in rules {
             let mut when =
-                ready_rule(&rule, &mut slots, &mut tree).map_err(|problem| RuleError {
+                ready_rule(&rule, &mut slots, &mut tree, &said).map_err(|problem| RuleError {
                     id: rule.id.clone(),
                     problem,
                 })?;
@@ -339,6 +370,7 @@ impl RuleSet {
             facts_read(&when, &mut facts);
             let own = (rule.of == Of::OwnRequest).then(|| owns.add(&when));
             let reads_tree = own.is_none() && when.iter().any(|t| layer(t) >= 3);
+            let reply_alone = own.is_none() && when.iter().all(|t| layer(t) == 0);
             let check = check_of(&rule, checks).map_err(|problem| RuleError {
                 id: rule.id.clone(),
                 problem,
@@ -349,6 +381,7 @@ impl RuleSet {
                 check,
                 tree: reads_tree,
                 own,
+                reply_alone,
             });
         }
         ready.sort_by(|a, b| a.rule.id.cmp(&b.rule.id));
@@ -373,7 +406,7 @@ impl RuleSet {
     }
 
     /// What the set's rules of own requests are and read.
-    pub(crate) fn own(&self) -> super::own::Own {
+    pub(crate) fn own(&self) -> crate::judge::own::Own {
         self.own
     }
 
@@ -402,11 +435,6 @@ impl RuleSet {
         &self.vendor_only
     }
 
-    /// Whether a rule reads the parsed document.
-    pub(crate) fn reads_tree(&self) -> bool {
-        self.rules.iter().any(|r| r.tree)
-    }
-
     pub(crate) fn rules(&self) -> &[Ready] {
         &self.rules
     }
@@ -431,18 +459,91 @@ fn check_of(rule: &Rule, checks: &Checks) -> Result<Option<Check>, String> {
     }
 }
 
-/// Check one rule alone: all but what its tree conditions write, which the whole set compiles.
+/// Check one rule alone: all but what its tree conditions write and the patterns of conditions.yaml
+/// its facts name, which the whole set compiles.
 ///
 /// # Errors
 /// A message saying what is wrong, when the rule does not check.
 pub fn check_rule(rule: &Rule) -> Result<(), String> {
-    ready_rule(rule, &mut 0, &mut |_| Ok(Test::Live(false))).map(|_| ())
+    // A pattern's `$<id>` is read as any pattern: what it names is the whole set's to compile.
+    let said = |_: &str| pattern("");
+    ready_rule(rule, &mut 0, &mut |_| Ok(Test::Live(false)), &said).map(|_| ())
 }
 
 /// Compiles a condition the whole set compiles together (`seen`, `empty`, `named`, `css`, `xpath`).
 type Tree<'a> = &'a mut dyn FnMut(&Condition) -> Result<Test, String>;
 
-fn ready_rule(rule: &Rule, slots: &mut usize, tree: Tree<'_>) -> Result<Vec<Test>, String> {
+/// The pattern of conditions.yaml a rule names by its id, as the whole set compiled it.
+type Said<'a> = &'a dyn Fn(&str) -> Result<Regex, String>;
+
+/// The selector a `seen` or an `empty` counts by: written there, or its list's.
+fn selection(pages: &PageSet, selection: &Selection, kind: &str) -> Result<String, String> {
+    match selection {
+        Selection::Selector(selector) => Ok(selector.clone()),
+        Selection::List(ListRef { list }) => pages
+            .list(list)
+            .map(str::to_string)
+            .ok_or_else(|| format!("{kind} {{ list: {list} }}: no selector list of lists.yaml")),
+    }
+}
+
+/// A pattern of text: as written, or the one of conditions.yaml it names.
+fn text_pattern(p: &Pattern, said: Said<'_>) -> Result<Regex, String> {
+    match p {
+        Pattern::Written(written) => pattern(written),
+        Pattern::Condition(id) => said(id),
+    }
+}
+
+/// A pattern of bytes, compiled by `compile`: as written, or the one of conditions.yaml it names,
+/// from the very string its pattern of text was compiled from (written once, compiled twice).
+fn bytes_of<T>(
+    p: &Pattern,
+    said: Said<'_>,
+    compile: fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    match p {
+        Pattern::Written(written) => compile(written),
+        Pattern::Condition(id) => compile(said(id)?.as_str()),
+    }
+}
+
+/// The ids of conditions.yaml whose patterns `condition` names (`$<id>`), added to `named`.
+fn conditions_named<'a>(condition: &'a Condition, named: &mut Vec<&'a str>) {
+    match condition {
+        Condition::Fact {
+            test: FactTest::Matches(Pattern::Condition(id)),
+            ..
+        }
+        | Condition::FinalUrl {
+            matches: Pattern::Condition(id),
+        }
+        | Condition::AskedUrl {
+            matches: Pattern::Condition(id),
+        }
+        | Condition::Named {
+            pattern: Pattern::Condition(id),
+            ..
+        }
+        | Condition::Body {
+            matches: Pattern::Condition(id),
+        } => named.push(id),
+        Condition::Any(list) | Condition::All(list) => {
+            for condition in list {
+                conditions_named(condition, named);
+            }
+        }
+        Condition::Not(inner) => conditions_named(inner, named),
+        _ => {}
+    }
+}
+
+fn ready_rule(
+    rule: &Rule,
+    slots: &mut usize,
+    tree: Tree<'_>,
+    said: Said<'_>,
+) -> Result<Vec<Test>, String> {
     if rule.id.is_empty()
         || rule.id.len() > 128
         || !rule
@@ -477,12 +578,20 @@ fn ready_rule(rule: &Rule, slots: &mut usize, tree: Tree<'_>) -> Result<Vec<Test
         return Err("`when` lists nothing".into());
     }
     if rule.of == Of::OwnRequest {
-        super::own::check(&rule.when)?;
+        crate::judge::own::check(&rule.when)?;
     }
-    rule.when.iter().map(|c| ready(c, slots, tree)).collect()
+    rule.when
+        .iter()
+        .map(|c| ready(c, slots, tree, said))
+        .collect()
 }
 
-fn ready(condition: &Condition, slots: &mut usize, tree: Tree<'_>) -> Result<Test, String> {
+fn ready(
+    condition: &Condition,
+    slots: &mut usize,
+    tree: Tree<'_>,
+    said: Said<'_>,
+) -> Result<Test, String> {
     Ok(match condition {
         Condition::Status { first, last } => {
             if !(100..=999).contains(first) || !(100..=999).contains(last) {
@@ -514,10 +623,10 @@ fn ready(condition: &Condition, slots: &mut usize, tree: Tree<'_>) -> Result<Tes
         Condition::Live(live) => Test::Live(*live),
         Condition::Runs(runs) => Test::Runs(*runs),
         Condition::Url(test) => Test::Url(*test),
-        Condition::FinalUrl { matches } => Test::FinalUrl(pattern(matches)?),
-        Condition::AskedUrl { matches } => Test::AskedUrl(pattern(matches)?),
+        Condition::FinalUrl { matches } => Test::FinalUrl(text_pattern(matches, said)?),
+        Condition::AskedUrl { matches } => Test::AskedUrl(text_pattern(matches, said)?),
         Condition::Fact { fact, test } => {
-            let op = fact_op(*fact, test)?;
+            let op = fact_op(*fact, test, said)?;
             let slot = *slots;
             *slots += 1;
             Test::Fact {
@@ -530,7 +639,7 @@ fn ready(condition: &Condition, slots: &mut usize, tree: Tree<'_>) -> Result<Tes
             let slot = *slots;
             *slots += 1;
             Test::Body {
-                pattern: body_pattern(matches)?,
+                pattern: bytes_of(matches, said, body_pattern)?,
                 slot,
             }
         }
@@ -541,19 +650,19 @@ fn ready(condition: &Condition, slots: &mut usize, tree: Tree<'_>) -> Result<Tes
         | Condition::XPath(_) => tree(condition)?,
         Condition::Any(list) => Test::Any(
             list.iter()
-                .map(|c| ready(c, slots, tree))
+                .map(|c| ready(c, slots, tree, said))
                 .collect::<Result<_, _>>()?,
         ),
         Condition::All(list) => Test::All(
             list.iter()
-                .map(|c| ready(c, slots, tree))
+                .map(|c| ready(c, slots, tree, said))
                 .collect::<Result<_, _>>()?,
         ),
-        Condition::Not(inner) => Test::Not(Box::new(ready(inner, slots, tree)?)),
+        Condition::Not(inner) => Test::Not(Box::new(ready(inner, slots, tree, said)?)),
     })
 }
 
-fn fact_op(fact: Fact, test: &FactTest) -> Result<Op, String> {
+fn fact_op(fact: Fact, test: &FactTest, said: Said<'_>) -> Result<Op, String> {
     let kind = fact.kind();
     let op = match (kind, test) {
         (FactKind::Number | FactKind::List, FactTest::AtLeast(n)) => Op::AtLeast(*n),
@@ -576,9 +685,11 @@ fn fact_op(fact: Fact, test: &FactTest) -> Result<Op, String> {
         }
         (FactKind::Flag, FactTest::Is(Literal::Flag(v))) => Op::Flag(*v),
         (FactKind::Text, FactTest::Matches(p)) if fact == Fact::Source => {
-            Op::MatchesBytes(bytes_pattern(p)?)
+            Op::MatchesBytes(bytes_of(p, said, bytes_pattern)?)
         }
-        (FactKind::Text | FactKind::List, FactTest::Matches(p)) => Op::Matches(pattern(p)?),
+        (FactKind::Text | FactKind::List, FactTest::Matches(p)) => {
+            Op::Matches(text_pattern(p, said)?)
+        }
         (FactKind::List, FactTest::Has(item)) => Op::Has(item.clone()),
         _ => {
             let takes = match kind {

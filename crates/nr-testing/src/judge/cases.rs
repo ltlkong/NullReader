@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use strum::VariantArray as _;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
@@ -44,6 +45,9 @@ struct Case {
     /// Where the documents of the live page's frames stood, as its tool told them.
     #[serde(default)]
     frames: Vec<String>,
+    /// What the browser drew of the page, read with it: a file, as `html` names its page.
+    #[serde(default)]
+    drawing: Option<String>,
     expect: Option<Expect>,
 }
 
@@ -143,7 +147,6 @@ fn at_rest(judge: &Judge, runs: Runs, own: &[OwnRequest], frames: &[String]) -> 
         document_loaded: true,
         navigating: false,
         requests_open: 0,
-        own_scripts_open: 0,
         own_data_open: 0,
         newest_request_ms: None,
         own_data_refused,
@@ -203,9 +206,9 @@ fn sets(layers: &Layers) -> Vec<Set> {
     let dirs: Vec<PathBuf> = layers.iter().map(|(seed, _)| seed.clone()).collect();
     (1..=dirs.len())
         .map(|n| {
-            let seeds = read_dirs(&dirs[..n]).unwrap().unwrap().seeds;
+            let seeds = read_dirs(&dirs[..n]).unwrap();
             let judge = Judge::new(
-                Compiled::compile(seeds.clone()).unwrap(),
+                nr_shared::seed::Held::new(Compiled::compile(seeds.clone()).unwrap()),
                 Limits::default(),
                 Arc::new(PassThrough),
                 Clock::simulated(super::JUDGED_AT_MS),
@@ -250,6 +253,11 @@ fn judgement(
         .own_requests(&own);
     if let Some(runs) = case.runs {
         judging = judging.measured(at_rest(judge, runs, &own, &case.frames));
+    }
+    if let Some(file) = &case.drawing {
+        let drawing = std::fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        judging = judging
+            .drawn(serde_json::from_slice(&drawing).unwrap_or_else(|e| panic!("{file}: {e}")));
     }
     let chunks: Vec<Bytes> = body.chunks(chunk).map(Bytes::copy_from_slice).collect();
     for piece in &chunks {
@@ -310,7 +318,7 @@ pub fn every_sets_cases_cover_every_vendor_and_every_means(layers: &Layers) {
                 "no case for vendor {vendor}"
             );
         }
-        for means in Means::ALL {
+        for &means in Means::VARIANTS {
             assert!(
                 judged.iter().any(|e| e.means == means),
                 "no case for {} with {} directories",

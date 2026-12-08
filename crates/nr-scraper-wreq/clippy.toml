@@ -17,10 +17,21 @@ doc-valid-idents = [
 # a deadline only bounds it. A wait for anything else says why where it is,
 # with `#[expect(clippy::disallowed_methods, reason = "...")]`; tests run on
 # simulated time.
+
+# One clock: a process reads the time only through `nr_shared::time::Clock`
+# (`now_ms`, `new_id`), the one place that reads the wall clock
+# (crates/nr-shared/src/time/, which expects these where it does), and
+# measures durations and deadlines on tokio's `Instant`, which moves with a
+# test's paused time. Another reader says why where it is, with
+# `#[expect(clippy::disallowed_methods, reason = "...")]`.
 disallowed-methods = [
     { path = "tokio::time::sleep", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
     { path = "tokio::time::sleep_until", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
     { path = "tokio::time::interval", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
     { path = "tokio::time::interval_at", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
     { path = "std::thread::sleep", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
+    { path = "std::time::SystemTime::now", reason = "one clock: read the time through `nr_shared::time::Clock`" },
+    { path = "std::time::Instant::now", reason = "tokio's Instant under paused time: use `tokio::time::Instant`" },
+    { path = "uuid::Uuid::now_v7", reason = "one clock: an id made now is `nr_shared::time::Clock::new_id`", allow-invalid = true },
+    { path = "chrono::Utc::now", reason = "one clock: read the time through `nr_shared::time::Clock`", allow-invalid = true },
 ]

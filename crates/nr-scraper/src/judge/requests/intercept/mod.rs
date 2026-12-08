@@ -8,57 +8,18 @@ mod tests;
 
 use std::sync::Arc;
 
+use bytes::Bytes;
+use futures::future::BoxFuture;
 use nr_shared::site::site;
 use url::Url;
 
-use self::adapt::{Asked, Rules};
-use super::Vendors;
+use self::adapt::{Asked, Rules, listed};
 use super::hashed;
-use crate::judge::seed::Intercept;
+use super::scripts::PageScripts;
+use super::sites::OwnSites;
+use super::{ReadBody, RequestKind, Vendors};
+use crate::judge::seed::InterceptionSeed;
 use crate::judge::tree::CssEngine;
-
-/// What a request is for, as the interception's rules tell requests apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Destination {
-    /// The page's own document: its main frame's.
-    Document,
-    /// A frame's document.
-    Frame,
-    /// A script.
-    Script,
-    /// A style sheet.
-    Style,
-    /// An image.
-    Image,
-    /// Audio, video, a text track.
-    Media,
-    /// A font.
-    Font,
-    /// A data request: XHR, fetch, an event stream.
-    Data,
-    /// A beacon or a report the page sends.
-    Ping,
-    /// Anything else.
-    Other,
-}
-
-impl Destination {
-    /// The type by the lists' names.
-    fn listed_as(self) -> &'static str {
-        match self {
-            Self::Document => "main_frame",
-            Self::Frame => "sub_frame",
-            Self::Script => "script",
-            Self::Style => "stylesheet",
-            Self::Image => "image",
-            Self::Media => "media",
-            Self::Font => "font",
-            Self::Data => "xhr",
-            Self::Ping => "ping",
-            Self::Other => "other",
-        }
-    }
-}
 
 /// What the interception says of one request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +53,8 @@ pub(crate) struct InterceptSeed {
     own: Arc<Rules>,
     media: Arc<Rules>,
     leaving: Arc<[Leaving]>,
+    /// What a document's own site is.
+    own_sites: OwnSites,
 }
 
 /// An item that says what a request it fails leaves standing on its page.
@@ -102,8 +65,15 @@ struct Leaving {
 }
 
 impl InterceptSeed {
-    /// The seed's `items`, each `leaves` compiled by `css`.
-    pub(crate) fn compile(items: &[Intercept], css: &dyn CssEngine) -> Result<Self, String> {
+    /// What a document's own site is, by the seed.
+    pub(crate) fn own_sites(&self) -> OwnSites {
+        self.own_sites.clone()
+    }
+
+    /// The seed's items, each `leaves` compiled by `css`, and what a document's own site is.
+    pub(crate) fn compile(seed: &InterceptionSeed, css: &dyn CssEngine) -> Result<Self, String> {
+        let own_sites = OwnSites::compile(seed)?;
+        let items = &seed.block;
         let mut own = Vec::new();
         let mut media = Vec::new();
         let mut leaving = Vec::new();
@@ -147,61 +117,45 @@ impl InterceptSeed {
             own: Arc::new(compiled(&own, "block")?),
             media: Arc::new(compiled(&media, "media")?),
             leaving: leaving.into(),
+            own_sites,
         })
     }
 }
 
-/// A list whose text does not compile: it blocks nothing until a copy of it that compiles comes.
-pub use nr_shared::seed::fetched::Refused;
+/// One block list's text compiled ([`nr_shared::seed::fetched::FetchedKind`]).
+#[derive(Debug)]
+pub struct BlockList(Rules);
 
-/// The block lists the worker downloaded, compiled from their text.
+impl BlockList {
+    /// The request rules of a list's `text`.
+    ///
+    /// # Errors
+    /// Why the text does not compile.
+    pub fn compile(text: &str) -> Result<Self, String> {
+        Rules::compile(text).map(Self)
+    }
+}
+
+/// The block lists the worker downloaded, those that compiled made one.
 #[derive(Debug)]
 pub struct BlockLists {
-    /// The addresses whose text is compiled.
-    compiled: Vec<String>,
-    /// The lists that do not compile.
-    refused: Vec<Refused>,
     rules: Arc<Rules>,
 }
 
 impl BlockLists {
     /// No list: nothing is blocked by a list.
     pub fn none() -> Self {
+        Self::of(Vec::new())
+    }
+
+    /// The lists `lists`, in their order: a request any blocks is blocked.
+    pub fn of(lists: Vec<BlockList>) -> Self {
+        let rules = lists
+            .into_iter()
+            .fold(Rules::empty(), |rules, list| rules.with(list.0));
         Self {
-            compiled: Vec::new(),
-            refused: Vec::new(),
-            rules: Arc::new(Rules::empty()),
+            rules: Arc::new(rules),
         }
-    }
-
-    /// The lists `texts` hold, each by its address.
-    pub fn compile(texts: &[(String, String)]) -> Self {
-        let mut lists = Self::none();
-        let mut rules = Rules::empty();
-        for (address, text) in texts {
-            match Rules::compile(text) {
-                Ok(list) => {
-                    rules = rules.with(list);
-                    lists.compiled.push(address.clone());
-                }
-                Err(why) => lists.refused.push(Refused {
-                    list: address.clone(),
-                    why,
-                }),
-            }
-        }
-        lists.rules = Arc::new(rules);
-        lists
-    }
-
-    /// The addresses of the lists compiled.
-    pub fn compiled(&self) -> &[String] {
-        &self.compiled
-    }
-
-    /// The lists that do not compile: each blocks nothing.
-    pub fn refused(&self) -> &[Refused] {
-        &self.refused
     }
 }
 
@@ -214,7 +168,8 @@ pub struct MayName {
     pub media: bool,
 }
 
-/// What the interception asks a request of.
+/// What the interception asks a live page's requests of, made for each page
+/// ([`crate::judge::Judge::interception`]): a clone is of the same page.
 #[derive(Debug, Clone)]
 pub struct Interception {
     own: Arc<Rules>,
@@ -222,17 +177,27 @@ pub struct Interception {
     leaving: Arc<[Leaving]>,
     lists: Arc<Rules>,
     vendors: Arc<Vendors>,
+    /// The scripts the page loaded, by their place ([`Interception::of_page`]).
+    scripts: Arc<PageScripts>,
+    /// What a document's own site is ([`Interception::is_another_site`]).
+    own_sites: OwnSites,
 }
 
-/// The request to `url` of kind `to`, asked for by the document at `from`, as the rules match it.
-fn asked<'a>(url: &'a Url, from: Option<&'a Url>, to: Destination) -> Option<Asked<'a>> {
+/// The request to `url` of `kind` (of the main frame: `main_frame`), asked for by the document at
+/// `from`, as the rules match it.
+fn asked<'a>(
+    url: &'a Url,
+    from: Option<&'a Url>,
+    kind: RequestKind,
+    main_frame: bool,
+) -> Option<Asked<'a>> {
     let host = url.host_str()?;
     let source_host = from.and_then(Url::host_str).unwrap_or("");
     Some(Asked {
         url: url.as_str(),
         host,
         source_host,
-        kind: to.listed_as(),
+        kind: listed(kind, main_frame).0,
         third_party: source_host.is_empty() || site(host) != site(source_host),
     })
 }
@@ -245,24 +210,49 @@ impl Interception {
             leaving: seed.leaving.clone(),
             lists: lists.rules.clone(),
             vendors,
+            scripts: Arc::default(),
+            own_sites: seed.own_sites.clone(),
         }
     }
 
-    /// Which rules may name a request of kind `to`.
-    pub fn may_name(&self, to: Destination) -> MayName {
-        let kind = to.listed_as();
+    /// Of a browser's page that loaded `scripts` in its earlier steps: the places it learned are
+    /// kept for its whole life, and what it loads from now on is learned there.
+    #[must_use]
+    pub(crate) fn of_page(mut self, scripts: Arc<PageScripts>) -> Self {
+        self.scripts = scripts;
+        self
+    }
+
+    /// Which rules may name a request of `kind` (of the main frame: `main_frame`).
+    pub fn may_name(&self, kind: RequestKind, main_frame: bool) -> MayName {
         MayName {
-            rule: self.own.may_block(kind) || self.lists.may_block(kind),
-            media: self.media.may_block(kind),
+            rule: self.own.may_block(kind, main_frame) || self.lists.may_block(kind, main_frame),
+            media: self.media.may_block(kind, main_frame),
         }
     }
 
-    /// What the request to `url` of kind `to` is, asked for by the document at `from`.
-    pub fn of(&self, url: &Url, from: Option<&Url>, to: Destination) -> Listing {
+    /// What the request to `url` of `kind` (of the main frame: `main_frame`) is, asked for by the
+    /// document at `from`.
+    ///
+    /// An anti-bot vendor's request is one on its hosts or paths; or, but a script's load, one to
+    /// the place (origin and path) of a script the page loaded whose text is a vendor's
+    /// ([`Interception::loads_script`]): a vendor's script sends what it measured back to its own
+    /// address, which a site may serve from a scrambled path of its own (2026-12-07). A
+    /// script is read once, as its load ends ([`Interception::script_ended`]).
+    pub async fn of(
+        &self,
+        url: &Url,
+        from: Option<&Url>,
+        kind: RequestKind,
+        main_frame: bool,
+    ) -> Listing {
         if self.vendors.is_request(url) {
             return Listing::AntiBot;
         }
-        let Some(asked) = asked(url, from, to) else {
+        if kind != RequestKind::Script && self.scripts.sent_back_to(url, &self.vendors).await {
+            return Listing::AntiBot;
+        }
+        let Some(asked) = asked(url, from, kind, main_frame) else {
             return Listing::Clear;
         };
         if self.media.matches(&asked) {
@@ -284,13 +274,26 @@ impl Interception {
         Listing::Clear
     }
 
-    /// What the items whose rule names the request to `url` of kind `to` say it leaves standing on
-    /// its page (`leaves`).
-    pub fn leaves(&self, url: &Url, from: Option<&Url>, to: Destination) -> Vec<String> {
+    /// Whether the request to `url` goes to another site than the document at `from` asking for it,
+    /// or that document is not known: the judge's one recognition of a site's own, sister sites and
+    /// shared hosting among it (`OwnSites::is_another_site`, which readiness reads too).
+    pub fn is_another_site(&self, url: &Url, from: Option<&Url>) -> bool {
+        self.own_sites.is_another_site(url, from)
+    }
+
+    /// What the items whose rule names the request to `url` of `kind` (of the main frame:
+    /// `main_frame`) say it leaves standing on its page (`leaves`).
+    pub fn leaves(
+        &self,
+        url: &Url,
+        from: Option<&Url>,
+        kind: RequestKind,
+        main_frame: bool,
+    ) -> Vec<String> {
         if self.leaving.is_empty() {
             return Vec::new();
         }
-        let Some(asked) = asked(url, from, to) else {
+        let Some(asked) = asked(url, from, kind, main_frame) else {
             return Vec::new();
         };
         self.leaving
@@ -304,6 +307,26 @@ impl Interception {
     /// itself (`vendors.yaml` `scripts`), whatever address the site served it from.
     pub fn is_vendor_script(&self, body: &[u8]) -> bool {
         self.vendors.is_script(body)
+    }
+
+    /// The page sends for a script from `url` as its request `id`, its reply's body read by `read`
+    /// once it came: a request to the same place is a vendor's when the script's text is
+    /// ([`Interception::of`]), read as its load ends ([`Interception::script_ended`]). A reader of
+    /// the same body is given back.
+    pub(crate) fn loads_script(&self, id: &str, url: &Url, read: ReadBody) -> ReadBody {
+        self.scripts.loads(id, url, read)
+    }
+
+    /// The load of the page's request `id` ended (`failed`: with no reply): a script it sent for
+    /// ([`Interception::loads_script`]) is read now, once, while the tool holds its body, and
+    /// told a vendor's or not by its text; a failed read is reported with why. The reading, when
+    /// it is such a script, which gives the body it read.
+    pub(crate) fn script_ended(
+        &self,
+        id: &str,
+        failed: bool,
+    ) -> Option<BoxFuture<'static, Option<Bytes>>> {
+        self.scripts.ended(id, failed, self.vendors.clone())
     }
 
     /// Whether a script's, style sheet's or font's address names its content.

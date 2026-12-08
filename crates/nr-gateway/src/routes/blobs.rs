@@ -10,6 +10,7 @@ use crate::app::AppState;
 #[utoipa::path(
     get,
     path = paths::BLOB,
+    operation_id = "get_blob",
     tag = "Blobs",
     summary = "Download an artifact",
     description = "Streams the stored content for a storage key. Scrape and task responses never contain \

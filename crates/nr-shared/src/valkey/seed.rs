@@ -12,8 +12,8 @@ use super::conn::Kv;
 use super::keys;
 use super::lua;
 use super::signals;
-use crate::bus::{BusError, Hear};
 use crate::seed::{SeedStore, Stored, Swap};
+use crate::stores::{BusError, Hear};
 
 static SWAP_SCRIPT: LazyLock<Script> =
     LazyLock::new(|| lua::script(&[include_str!("scripts/seed_swap.lua")]));
@@ -64,21 +64,6 @@ impl SeedStore for ValkeySeedStore {
             .hkeys(keys::seed_sets(kind))
             .query_async(&mut self.kv.conn())
             .await?)
-    }
-
-    async fn sets(
-        &self,
-        kind: &str,
-        names: &[String],
-    ) -> Result<(Option<String>, Vec<Option<String>>), BusError> {
-        let mut pipe = redis::pipe();
-        pipe.atomic().get(keys::seed_version(kind));
-        if names.is_empty() {
-            let (version,): (Option<String>,) = pipe.query_async(&mut self.kv.conn()).await?;
-            return Ok((version, Vec::new()));
-        }
-        pipe.cmd("HMGET").arg(keys::seed_sets(kind)).arg(names);
-        Ok(pipe.query_async(&mut self.kv.conn()).await?)
     }
 
     async fn swap(&self, kind: &str, swap: &Swap<'_>) -> Result<bool, BusError> {

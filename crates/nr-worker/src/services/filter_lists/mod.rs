@@ -6,20 +6,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nr_shared::bus::BusError;
 use nr_shared::error::chain;
+use nr_shared::retry::Backoff;
 use nr_shared::sched::{self, Failed, TimetableStore};
 use nr_shared::seed::fetched::{BLOCK_LISTS, NOTICE_LISTS};
-use nr_shared::seed::{self, SeedStore, Take, fetched};
-use nr_shared::stores::Stores;
+use nr_shared::seed::{SeedStore, Take, fetched};
+use nr_shared::stores::{BusError, Stores};
 use nr_shared::time::Clock;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 /// How long (ms) a downloaded list is kept before it is downloaded again.
 const KEPT_MS: u64 = 24 * 3_600_000;
-/// When (ms after) a list that could not be downloaded is tried again.
-const RETRY_MS: u64 = 5 * 60_000;
+/// The waits before the lists that could not be downloaded are tried again: 5 minutes, doubling
+/// while they fail, up to a day.
+const AGAIN: Backoff = Backoff::new(Duration::from_mins(5), Duration::from_millis(KEPT_MS));
 /// How long a list's server has to answer, the whole text included.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -73,12 +74,7 @@ pub(crate) struct Https(reqwest::Client);
 
 impl Https {
     pub(crate) fn new() -> anyhow::Result<Self> {
-        Ok(Self(
-            reqwest::Client::builder()
-                .no_proxy()
-                .timeout(TIMEOUT)
-                .build()?,
-        ))
+        Ok(Self(nr_shared::http::outside(TIMEOUT).build()?))
     }
 }
 
@@ -178,13 +174,15 @@ impl Failing {
     }
 }
 
-/// Download the lists of `of` at the addresses `named` when due, until `shutdown`.
+/// Download the lists of `of` at the addresses `named` when due, until `shutdown`; and the taker
+/// that sets the lists with no copy due whenever the kind changes (one of the worker's seed takers,
+/// [`nr_shared::seed::follow`]).
 pub(crate) fn spawn(
     stores: &Stores,
     of: &'static Fetched,
     named: Arc<[String]>,
     shutdown: CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Box<dyn Take>> {
     let lists = Lists {
         of,
         named,
@@ -192,24 +190,22 @@ pub(crate) fn spawn(
         timetable: stores.timetable(of.timetable),
         download: Arc::new(Https::new()?),
         failing: Arc::default(),
+        again: Arc::new(Mutex::new(AGAIN)),
         clock: stores.clock(),
     };
     let due = lists.clone();
     tokio::spawn(sched::run(
         lists.timetable.clone(),
         lists.clock,
+        sched::Taking::Once,
         vec![Due::All],
-        shutdown.clone(),
+        shutdown,
         move |entry: Due, now| {
             let lists = due.clone();
             async move { lists.due(entry, now).await.map_err(Failed::of) }
         },
     ));
-    tokio::spawn(async move {
-        let store = lists.store.clone();
-        seed::follow(store.as_ref(), vec![Box::new(Missing(lists))], shutdown).await;
-    });
-    Ok(())
+    Ok(Box::new(Missing(lists)))
 }
 
 /// The kind of lists, the lists named, where they and their timetable are, how they are downloaded,
@@ -222,13 +218,15 @@ struct Lists {
     timetable: Arc<dyn TimetableStore>,
     download: Arc<Https>,
     failing: Arc<Mutex<Failing>>,
+    /// The waits before what failed is tried again.
+    again: Arc<Mutex<Backoff>>,
     clock: Clock,
 }
 
 impl Lists {
     /// The addresses that have a copy.
     async fn held(&self) -> Result<Vec<String>, BusError> {
-        let (_, names) = fetched::names(&self.store, self.of.kind).await?;
+        let (_, names) = self.store.names(self.of.kind).await?;
         Ok(names.into_iter().collect())
     }
 
@@ -281,9 +279,12 @@ impl Lists {
                 "filter lists written"
             );
         }
-        if !round.failed.is_empty() {
+        if round.failed.is_empty() {
+            self.again.lock().expect("again lock").reset();
+        } else {
             let failed = round.failed.into_iter().map(|(a, _)| a).collect();
-            let next = now + RETRY_MS;
+            let wait = self.again.lock().expect("again lock").next_wait();
+            let next = now + wait.as_millis() as u64;
             self.timetable.schedule(&Due::Only(failed), next).await?;
         }
         Ok(())
@@ -295,8 +296,8 @@ struct Missing(Lists);
 
 #[async_trait]
 impl Take for Missing {
-    fn kinds(&self) -> &[&'static str] {
-        std::slice::from_ref(&self.0.of.kind)
+    fn takes(&self, kind: &str) -> bool {
+        kind == self.0.of.kind
     }
 
     async fn take(&mut self) {

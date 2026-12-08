@@ -1,6 +1,7 @@
 //! A simulation of the planner's routes on a made-up site, to check the route choice without a live
 //! site.
 
+use nr_shared::model::Country;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -8,7 +9,6 @@ use std::time::Duration;
 
 use nr_shared::held::budget::SiteHoldings;
 use nr_shared::learning::{Counted, Counts, HeldLearning, Learned, Row, State};
-use nr_shared::model::ExitBinding;
 use nr_shared::model::{
     Artifact, Blame, CountryChoice, Ended, EngineClass, Failure, FailureReason, Feature, Format,
     FormatSpec, Means, Plan, ProxyKind, ProxySeed, Route, ScraperKind, ScraperStatus, SessionRef,
@@ -39,6 +39,7 @@ use crate::records::memory::MemoryRecords;
 use crate::services::Infra;
 use crate::services::choice::sample::{place, whole};
 use crate::services::intake::Intake;
+use crate::services::parent::files::sample::MemoryFiles;
 use crate::services::planning::PlanningService;
 use crate::services::sites::{HeldSites, Sites};
 use crate::services::templates::HeldTemplates;
@@ -60,7 +61,7 @@ const LIFE: Duration = Duration::from_secs(15);
 /// What each step sends and receives through its exit.
 const STEP_TRAFFIC: u64 = 100_000;
 /// The country every task asks for.
-const COUNTRY: &str = "CA";
+const COUNTRY: Country = Country::from_static("CA");
 
 /// L1: stands for Lightpanda's light scraper.
 pub(crate) fn l1() -> ScraperKind {
@@ -241,7 +242,7 @@ impl Scraper {
             .map(|(key, _)| key.clone())
             .collect();
         keys.sort_by(|a, b| {
-            let exit = |k: &WarmKey| k.exit.as_ref().map(|e| e.proxy.id.clone());
+            let exit = |k: &WarmKey| k.exit.as_ref().map(|e| e.id.clone());
             (&a.origin, exit(a)).cmp(&(&b.origin, exit(b)))
         });
         keys
@@ -375,8 +376,10 @@ pub(crate) struct Sim {
     backend: Arc<MemoryTaskStore>,
     /// The stores the task writes reach beside it.
     beside: Beside,
-    /// The tasks' rows: written as a task is made, and as it ends.
+    /// The tasks' rows: written as a task is made, and as it ends; where a stored page is found.
     rows: Arc<MemoryRecords>,
+    /// The worker's storage, where a stored page's files are, or are gone.
+    files: Arc<MemoryFiles>,
     registry: Arc<MemoryRegistryStore>,
     tasks: Tasks,
     intake: Intake,
@@ -431,8 +434,10 @@ impl Sim {
                 sticky_ms: None,
                 group: None,
             };
+            // Both at one speed: an exit's pace leaves the routes' times as the rows say them.
             let probe = Probe {
                 latency_ms: speed,
+                download: Ok(1_000),
                 exit_ip: None,
                 place: Some(place()),
             };
@@ -453,7 +458,7 @@ impl Sim {
                     EngineClass::Heavy
                 };
                 let outputs = match class {
-                    EngineClass::Light => vec![DOC],
+                    EngineClass::Http | EngineClass::Light => vec![DOC],
                     EngineClass::Heavy => vec![DOC, PICTURE],
                 };
                 Scraper {
@@ -478,8 +483,11 @@ impl Sim {
             tasks: tasks.clone(),
             clock,
         };
+        let rows = Arc::new(MemoryRecords::default());
+        let files = Arc::new(MemoryFiles::default());
         let planning = PlanningService::new(
             infra,
+            rows.clone(),
             HeldTemplates::new(
                 Arc::new(MemoryTemplateStore::default()),
                 clock,
@@ -495,13 +503,14 @@ impl Sim {
                 nr_shared::model::ScraperKind::from_static("file-reader"),
             ),
         );
-        let rows = Arc::new(MemoryRecords::default());
         let intake = Intake::new(
             tasks.clone(),
             Arc::new(planning),
             rows.clone(),
+            files.clone(),
             crate::services::site_walk::sample::site_walk_service(Arc::default()),
             crate::services::search::sample::search_service(Arc::default()),
+            crate::services::batch::sample::batch_service(),
         );
         let sim = Sim {
             clock,
@@ -509,6 +518,7 @@ impl Sim {
             backend,
             beside,
             rows,
+            files,
             registry,
             tasks,
             intake,
@@ -573,7 +583,7 @@ impl Sim {
     /// The learned rows hold `rows` on `origin`, counted now.
     pub(crate) fn learn(&self, origin: &str, rows: Vec<(Row, Counts)>) {
         let counted = Counted {
-            country: Some(COUNTRY.to_ascii_lowercase()),
+            country: Some(COUNTRY),
             site: SiteKeys {
                 origin: origin.into(),
                 template: None,
@@ -594,18 +604,16 @@ impl Sim {
         proven: bool,
     ) {
         let now = self.now();
-        let exit = ExitBinding {
-            proxy: nr_shared::model::ProxyRef {
-                id: "local".into(),
-                kind: ProxyKind::Local,
-                url: None,
-                market: None,
-                sticky_ms: None,
-                place: Some(place()),
-                group: None,
-                exit_ip: None,
-            },
-            bound_at_ms: now,
+        let exit = nr_shared::model::ProxyRef {
+            id: "local".into(),
+            kind: ProxyKind::Local,
+            url: None,
+            market: None,
+            sticky_ms: None,
+            place: Some(place()),
+            group: None,
+            exit_ip: None,
+            token: None,
         };
         let session = SessionRef {
             storage_key: storage_key.into(),
@@ -648,6 +656,7 @@ impl Sim {
         let class = self.scraper(kind).class;
         let steps: Vec<Step> = (0..=capacity as StepId)
             .map(|id| Step {
+                sheets: false,
                 id,
                 scraper: kind.clone(),
                 class,
@@ -656,6 +665,7 @@ impl Sim {
                 capture_session: false,
                 timeout_ms: TASK_MS,
                 late_after_ms: None,
+                exit_late_after_ms: None,
                 offered_at_ms: now,
                 work: Assignment {
                     own: vec![DOC.format],
@@ -694,11 +704,11 @@ impl Sim {
         let now = self.now();
         TaskSpec {
             id: Uuid::from_u128(self.next_id),
-            url: format!("{origin}/p"),
-            original_url: format!("{origin}/p"),
-            origin: origin.into(),
+            url: Some(format!("{origin}/p")),
+            original_url: Some(format!("{origin}/p")),
+            origin: Some(origin.into()),
             formats,
-            country: COUNTRY.into(),
+            country: COUNTRY,
             country_chosen: CountryChoice::Named,
             actions: Vec::new(),
             selectors: std::collections::BTreeMap::new(),
@@ -708,12 +718,27 @@ impl Sim {
             type_spec: nr_shared::model::TaskTypeSpec::Scrape,
             parent: None,
             traffic_limit_bytes: nr_shared::tasks::TRAFFIC_LIMIT_BYTES,
+            max_age_ms: 0,
         }
     }
 
     /// A task for the page of `origin` in `formats`, run until it ends.
     pub(crate) async fn task(&mut self, origin: &str, formats: &[FormatSpec]) -> TaskRun {
-        let spec = self.spec(origin, formats.iter().map(|f| f.format.clone()).collect());
+        self.task_taking(origin, formats, 0).await
+    }
+
+    /// A task for the page of `origin` in `formats` that takes a page stored up to `max_age_ms`
+    /// ago, run until it ends.
+    pub(crate) async fn task_taking(
+        &mut self,
+        origin: &str,
+        formats: &[FormatSpec],
+        max_age_ms: u64,
+    ) -> TaskRun {
+        let spec = TaskSpec {
+            max_age_ms,
+            ..self.spec(origin, formats.iter().map(|f| f.format.clone()).collect())
+        };
         let id = spec.id;
         self.make(&spec).await;
         loop {
@@ -735,6 +760,16 @@ impl Sim {
             self.events().await;
         }
         self.run_of(&spec)
+    }
+
+    /// The worker's storage.
+    pub(crate) fn files(&self) -> &MemoryFiles {
+        &self.files
+    }
+
+    /// Task `id` as its end wrote it to its row, and the result the row holds, once it ended.
+    pub(crate) fn ended(&self, id: TaskId) -> Option<(TaskSnapshot, TaskResult)> {
+        Some((self.rows.written(id)?, self.rows.held(id)?))
     }
 
     /// Let `ms` go by, all that happens meanwhile happening.
@@ -866,7 +901,7 @@ impl Sim {
         let scraper = &mut self.scrapers[at];
         let class = scraper.class;
         // Light keeps its connections to the origin through the exit.
-        let warm_id = (spec.origin.clone(), exit.clone());
+        let warm_id = (spec.origin.clone().unwrap(), exit.clone());
         let on_warm = matches!(set.route, Route::Warm { .. });
         let held = scraper
             .warm
@@ -883,7 +918,7 @@ impl Sim {
             session: set.route.session().map(|s| s.storage_key.as_str()),
             exit: exit.as_deref(),
         };
-        let answer = match self.holding.get(&spec.origin) {
+        let answer = match self.holding.get(spec.origin.as_deref().unwrap()) {
             _ if gone => Answer::WarmGone,
             Some(ms) => Answer::Whole(*ms),
             None => (self.site)(&visit),
@@ -906,11 +941,8 @@ impl Sim {
         // What it keeps warm after a page whole: never what carried a session (its cookies are the
         // session's).
         let parks = set.route.session().is_none().then(|| WarmKey {
-            origin: spec.origin.clone(),
-            exit: set.proxy.clone().map(|proxy| ExitBinding {
-                proxy,
-                bound_at_ms: now,
-            }),
+            origin: spec.origin.clone().unwrap(),
+            exit: set.proxy.clone(),
         });
         Running {
             task,
@@ -987,13 +1019,10 @@ impl Sim {
             {
                 let scraper = &mut self.scrapers[at];
                 let hold = match scraper.class {
-                    EngineClass::Light => LIGHT_WARM_MS,
+                    EngineClass::Http | EngineClass::Light => LIGHT_WARM_MS,
                     EngineClass::Heavy => HEAVY_WARM_MS,
                 };
-                let id = (
-                    key.origin.clone(),
-                    key.exit.as_ref().map(|e| e.proxy.id.clone()),
-                );
+                let id = (key.origin.clone(), key.exit.as_ref().map(|e| e.id.clone()));
                 scraper.warm.insert(id, (key, now + hold));
             }
             self.stop_cancelled();
@@ -1026,7 +1055,7 @@ impl Sim {
         let plan = self.rows.written(spec.id).and_then(|t| t.plan);
         let plan = plan.unwrap_or_else(|| Plan {
             site: SiteKeys {
-                origin: spec.origin.clone(),
+                origin: spec.origin.clone().unwrap(),
                 template: None,
             },
             steps: Vec::new(),
@@ -1177,24 +1206,33 @@ fn record(
         Vec::new()
     };
     StepRecord {
+        notes: Vec::new(),
         task_id: spec.id,
         step_id: set.id,
         scraper: set.scraper.clone(),
         instance: format!("{}-1", set.scraper),
         claimed_at_ms: claimed_ms,
-        url: spec.url.clone(),
+        url: spec.url.clone().unwrap(),
         site: plan.site.clone(),
         proxy_id: set.proxy.as_ref().map(|p| p.id.clone()),
-        sticky_session: false,
+        site_token: set
+            .proxy
+            .as_ref()
+            .and_then(|p| p.token.as_ref())
+            .map(|t| t.token.clone()),
         state,
         identity: None,
         http_status: status,
         verdict,
         page_opened: whole,
+        passed_check: None,
+        stopped_on: None,
         failure,
+        late: None,
         timings: Timings {
             ttfb_ms: came.then_some(ms),
             commit_ms: came.then_some(ms),
+            document_ms: came.then_some(ms),
             ready_ms: whole.then_some(ms),
             fetch_ms: came.then_some(ms),
             total_ms: ms,
@@ -1209,5 +1247,7 @@ fn record(
         answer: None,
         requests: None,
         not_made: Vec::new(),
+        loops: Vec::new(),
+        served_from: None,
     }
 }

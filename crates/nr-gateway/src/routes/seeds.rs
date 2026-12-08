@@ -3,13 +3,14 @@
 use axum::extract::{Request, State};
 use axum::response::Response;
 use nr_shared::api::{BODY_LIMIT_BYTES, ErrorBody, Page, PageQuery, SET_LIMIT_BYTES, paths};
-use nr_shared::seed::{SetApplied, SetListed, SetUpload};
+use nr_shared::seed::{NamedSet, SetApplied, SetUpload};
 
 use crate::app::AppState;
 
 #[utoipa::path(
     get,
     path = paths::SEEDS,
+    operation_id = "list_seeds",
     tag = "Seeds",
     summary = "List a kind of seed data",
     description = "Lists one kind of seed data as stored: its sets (`worker.seeds.<kind>`), in \
@@ -18,18 +19,20 @@ use crate::app::AppState;
         the `next` of the page before (the name of its last set); `next` is null on the last page. `judge`: the page \
         detection rules and what they name (`rules.yaml`, `conditions.yaml`, `lists.yaml`, `vendors.yaml`, \
         `checks.yaml`, `activity.yaml`, `probe.yaml`) and the interception's request rules \
-        (`interception.yaml`); `actions`: the action programs (`consent.yaml`, `market.yaml`); `planner`: the \
+        (`interception.yaml`); `actions`: the action programs (`consent.yaml`, `market.yaml`) and the hand's \
+        strokes (`hand.yaml`, in one set); `planner`: the \
         site actions a request that sends none runs, by its address (`sites.yaml`); `parser`: the parts of a \
         page the parsers read apart from its content (`parts.yaml`, in one set); `url-clean`: the URL cleaning \
         rules (`rules.json`). A set is replaced whole by `PUT /v1/seeds/{kind}/{set}`. Data a service fetches \
-        (`block-lists` and `notice-lists`, the filter lists' texts) has no sets in an order and is not listed.",
+        (`block-lists` and `notice-lists`, the filter lists' texts, which the worker downloads from the addresses \
+        its configuration names) is no set and is not listed: it is answered `400` (`fetched_seed_kind`).",
     params(
         ("kind" = String, Path, description = "The kind, as `worker.seeds` names it: `judge`, `actions`, `planner`, `parser` or `url-clean`."),
         PageQuery,
     ),
     responses(
-        (status = 200, description = "A page of the kind's sets, in their order.", body = Page<SetListed>),
-        (status = 400, description = "The kind's name is not valid (`invalid_seed_set_name`), or the query is not: `invalid_limit` (`limit` outside 1 to 1,000), `invalid_after` (`after` is no `next` a page gave), or `invalid_query` (a parameter of the wrong type, or one the query does not have).", body = ErrorBody),
+        (status = 200, description = "A page of the kind's sets, in their order.", body = Page<NamedSet>),
+        (status = 400, description = "The kind's name is not valid (`invalid_seed_set_name`), the kind is fetched data (`fetched_seed_kind`), or the query is not: `invalid_limit` (`limit` outside 1 to 1,000), `invalid_after` (`after` is no `next` a page gave), or `invalid_query` (a parameter of the wrong type, or one the query does not have).", body = ErrorBody),
         (status = 404, description = "No set of that kind is stored (`not_found`).", body = ErrorBody),
         (status = 502, description = "The gateway cannot reach the worker, or the worker gave no answer (`upstream_unavailable`).", body = ErrorBody),
         (status = 503, description = "Valkey is unavailable (`dependency_unavailable`) or the gateway is overloaded (`overloaded`).", body = ErrorBody),
@@ -43,6 +46,7 @@ pub(super) async fn list(State(state): State<AppState>, req: Request) -> Respons
 #[utoipa::path(
     put,
     path = paths::SEED_SET,
+    operation_id = "replace_seed_set",
     tag = "Seeds",
     summary = "Replace one set of a kind of seed data",
     description = "Replaces one whole seed set of a kind by the uploaded one. A set is what one entry of \
@@ -64,7 +68,7 @@ pub(super) async fn list(State(state): State<AppState>, req: Request) -> Respons
     request_body = SetUpload,
     responses(
         (status = 200, description = "The set was replaced; the kind's new version.", body = SetApplied),
-        (status = 400, description = "A name is not valid (`invalid_seed_set_name`), or the body is not JSON or does not fit the schema (`invalid_body`).", body = ErrorBody),
+        (status = 400, description = "A name is not valid (`invalid_seed_set_name`), the kind is fetched data, downloaded and never uploaded (`fetched_seed_kind`), or the body is not JSON or does not fit the schema (`invalid_body`).", body = ErrorBody),
         (status = 404, description = "No set of that name is stored for the kind (`not_found`).", body = ErrorBody),
         (status = 413, description = "The body is larger than 4 MiB (`body_too_large`).", body = ErrorBody),
         (status = 415, description = "The body is not `application/json` (`unsupported_media_type`).", body = ErrorBody),

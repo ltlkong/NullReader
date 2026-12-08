@@ -1,6 +1,7 @@
-//! A crawl's, a map's and a search's requests checked, and what their children are asked for
+//! A crawl's, a map's, a search's and a batch's requests checked, and what their children are asked for
 //! matched to the producers running.
 
+use nr_shared::model::Country;
 use std::sync::Arc;
 
 use nr_shared::model::{EngineClass, FormatSpec, SitemapUse};
@@ -56,6 +57,10 @@ fn map_of(body: serde_json::Value) -> Result<Parent, ApiError> {
 
 fn search_of(body: serde_json::Value) -> Result<Parent, ApiError> {
     search(serde_json::from_value(body).unwrap(), &checking(&limits()))
+}
+
+fn batch_of(body: serde_json::Value) -> Result<Parent, ApiError> {
+    batch(serde_json::from_value(body).unwrap(), &checking(&limits()))
 }
 
 /// `planner.ladder` of the tests: the light scraper alone.
@@ -331,4 +336,137 @@ fn a_search_may_name_a_registered_search_api_which_asks_no_page() {
     parent
         .served(&Snapshot::default(), &files_kind(), &ladder())
         .unwrap();
+}
+
+#[test]
+fn a_batch_is_made_of_its_first_address_asking_a_scrapes_fields() {
+    let parent = batch_of(json!({
+        "urls": ["https://Example.com/a#x", "https://example.org/b"],
+        "actions": [{"type": "wait", "ms": 10}],
+        "selectors": {"title": {"css": "h1"}},
+        "sync": false,
+        "country": "de",
+        "timeout_ms": 90_000
+    }))
+    .unwrap();
+    let request = &parent.request;
+    assert_eq!(request.url.url, "https://example.com/a");
+    assert_eq!(request.original_url, "https://Example.com/a#x");
+    assert_eq!(request.formats, [TEXT], "the deployment's default");
+    assert_eq!(request.actions.len(), 1);
+    assert!(request.selectors.contains_key("title"));
+    assert_eq!(request.country.as_ref().map(Country::as_str), Some("DE"));
+    assert_eq!(request.timeout_ms, Some(90_000));
+    assert!(!request.sync);
+    let TaskTypeSpec::Batch(spec) = &request.type_spec else {
+        panic!("no batch");
+    };
+    let urls: Vec<(&str, &str, &str)> = spec
+        .urls
+        .iter()
+        .map(|url| (url.sent.as_str(), url.url.as_str(), url.origin.as_str()))
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            (
+                "https://Example.com/a#x",
+                "https://example.com/a",
+                "https://example.com"
+            ),
+            (
+                "https://example.org/b",
+                "https://example.org/b",
+                "https://example.org"
+            ),
+        ],
+        "as sent and as cleaned, once"
+    );
+    assert_eq!(parent.pages, [TEXT]);
+    assert_eq!(parent.files, None);
+}
+
+#[test]
+fn a_batchs_bad_addresses_are_refused_together_each_named_with_why() {
+    let err = batch_of(json!({
+        "urls": ["https://example.com/", "example.org", "https://example.net/", "http://localhost/"]
+    }))
+    .unwrap_err();
+    assert_eq!(err.code, "invalid_urls");
+    assert!(
+        err.message.starts_with("urls[1] (example.org): "),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message
+            .contains("; urls[3] (http://localhost/): host is not publicly routable"),
+        "{}",
+        err.message
+    );
+    assert!(!err.message.contains("urls[0]") && !err.message.contains("urls[2]"));
+    // Its first address alone bad is refused the same way.
+    let err = batch_of(json!({"urls": ["nope", "https://example.com/"]})).unwrap_err();
+    assert_eq!(err.code, "invalid_urls");
+    assert!(
+        err.message.starts_with("urls[0] (nope): "),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn a_batchs_count_time_and_page_fields_are_checked_as_their_bounds_and_a_scrapes_say() {
+    let err = batch_of(json!({"urls": []})).unwrap_err();
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        ("invalid_urls", "urls holds 0 addresses, not 1 to 1000")
+    );
+    let many: Vec<String> = (0..1_001)
+        .map(|n| format!("https://example.com/{n}"))
+        .collect();
+    assert_eq!(
+        batch_of(json!({"urls": many})).unwrap_err().code,
+        "invalid_urls"
+    );
+    let err = batch_of(json!({"urls": ["https://example.com/"], "timeout_ms": 0})).unwrap_err();
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        (
+            "invalid_timeout",
+            "timeout_ms must be between 1 and 3600000 (got 0)"
+        )
+    );
+    let err = batch_of(json!({
+        "urls": ["https://example.com/"],
+        "selectors": {"title": {"css": "h1", "capture": "nowhere"}}
+    }))
+    .unwrap_err();
+    assert_eq!(err.code, "invalid_selectors");
+    let err = batch_of(json!({"urls": ["https://example.com/"], "country": "usa"})).unwrap_err();
+    assert_eq!(err.code, "invalid_country");
+    assert!(
+        serde_json::from_value::<BatchScrapeRequest>(json!({"url": "https://example.com/"}))
+            .is_err(),
+        "strict: a field it does not name is refused"
+    );
+}
+
+#[test]
+fn a_batchs_pages_and_the_verbs_of_their_actions_must_be_served_now() {
+    let plain = batch_of(json!({"urls": ["https://example.com/"]})).unwrap();
+    plain
+        .served(&running(vec![TEXT_OUT]), &files_kind(), &ladder())
+        .unwrap();
+    let acting = batch_of(json!({
+        "urls": ["https://example.com/"],
+        "actions": [{"type": "click", "selector": "#go"}]
+    }))
+    .unwrap();
+    assert!(
+        acting
+            .served(&running(vec![TEXT_OUT]), &files_kind(), &ladder())
+            .is_err(),
+        "no running kind clicks"
+    );
 }

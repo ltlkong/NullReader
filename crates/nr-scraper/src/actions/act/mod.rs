@@ -1,15 +1,20 @@
 //! Acting on a page as the judge sees it.
 
+mod capture;
+mod request;
+
 use std::collections::HashSet;
 
-use nr_shared::model::{Action, Failure, FailureReason, Verb};
+use nr_shared::model::{Country, Failure, FailureReason, Verb, WaitedOn};
 use tokio::time::Instant;
 
-use crate::actions::capture::Snapshots;
 use crate::actions::page::{Page, PageError};
 use crate::actions::program::{Programs, Seen, Set};
-use crate::actions::run::{Sight, first_present};
+use crate::actions::run::{Present, Sight, present};
 use crate::actions::solve::{Given, Outside, Solvers};
+
+pub use self::capture::{Snapshot, Snapshots};
+pub use self::request::{Requested, Requesting};
 
 /// The programs and the solver units an engine acts with.
 #[derive(Debug, Clone, Default)]
@@ -92,45 +97,6 @@ impl Acting {
         went
     }
 
-    /// Runs a step's `actions` on `page` in order, each bounded by `deadline`, waiting for targets
-    /// while the page is active (`sight`).
-    ///
-    /// # Errors
-    /// The [`Failure`] of the first failing action.
-    pub async fn request(
-        &self,
-        page: &mut dyn Page,
-        sight: &mut dyn Sight,
-        actions: &[Action],
-        site_actions: Option<&str>,
-        snapshots: &mut Snapshots,
-        deadline: Instant,
-    ) -> Result<(), Failure> {
-        let misfit = match site_actions {
-            Some(_) => FailureReason::SiteActionMisfit,
-            None => FailureReason::ActionMisfit,
-        };
-        for (index, action) in actions.iter().enumerate() {
-            let run = crate::actions::run::action(
-                page, sight, index, action, misfit, snapshots, deadline,
-            );
-            if let Err(mut failure) = run.await {
-                if let Some(id) = site_actions {
-                    failure.message = format!("the site actions {id}: {}", failure.message);
-                }
-                return Err(failure);
-            }
-            let leads_nowhere = matches!(
-                action,
-                Action::Scroll { .. } | Action::Move { .. } | Action::Capture { .. }
-            );
-            if !leads_nowhere || index + 1 == actions.len() {
-                self.let_go(page, None, &Done::default()).await;
-            }
-        }
-        Ok(())
-    }
-
     /// Act on `page`, seen as `seen` and through `sight`, with what a page running `can` can do,
     /// for a step for `country` (its task's market), by `deadline` (see the module).
     #[expect(
@@ -143,40 +109,49 @@ impl Acting {
         sight: &mut dyn Sight,
         seen: Seen<'_>,
         can: &[Verb],
-        country: &str,
+        country: Option<Country>,
         done: &mut Done,
         deadline: Instant,
         outside: Option<Outside<'_>>,
     ) -> Act {
-        let set = self.programs.set();
+        let set = self.programs.now();
         let candidates: Vec<_> = set
             .matching(&seen, can)
             .filter(|r| !done.programs.contains(&r.program.id))
             .collect();
         if !candidates.is_empty() {
-            let present: Vec<Option<&str>> = candidates
+            let selectors: Vec<Option<&str>> = candidates
                 .iter()
                 .map(|r| r.program.on.present.as_deref())
                 .collect();
-            let found = match page.read(&first_present(&present)).await {
+            let found = match present(&*page, &selectors).await {
                 Ok(found) => found,
                 Err(err) => return Act::Unread(err),
             };
-            // The index of the first present, -1 when none is.
-            let ready = match found.as_i64() {
-                Some(-1) => None,
-                Some(i) => match usize::try_from(i).ok().and_then(|i| candidates.get(i)) {
-                    Some(ready) => Some(ready),
-                    None => return Act::Unread(not_an_index(&found)),
-                },
-                None => return Act::Unread(not_an_index(&found)),
-            };
+            // The first whose `present` an element matches; one the page's engine reads as no
+            // selector does not fit the page, and the others are tried.
+            let mut ready = None;
+            for (candidate, found) in candidates.iter().zip(found) {
+                match found {
+                    Present::Matched => {
+                        ready = Some(candidate);
+                        break;
+                    }
+                    Present::Unmatched => {}
+                    Present::Refused(why) => tracing::error!(
+                        program = %candidate.program.id,
+                        present = candidate.program.on.present.as_deref().unwrap_or_default(),
+                        %why,
+                        "an action program's `on.present` is no selector the page reads: it does not run"
+                    ),
+                }
+            }
             if let Some(ready) = ready {
                 let id = ready.program.id.clone();
                 done.programs.insert(id.clone());
                 let steps = ready.steps(country);
                 let outcome =
-                    crate::actions::run::program(page, sight, &steps, country, deadline).await;
+                    crate::actions::program::run(page, sight, &steps, country, deadline).await;
                 return Act::Program { id, outcome };
             }
         }
@@ -185,13 +160,30 @@ impl Acting {
         {
             done.units.insert(at);
             done.checks.insert(check.to_string());
-            let (given, until) = match outside {
+            let strokes = set.strokes();
+            let (given, until, outside_bound) = match outside {
                 Some(outside) if unit.asks_outside() => {
-                    (Given { exit: outside.exit }, outside.deadline)
+                    let exit = outside.exit;
+                    (Given { exit, strokes }, outside.deadline, true)
                 }
-                _ => (Given::default(), deadline),
+                _ => (Given { exit: None, strokes }, deadline, false),
             };
-            let outcome = unit.solve(page, check, seen.drawn_in, given, until).await;
+            let solving = unit.solve(page, check, seen.drawn_in, given, until);
+            // A unit acts within the check's own bound (2026-12-07): past it, the check did
+            // not pass. One that asks an outside service has the step's deadline alone.
+            let outcome = if outside_bound {
+                solving.await
+            } else {
+                tokio::select! {
+                    biased;
+                    outcome = solving => outcome,
+                    () = sight.check_over() => Err(Failure::new(
+                        FailureReason::Timeout,
+                        format!("{check}: not passed within the check's time"),
+                    )
+                    .waiting_on(WaitedOn::Site)),
+                }
+            };
             return Act::Solver {
                 check: check.to_string(),
                 outside: unit.asks_outside(),
@@ -237,11 +229,6 @@ pub fn check_names(
         )),
         None => Ok(()),
     }
-}
-
-/// A reading of which program is the page's that is no index of one.
-fn not_an_index(found: &serde_json::Value) -> PageError {
-    PageError::Tool(format!("which program is the page's was answered {found}"))
 }
 
 #[cfg(test)]

@@ -7,16 +7,17 @@ fn exit(kind: ProxyKind, market: Option<&str>, place: Option<ExitPlace>) -> Prox
         kind,
         sticky_ms: (kind == ProxyKind::Rotating).then_some(600_000),
         url: Some("http://seed:1".into()),
-        market: market.map(str::to_string),
+        market: market.map(|m| Country::parse(m).unwrap()),
         place,
         group: None,
         exit_ip: None,
+        token: None,
     }
 }
 
 fn whole(country: &str) -> ExitPlace {
     ExitPlace {
-        country: Some(country.into()),
+        country: Some(Country::parse(country).unwrap()),
         timezone: Some("Europe/Berlin".into()),
         location: Some(GeoPoint {
             latitude: 52.5,
@@ -48,7 +49,7 @@ fn a_rotating_exit_out_of_its_market_shows_no_place() {
 #[test]
 fn a_place_not_known_fails_only_where_it_is_required() {
     let partial = ExitPlace {
-        country: Some("DE".into()),
+        country: Some(Country::from_static("DE")),
         timezone: None,
         location: None,
     };
@@ -77,5 +78,5 @@ fn a_seed_and_its_exit_show_the_same_place() {
         group: None,
     });
     state.exit_place = Some(whole("DE"));
-    assert_eq!(state.shown_place(true), state.exit("tok").shown_place(true));
+    assert_eq!(state.shown_place(true), state.exit(None).shown_place(true));
 }

@@ -1,4 +1,4 @@
-//! How the heavy browser is reached or launched, and page limits.
+//! How the heavy browser is reached or launched.
 
 use std::fmt::Debug;
 use std::path::PathBuf;
@@ -56,17 +56,17 @@ pub struct BrowserConfig {
 }
 
 /// The browser's settings as written, each with its default, but for where
-/// the browser is (which the section holding them says). Unknown keys are
-/// refused by the section that holds them (`#[serde(flatten)]` into a
-/// section type that denies unknown fields).
+/// the browser is (which the section holding them says) and the window its
+/// pages are opened in (which its assembly gives the browser,
+/// [`crate::HeavyBrowser::new`]). Unknown keys are refused by the section
+/// that holds them (`#[serde(flatten)]` into a section type that denies
+/// unknown fields).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct BrowserSettings {
     launcher: Option<PathBuf>,
     headless: bool,
     no_sandbox: bool,
-    /// `WIDTHxHEIGHT`.
-    window: String,
 }
 
 impl Default for BrowserSettings {
@@ -75,7 +75,6 @@ impl Default for BrowserSettings {
             launcher: None,
             headless: true,
             no_sandbox: false,
-            window: "1366x768".into(),
         }
     }
 }
@@ -89,18 +88,12 @@ impl BrowserSettings {
         if !matches!(source, Source::Launch(_)) && self.launcher.is_some() {
             return Err("`launcher` starts a launched browser: set `executable`".into());
         }
-        let window = self
-            .window
-            .split_once('x')
-            .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
-            .ok_or_else(|| format!("invalid window {:?}, expected WIDTHxHEIGHT", self.window))?;
         Ok(BrowserConfig {
             source,
             launch: LaunchSettings {
                 launcher: self.launcher,
                 headless: self.headless,
                 no_sandbox: self.no_sandbox,
-                window,
             },
         })
     }

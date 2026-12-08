@@ -8,21 +8,16 @@ use chromey::cdp::browser_protocol::network::{
     EventDataReceived, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSentExtraInfo,
     EventWebSocketFrameReceived, EventWebSocketFrameSent,
 };
-use chromey::cdp::browser_protocol::target::{
-    AttachToTargetParams, EventAttachedToTarget, EventDetachedFromTarget,
-    EventReceivedMessageFromTarget, EventTargetDestroyed, TargetId,
-};
+use chromey::cdp::browser_protocol::target::TargetId;
 use chromey::listeners::EventStream;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use serde::Deserialize;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 
-use super::frames::SendMessageToTarget;
+use super::frame_session::{FrameEvent, FrameSession, each_frame};
 use crate::browser::Browser;
 use crate::error::{Error, Result, chain};
-use crate::helpers::AbortOnDrop;
 
 /// Something that crossed the network for the page, as the browser told it.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,8 +58,10 @@ pub enum Crossing {
 /// What crosses for a page, from when it was asked for.
 pub type Crossings = BoxStream<'static, Crossing>;
 
-/// `Network.enable` as a frame's session takes it.
-const ENABLE_NETWORK: &str = r#"{"id":1,"method":"Network.enable","params":{"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":1}}"#;
+/// `Network.enable` as a frame's session is sent it: its parameters.
+fn enable_network() -> serde_json::Value {
+    serde_json::json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0, "maxPostDataSize": 1 })
+}
 
 /// The bytes of a WebSocket frame's payload as CDP gives it.
 fn payload_bytes(opcode: f64, payload: &str) -> u64 {
@@ -149,14 +146,6 @@ impl Stream for PageCrossings {
     }
 }
 
-/// One event a frame's session sent, as the browser carried it.
-#[derive(Debug, Deserialize)]
-struct Message {
-    method: Option<String>,
-    #[serde(default)]
-    params: serde_json::Value,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
@@ -180,18 +169,11 @@ struct Payload {
     payload_data: String,
 }
 
-/// What a message of a frame's session tells crossed; none for one that is no such event.
-fn crossing_of(message: &str) -> Option<Crossing> {
-    let message: Message = match serde_json::from_str(message) {
-        Ok(message) => message,
-        Err(err) => {
-            tracing::warn!(error = %chain(&err), "a frame's message is no CDP message");
-            return None;
-        }
-    };
-    let method = message.method?;
+/// What an event of a frame's session tells crossed; none for one that is no such event.
+fn crossing_of(event: &FrameEvent) -> Option<Crossing> {
+    let method = event.method.as_str();
     let read = |method: &str| -> serde_json::Result<Option<Crossing>> {
-        let params = message.params.clone();
+        let params = event.params.clone();
         Ok(Some(match method {
             "Network.requestWillBeSentExtraInfo" => {
                 let r: Request = serde_json::from_value(params)?;
@@ -227,7 +209,7 @@ fn crossing_of(message: &str) -> Option<Crossing> {
             _ => return Ok(None),
         }))
     };
-    read(&method).unwrap_or_else(|err| {
+    read(method).unwrap_or_else(|err| {
         tracing::warn!(method, error = %chain(&err), "a frame's network event was not read: what it told is not counted");
         None
     })
@@ -235,61 +217,33 @@ fn crossing_of(message: &str) -> Option<Crossing> {
 
 /// Hear `frame` until it goes, each crossing sent on `tell`.
 async fn hear(browser: Browser, frame: TargetId, tell: mpsc::UnboundedSender<Crossing>) {
-    if let Err(err) = try_hear(&browser, &frame, &tell).await {
-        tracing::warn!(error = %chain(&err), "a cross-site frame's traffic is not heard");
+    match try_hear(&browser, frame, &tell).await {
+        // The frame went away.
+        Ok(()) | Err(Error::Gone(_)) => {}
+        Err(err) => {
+            tracing::warn!(error = %chain(&err), "a cross-site frame's traffic is not heard");
+        }
     }
 }
 
 async fn try_hear(
     browser: &Browser,
-    frame: &TargetId,
+    frame: TargetId,
     tell: &mpsc::UnboundedSender<Crossing>,
 ) -> Result<()> {
-    let cdp = browser.cdp();
+    let session = FrameSession::attach(browser, frame).await?;
     // Listening before anything is sent: no event can come first.
-    let mut messages = cdp
-        .event_listener::<EventReceivedMessageFromTarget>()
-        .await?;
-    let mut detached = cdp.event_listener::<EventDetachedFromTarget>().await?;
-    let mut destroyed = cdp.event_listener::<EventTargetDestroyed>().await?;
-    let attach = AttachToTargetParams::builder()
-        .target_id(frame.clone())
-        .flatten(false)
-        .build()
-        .map_err(Error::Other)?;
-    let session = browser.call(attach).await?.session_id;
-    browser
-        .call(SendMessageToTarget {
-            message: ENABLE_NETWORK.to_string(),
-            session_id: session.inner().clone(),
-        })
-        .await?;
-    loop {
-        tokio::select! {
-            Some(message) = messages.next() => {
-                if message.session_id != session {
-                    continue;
-                }
-                if let Some(crossing) = crossing_of(&message.message)
-                    && tell.send(crossing).is_err()
-                {
-                    // No one hears the page any more.
-                    return Ok(());
-                }
-            }
-            Some(gone) = detached.next() => {
-                if gone.session_id == session {
-                    return Ok(());
-                }
-            }
-            Some(gone) = destroyed.next() => {
-                if gone.target_id == *frame {
-                    return Ok(());
-                }
-            }
-            else => return Ok(()),
+    let mut events = session.events();
+    session.send("Network.enable", &enable_network()).await?;
+    while let Some(event) = events.next().await {
+        if let Some(crossing) = crossing_of(&event)
+            && tell.send(crossing).is_err()
+        {
+            // No one hears the page any more.
+            return Ok(());
         }
     }
+    Ok(())
 }
 
 /// What crosses for `page` from now on.
@@ -302,26 +256,14 @@ pub(crate) async fn crossings(page: &chromey::Page, browser: &Browser) -> Result
         frames_sent: page.event_listener().await?,
         frames_received: page.event_listener().await?,
     };
-    let mut attached = page.event_listener::<EventAttachedToTarget>().await?;
     let (tell, heard) = mpsc::unbounded_channel();
     let browser = browser.clone();
-    let watch = tokio::spawn(async move {
-        // Dropped with the watch, which stops hearing the frames with it.
-        let mut hearing = JoinSet::new();
-        loop {
-            tokio::select! {
-                event = attached.next() => {
-                    let Some(event) = event else { break };
-                    if event.target_info.r#type == "iframe" {
-                        hearing.spawn(hear(browser.clone(), event.target_info.target_id.clone(), tell.clone()));
-                    }
-                }
-                Some(_) = hearing.join_next() => {}
-            }
-        }
-        while hearing.join_next().await.is_some() {}
-    });
-    let watch = AbortOnDrop(watch);
+    let watch = each_frame(
+        page,
+        move |frame| hear(browser.clone(), frame, tell.clone()),
+        |_| {},
+    )
+    .await?;
     let frames = futures::stream::unfold((heard, watch), |(mut heard, watch)| async move {
         let crossing = heard.recv().await?;
         Some((crossing, (heard, watch)))

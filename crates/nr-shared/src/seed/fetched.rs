@@ -2,7 +2,7 @@
 //! worker loading them from directories.
 
 use super::{SeedStore, Swap, new_version};
-use crate::bus::BusError;
+use crate::stores::BusError;
 
 /// The kind of the block lists' texts.
 pub const BLOCK_LISTS: &str = "block-lists";
@@ -10,15 +10,12 @@ pub const BLOCK_LISTS: &str = "block-lists";
 /// The kind of the notice lists' texts.
 pub const NOTICE_LISTS: &str = "notice-lists";
 
-/// The names of `kind`'s sets held, with the stamp they were read at.
-///
-/// # Errors
-/// [`BusError`] when the store cannot be read.
-pub async fn names(
-    store: &impl SeedStore,
-    kind: &str,
-) -> Result<(Option<String>, Vec<String>), BusError> {
-    store.names(kind).await
+/// Every fetched kind: none is loaded from directories, listed or uploaded as a set.
+pub const KINDS: [&str; 2] = [BLOCK_LISTS, NOTICE_LISTS];
+
+/// Whether `kind` is a fetched kind.
+pub fn is_fetched(kind: &str) -> bool {
+    KINDS.contains(&kind)
 }
 
 /// In one step: store each of `write` (name, text) in the place of the set of that name and remove
@@ -58,19 +55,60 @@ pub struct Refused {
     pub why: String,
 }
 
-/// A fetched kind as a process holds it.
+/// A fetched kind as a process holds it: what it gives is how one text compiles and how the lists
+/// compiled make one; each text is compiled on its own ([`Compiled`]).
 pub trait FetchedKind: Send + Sync + Sized + 'static {
     /// The kind's name ([`BLOCK_LISTS`], [`NOTICE_LISTS`]).
     const NAME: &'static str;
     /// What a text that does not compile does until a copy of it that compiles comes.
     const REFUSED_DOES: &'static str;
+    /// One text compiled.
+    type List: Send;
 
-    /// `texts` (name, text) compiled, each on its own.
-    fn compile(texts: &[(String, String)]) -> Self;
+    /// One list's `text` compiled.
+    ///
+    /// # Errors
+    /// Why it does not compile.
+    fn compile(text: &str) -> Result<Self::List, String>;
 
-    /// The names of the texts compiled.
-    fn compiled(&self) -> &[String];
+    /// The lists that compiled, in their order, made one.
+    fn merge(lists: Vec<Self::List>) -> Self;
+}
 
+/// A fetched kind's texts compiled, each on its own: a text that does not compile is refused, the
+/// others are used.
+#[derive(Debug)]
+pub struct Compiled<K> {
+    /// The texts that compiled, made one.
+    pub lists: K,
+    /// The names of the texts that compiled, in their order.
+    pub compiled: Vec<String>,
     /// The texts that do not compile.
-    fn refused(&self) -> &[Refused];
+    pub refused: Vec<Refused>,
+}
+
+impl<K: FetchedKind> Compiled<K> {
+    /// `texts` (name, text) compiled, each on its own.
+    pub fn of(texts: &[(String, String)]) -> Self {
+        let mut lists = Vec::with_capacity(texts.len());
+        let mut compiled = Vec::with_capacity(texts.len());
+        let mut refused = Vec::new();
+        for (name, text) in texts {
+            match K::compile(text) {
+                Ok(list) => {
+                    lists.push(list);
+                    compiled.push(name.clone());
+                }
+                Err(why) => refused.push(Refused {
+                    list: name.clone(),
+                    why,
+                }),
+            }
+        }
+        Self {
+            lists: K::merge(lists),
+            compiled,
+            refused,
+        }
+    }
 }

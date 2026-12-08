@@ -9,9 +9,9 @@ mod reply;
 mod unjudged;
 
 pub use self::network::{NetError, network};
-pub use self::reply::{Answer, Before, Replied, WentTo, delivered, went_to};
+pub use self::reply::{Answer, Before, Replied, WentTo, delivered, judged_reason, went_to};
 pub(crate) use self::reply::{is_proxy_generated, reply};
-pub use self::unjudged::unjudged;
+pub use self::unjudged::{Unjudged, unjudged};
 
 /// What was in play for this attempt, which decides what a failure is.
 #[derive(Debug, Clone, Copy, Default)]

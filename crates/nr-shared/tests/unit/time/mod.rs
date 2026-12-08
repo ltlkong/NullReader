@@ -49,3 +49,23 @@ async fn a_new_id_is_a_uuid_v7_of_the_clocks_time() {
     assert_eq!(secs * 1_000 + u64::from(nanos / 1_000_000), NOON + 5);
     assert!(later > first);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_ends_at_the_expiry() {
+    let told = Notify::new();
+    let start = tokio::time::Instant::now();
+    until_or_told(Some(start + Duration::from_secs(5)), &told).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_notice_ends_the_wait_before_the_expiry_and_one_given_before_is_kept() {
+    let told = Notify::new();
+    told.notify_one();
+    let start = tokio::time::Instant::now();
+    until_or_told(Some(start + Duration::from_secs(5)), &told).await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    told.notify_one();
+    until_or_told(None, &told).await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}

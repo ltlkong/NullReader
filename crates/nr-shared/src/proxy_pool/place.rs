@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 use super::ProxyState;
-use crate::model::{ExitPlace, GeoPoint, ProxyKind, ProxyRef};
+use crate::model::{Country, ExitPlace, GeoPoint, ProxyKind, ProxyRef};
 
 /// The place a page shows of its exit.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,7 +39,7 @@ impl ProxyRef {
         rule(
             &self.id,
             self.kind,
-            self.market.as_deref(),
+            self.market,
             self.place.as_ref(),
             required,
         )
@@ -55,7 +55,7 @@ impl ProxyState {
         rule(
             &self.seed.id,
             self.seed.kind,
-            self.seed.market.as_deref(),
+            self.seed.market,
             self.exit_place.as_ref(),
             required,
         )
@@ -80,13 +80,12 @@ pub fn shown_place(
 fn rule(
     seed: &str,
     kind: ProxyKind,
-    market: Option<&str>,
+    market: Option<Country>,
     place: Option<&ExitPlace>,
     required: bool,
 ) -> Result<Option<ShownPlace>, PlaceUnknown> {
-    let country = place.and_then(|p| p.country.as_deref());
-    let not_its_market =
-        country.is_some_and(|c| !market.is_some_and(|m| m.eq_ignore_ascii_case(c)));
+    let country = place.and_then(|p| p.country);
+    let not_its_market = country.is_some_and(|c| market != Some(c));
     if kind == ProxyKind::Rotating && not_its_market {
         return Ok(None);
     }

@@ -33,6 +33,7 @@ async fn each_connection_is_served_by_a_task_of_its_own() {
     let served = tokio::spawn(serve(
         listener,
         "test",
+        None,
         |mut stream: TcpStream| async move {
             let mut byte = [0];
             if stream.read_exact(&mut byte).await.is_ok() {

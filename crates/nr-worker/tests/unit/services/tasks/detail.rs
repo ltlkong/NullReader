@@ -1,4 +1,5 @@
 use axum::http::StatusCode;
+use nr_shared::model::Country;
 use nr_shared::model::{CountryChoice, LiveState, TaskResult};
 use uuid::Uuid;
 
@@ -9,11 +10,11 @@ fn spec() -> TaskSpec {
         id: Uuid::from_u128(7),
         type_spec: nr_shared::model::TaskTypeSpec::Scrape,
         parent: None,
-        url: "https://a.example/p".into(),
-        original_url: "https://a.example/p".into(),
-        origin: "https://a.example".into(),
+        url: Some("https://a.example/p".into()),
+        original_url: Some("https://a.example/p".into()),
+        origin: Some("https://a.example".into()),
         formats: Vec::new(),
-        country: "US".into(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions: Vec::new(),
         selectors: std::collections::BTreeMap::new(),
@@ -21,6 +22,7 @@ fn spec() -> TaskSpec {
         traffic_limit_bytes: nr_shared::tasks::TRAFFIC_LIMIT_BYTES,
         created_at_ms: 0,
         reply_to: None,
+        max_age_ms: 0,
     }
 }
 
@@ -44,41 +46,27 @@ fn finished() -> Stored {
         total_ms: 1,
         pages: Vec::new(),
         not_made: Vec::new(),
+        results: Vec::new(),
+        served_from: None,
     }))
 }
 
-fn unreached() -> Result<(), BusError> {
-    Err(BusError::Unreached("connection refused".into()))
-}
-
 #[test]
-fn valkey_not_read_is_the_error_unless_the_row_is_finished() {
-    let record = stored(Some(row(finished())), unreached()).unwrap().unwrap();
-    assert_eq!(record.status, TaskStatus::Success, "the finished row");
-    for open in [Some(row(Stored::Todo)), None] {
-        let err = stored(open, unreached()).unwrap_err();
-        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(err.code, "dependency_unavailable");
-    }
-}
-
-#[test]
-fn a_task_valkey_no_longer_has_is_its_row_or_none() {
-    let record = stored(Some(row(Stored::Todo)), Ok(())).unwrap().unwrap();
+fn a_row_says_its_status_by_the_one_rule() {
     assert_eq!(
-        record.status,
+        TaskRecord::stored(row(finished())).status,
+        TaskStatus::Success
+    );
+    assert_eq!(
+        TaskRecord::stored(row(Stored::Todo)).status,
         TaskStatus::Running,
         "lost: held todo, and no longer waiting to be planned"
     );
-    assert!(stored(None, Ok(())).unwrap().is_none(), "no such task");
 }
 
 #[test]
 fn live_data_without_a_status_is_an_error_not_todo() {
     let snapshot = |status| TaskSnapshot {
-        leader: None,
-        replied: None,
-        followers: Vec::new(),
         spec: spec(),
         status,
         plan: None,
@@ -107,6 +95,7 @@ fn live_data_without_a_status_is_an_error_not_todo() {
 /// A parse's record, of step 1 by `parser`; one of a parse still out has none.
 fn parse(parser: &str, record: bool) -> nr_shared::tasks::Parse {
     let spec = nr_shared::model::ParseSpec {
+        sheets: Vec::new(),
         task_id: spec().id,
         step_id: 1,
         parser: parser.into(),
@@ -121,9 +110,9 @@ fn parse(parser: &str, record: bool) -> nr_shared::tasks::Parse {
     let record = record.then(|| ParseRecord {
         step_id: 1,
         parser: parser.into(),
-        instance: Some(format!("{parser}-1")),
+        instance: format!("{parser}-1"),
         artifacts: Vec::new(),
-        duration_ms: Some(5),
+        duration_ms: 5,
         failure: None,
     });
     nr_shared::tasks::Parse { spec, record }
@@ -132,9 +121,6 @@ fn parse(parser: &str, record: bool) -> nr_shared::tasks::Parse {
 #[test]
 fn a_parse_is_in_the_record_once_it_has_one_live_or_stored() {
     let snapshot = TaskSnapshot {
-        leader: None,
-        replied: None,
-        followers: Vec::new(),
         spec: spec(),
         status: Some(LiveState::Running),
         plan: None,
@@ -159,5 +145,5 @@ fn a_parse_is_in_the_record_once_it_has_one_live_or_stored() {
     row.parses = live.parses.clone();
     let stored = TaskRecord::stored(row);
     assert_eq!(stored.parses.len(), 1);
-    assert_eq!(stored.parses[0].instance.as_deref(), Some("parser-a-1"));
+    assert_eq!(stored.parses[0].instance, "parser-a-1");
 }

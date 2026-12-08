@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use nr_shared::bus::{BusError, Hear, Heard};
-use nr_shared::model::{ExitBinding, GroupKey, ProxyKind, ProxySeed, ScraperKind};
+use nr_shared::model::{GroupKey, ProxyKind, ProxyRef, ProxySeed, ScraperKind, SiteToken};
 use nr_shared::proxy_pool::{
-    DOWN_MS, ExitBound, FIRST_REFUSED_MS, FIRST_SLOW_MS, LEFT_OUT_MS, MOST_REFUSED_MS,
-    MOST_SLOW_MS, MarkChange, MarkSet, ProxyState, ProxyStore, REFUSED_REMEMBERED_MS,
-    SLOW_REMEMBERED_MS, SeedMarks, SeedUsage, SeedWritten, SiteMark, usage_window,
+    DOWN_MS, ExitAddress, ExitBound, FIRST_REFUSED_MS, FIRST_SLOW_MS, LEFT_OUT_MS, Limits,
+    MOST_REFUSED_MS, MOST_SLOW_MS, MarkChange, MarkSet, Probe, ProxyState, ProxyStore,
+    REFUSED_REMEMBERED_MS, SLOW_REMEMBERED_MS, SeedMarks, SeedUsage, SeedWritten, SiteMark,
+    SiteTokens, TokenDrop, TokenTake, doubled_ms, fresh_token, outlives_pass, usage_window,
 };
+use nr_shared::stores::{BusError, Hear, Heard};
 use nr_shared::time::Clock;
 
 /// The proxy pool's store in process memory, for tests.
@@ -30,33 +31,92 @@ struct State {
     seed_file_loaded: bool,
     /// Marks set whole for a seed by `marked`, read as they are.
     given_marks: HashMap<String, SeedMarks>,
-    /// (seed or group key, origin, window) -> uses.
+    /// (exit's address or group key, origin, window) -> uses.
     uses: HashMap<(String, String, u64), u64>,
     /// seed -> when it was last used.
     last_used: HashMap<String, u64>,
-    /// seed -> each step running through it, by item, with its lease end.
+    /// exit's address (as the store keys it) -> each step running through it, by item, with its
+    /// lease end.
     running: HashMap<String, HashMap<String, u64>>,
     /// Each set's fields -> when the mark ends.
     marks: HashMap<MarkSet, HashMap<String, u64>>,
-    /// (set, seed) -> when its mark that doubles (a slowing, a refusal) was last set and for how
-    /// long.
+    /// (set, seed) -> when its mark that doubles (a slowing, a refusal, a seed held up) was last
+    /// set and for how long.
     doublings: HashMap<(MarkSet, String), (u64, u64)>,
     /// (kind, origin) -> the exit and until when it is kept.
-    exits: HashMap<(String, String), (ExitBinding, u64)>,
+    exits: HashMap<(String, String), (ProxyRef, u64)>,
+    /// origin -> the site's tokens of the rotating seeds, each as its address, with when it was
+    /// given and when its window ends.
+    tokens: HashMap<String, HashMap<ExitAddress, (u64, u64)>>,
     seed_followers: Vec<Hear<SeedWritten>>,
     mark_followers: Vec<Hear<MarkChange>>,
     exit_followers: Vec<Hear<ExitBound>>,
 }
 
 impl State {
+    /// Whether seed `id` is stored as a rotating seed, which is never marked slowed or refused: its
+    /// site token is dropped instead.
+    fn rotating(&self, id: &str) -> bool {
+        self.seeds
+            .get(id)
+            .is_some_and(|state| state.seed.kind == ProxyKind::Rotating)
+    }
+
+    /// Uses of the address keyed `address` against `origin` in `window`.
+    fn used(&self, address: &str, origin: &str, window: u64) -> u64 {
+        self.uses
+            .get(&(address.to_string(), origin.to_string(), window))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The steps running through the address keyed `address` at `now_ms`.
+    fn running_on(&self, address: &str, now_ms: u64) -> u64 {
+        self.running.get(address).map_or(0, |steps| {
+            steps.values().filter(|end| **end > now_ms).count() as u64
+        })
+    }
+
+    /// The site's token `take` takes at `now_ms` when one stands, as the Valkey store's
+    /// `site_token_standing` reads it: of the seed's tokens on the site that last past the use
+    /// and are none it avoids, the one given first (the least token of those given at once) under
+    /// both limits as its own address.
+    fn standing(&self, take: &TokenTake<'_>, now_ms: u64) -> Option<SiteToken> {
+        let window = usage_window(now_ms);
+        let mut standing: Vec<(u64, &str, String)> = self
+            .tokens
+            .get(take.origin)?
+            .iter()
+            .filter(|(address, (given, ends))| {
+                address.seed() == take.seed
+                    && *ends > now_ms
+                    && given.saturating_add(take.window_ms) > take.needs_until_ms
+                    && !take.avoid.contains(address)
+            })
+            .filter_map(|(address, (given, _))| {
+                let key = address.to_string();
+                (self.used(&key, take.origin, window) < take.limits.site
+                    && self.running_on(&key, now_ms) < take.limits.running)
+                    .then(|| (*given, address.token().unwrap_or_default(), key))
+            })
+            .collect();
+        standing.sort();
+        standing.first().map(|(given, token, _)| SiteToken {
+            token: (*token).to_string(),
+            given_at_ms: *given,
+        })
+    }
+
     fn ranked(&self) -> Vec<ProxyState> {
         let mut healthy: Vec<ProxyState> = self
             .seeds
             .values()
-            .filter(|s| s.healthy && s.speed_ms.is_some())
+            .filter(|s| s.healthy)
             .cloned()
             .collect();
-        healthy.sort_by(|a, b| (a.speed_ms, &a.seed.id).cmp(&(b.speed_ms, &b.seed.id)));
+        // By the download, a speed not measured last, as the Valkey store ranks them.
+        let speed = |s: &ProxyState| s.download_ms.unwrap_or(u64::MAX);
+        healthy.sort_by(|a, b| (speed(a), &a.seed.id).cmp(&(speed(b), &b.seed.id)));
         healthy
     }
 
@@ -74,7 +134,25 @@ impl State {
         }
     }
 
-    /// Set a mark that doubles on seed `id` in `set`, as the Valkey store's script sets it.
+    /// The length of the mark that doubles on seed `id` in `set` while it is remembered.
+    fn last_ms(&self, key: &(MarkSet, String), remembered: u64, now_ms: u64) -> Option<u64> {
+        self.doublings
+            .get(key)
+            .filter(|(set_at, ms)| now_ms < set_at + ms + remembered)
+            .map(|(_, ms)| *ms)
+    }
+
+    /// When the mark on `field` in `set` ends, while it is on.
+    fn on_until(&self, set: &MarkSet, field: &str, now_ms: u64) -> Option<u64> {
+        self.marks
+            .get(set)
+            .and_then(|f| f.get(field))
+            .copied()
+            .filter(|until| *until > now_ms)
+    }
+
+    /// Set a mark that doubles on seed `id` in `set`, by [`doubled_ms`] as the Valkey store's
+    /// script does.
     fn double(
         &mut self,
         set: MarkSet,
@@ -83,34 +161,29 @@ impl State {
         [first, most, remembered]: [u64; 3],
         now_ms: u64,
     ) -> u64 {
-        let on = self
-            .marks
-            .get(&set)
-            .and_then(|f| f.get(id))
-            .is_some_and(|until| *until > now_ms);
-        if on {
+        if self.on_until(&set, id, now_ms).is_some() {
             return 0;
         }
         let key = (set.clone(), id.to_string());
-        let doubled = match self.doublings.get(&key) {
-            Some((set_at, ms)) if now_ms < set_at + ms + remembered => (ms * 2).min(most),
-            _ => first,
-        };
-        let ms = said.map_or(doubled, |said| said.min(most)).max(1);
+        let ms = doubled_ms(said, self.last_ms(&key, remembered, now_ms), first, most);
         self.doublings.insert(key, (now_ms, ms));
         self.mark(set, id, now_ms + ms);
         ms
     }
 
-    /// Forget the mark that doubles on seed `id` in `set` and its doubling, unless it was set after
-    /// `started_at_ms`.
-    fn forget(&mut self, set: MarkSet, id: &str, started_at_ms: u64) -> bool {
+    /// Forget the mark that doubles on seed `id` in `set` and its doubling, unless it outlives a
+    /// step started at `started_at_ms` ([`outlives_pass`]).
+    fn forget(
+        &mut self,
+        set: MarkSet,
+        id: &str,
+        remembered: u64,
+        started_at_ms: u64,
+        now_ms: u64,
+    ) -> bool {
         let key = (set.clone(), id.to_string());
-        if self
-            .doublings
-            .get(&key)
-            .is_some_and(|(set_at, _)| *set_at > started_at_ms)
-        {
+        let ends = self.on_until(&set, id, now_ms);
+        if outlives_pass(ends, self.last_ms(&key, remembered, now_ms), started_at_ms) {
             return false;
         }
         self.doublings.remove(&key);
@@ -174,7 +247,8 @@ impl MemoryProxyStore {
         self
     }
 
-    /// The steps running through each seed, as the task writes keep them, in place of those held.
+    /// The steps running through each exit's address, as the task writes keep them, in place of
+    /// those held.
     pub fn set_running(&self, running: HashMap<String, HashMap<String, u64>>) {
         self.lock().running = running;
     }
@@ -220,6 +294,27 @@ impl ProxyStore for MemoryProxyStore {
         Ok(())
     }
 
+    async fn checked(
+        &self,
+        probed: &ProxySeed,
+        check: Result<Probe, String>,
+        now_ms: u64,
+    ) -> Result<Option<ProxyState>, BusError> {
+        self.up()?;
+        let mut s = self.lock();
+        let Some(stored) = s
+            .seeds
+            .get(&probed.id)
+            .filter(|stored| stored.seed == *probed)
+        else {
+            return Ok(None);
+        };
+        let checked = stored.clone().checked(check, now_ms);
+        s.seeds.insert(probed.id.clone(), checked.clone());
+        s.written(&probed.id);
+        Ok(Some(checked))
+    }
+
     async fn put_if_absent(&self, state: &ProxyState) -> Result<bool, BusError> {
         self.up()?;
         let mut s = self.lock();
@@ -263,15 +358,23 @@ impl ProxyStore for MemoryProxyStore {
         let removed = s.seeds.remove(id).is_some();
         s.last_used.remove(id);
         s.given_marks.remove(id);
-        s.written(id);
+        if removed {
+            s.written(id);
+        }
+        // Its own marks, and those of the group of its own: only those there are said.
+        let own_group = GroupKey::of(id, None);
+        let sets: Vec<MarkSet> = s.marks.keys().cloned().collect();
+        for set in sets {
+            match &set {
+                MarkSet::LeftOut(_) => s.unmark(set, own_group.as_str()),
+                MarkSet::Down => s.unmark(set, id),
+                MarkSet::Slowed(_) | MarkSet::Refused(_) | MarkSet::HeldUp => {
+                    s.doublings.remove(&(set.clone(), id.to_string()));
+                    s.unmark(set, id);
+                }
+            }
+        }
         Ok(removed)
-    }
-
-    async fn fastest(&self, limit: usize) -> Result<Vec<ProxyState>, BusError> {
-        self.up()?;
-        let mut ranked = self.lock().ranked();
-        ranked.truncate(limit);
-        Ok(ranked)
     }
 
     async fn healthy(&self) -> Result<Vec<ProxyState>, BusError> {
@@ -281,7 +384,7 @@ impl ProxyStore for MemoryProxyStore {
 
     async fn record_use(
         &self,
-        id: &str,
+        address: &ExitAddress,
         group: &GroupKey,
         origin: &str,
         now_ms: u64,
@@ -290,14 +393,14 @@ impl ProxyStore for MemoryProxyStore {
         let mut s = self.lock();
         let window = usage_window(now_ms);
         *s.uses
-            .entry((id.to_string(), origin.to_string(), window))
+            .entry((address.to_string(), origin.to_string(), window))
             .or_default() += 1;
         if group.named() {
             *s.uses
                 .entry((group.to_string(), origin.to_string(), window))
                 .or_default() += 1;
         }
-        s.last_used.insert(id.to_string(), now_ms);
+        s.last_used.insert(address.seed().to_string(), now_ms);
         Ok(())
     }
 
@@ -305,31 +408,40 @@ impl ProxyStore for MemoryProxyStore {
         &self,
         seeds: &[&ProxySeed],
         origin: &str,
+        limits: Limits,
         now_ms: u64,
     ) -> Result<Vec<SeedUsage>, BusError> {
         self.up()?;
         let s = self.lock();
         let window = usage_window(now_ms);
-        let count = |key: String| {
-            s.uses
-                .get(&(key, origin.to_string(), window))
-                .copied()
-                .unwrap_or(0)
-        };
         Ok(seeds
             .iter()
             .map(|seed| {
-                let used = count(seed.id.clone());
+                let address = match seed.window_ms() {
+                    Some(window_ms) => {
+                        let take = TokenTake {
+                            origin,
+                            seed: &seed.id,
+                            window_ms,
+                            needs_until_ms: now_ms,
+                            limits,
+                            avoid: &[],
+                        };
+                        s.standing(&take, now_ms)
+                            .map(|token| ExitAddress::through(&seed.id, &token.token))
+                    }
+                    None => ExitAddress::own(seed),
+                };
+                let key = address.map(|a| a.to_string());
+                let used = key.as_deref().map_or(0, |k| s.used(k, origin, window));
                 SeedUsage {
                     used,
                     group_used: match seed.group_key() {
-                        group if group.named() => count(group.to_string()),
+                        group if group.named() => s.used(&group.to_string(), origin, window),
                         _ => used,
                     },
                     last_used_at_ms: s.last_used.get(&seed.id).copied(),
-                    running: s.running.get(&seed.id).map_or(0, |steps| {
-                        steps.values().filter(|end| **end > now_ms).count() as u64
-                    }),
+                    running: key.as_deref().map_or(0, |k| s.running_on(k, now_ms)),
                 }
             })
             .collect())
@@ -343,7 +455,11 @@ impl ProxyStore for MemoryProxyStore {
         now_ms: u64,
     ) -> Result<u64, BusError> {
         self.up()?;
-        Ok(self.lock().double(
+        let mut s = self.lock();
+        if s.rotating(id) {
+            return Ok(0);
+        }
+        Ok(s.double(
             MarkSet::Slowed(origin.to_string()),
             id,
             retry_after_ms,
@@ -355,11 +471,7 @@ impl ProxyStore for MemoryProxyStore {
     async fn refuse(&self, id: &str, origin: &str, now_ms: u64) -> Result<u64, BusError> {
         self.up()?;
         let mut s = self.lock();
-        // A new exit each time: a rotating seed is never marked.
-        if s.seeds
-            .get(id)
-            .is_some_and(|state| state.seed.kind == ProxyKind::Rotating)
-        {
+        if s.rotating(id) {
             return Ok(0);
         }
         Ok(s.double(
@@ -371,11 +483,78 @@ impl ProxyStore for MemoryProxyStore {
         ))
     }
 
-    async fn passed(&self, id: &str, origin: &str, started_at_ms: u64) -> Result<bool, BusError> {
+    async fn take_token(&self, take: &TokenTake<'_>, now_ms: u64) -> Result<SiteToken, BusError> {
         self.up()?;
         let mut s = self.lock();
-        let slowing = s.forget(MarkSet::Slowed(origin.to_string()), id, started_at_ms);
-        let refusal = s.forget(MarkSet::Refused(origin.to_string()), id, started_at_ms);
+        if let Some(token) = s.standing(take, now_ms) {
+            return Ok(token);
+        }
+        let fresh = SiteToken {
+            token: fresh_token(),
+            given_at_ms: now_ms,
+        };
+        s.tokens.entry(take.origin.to_string()).or_default().insert(
+            ExitAddress::through(take.seed, &fresh.token),
+            (now_ms, now_ms.saturating_add(take.window_ms)),
+        );
+        Ok(fresh)
+    }
+
+    async fn drop_token(&self, drop: &TokenDrop) -> Result<bool, BusError> {
+        self.up()?;
+        let now = self.clock.now_ms();
+        let mut s = self.lock();
+        let dropped = s
+            .tokens
+            .get_mut(&drop.origin)
+            .and_then(|tokens| tokens.remove(&drop.address));
+        Ok(dropped.is_some_and(|(_, ends)| ends > now))
+    }
+
+    async fn site_tokens(&self, origin: &str) -> Result<SiteTokens, BusError> {
+        self.up()?;
+        let now = self.clock.now_ms();
+        Ok(SiteTokens(
+            self.lock()
+                .tokens
+                .get(origin)
+                .into_iter()
+                .flatten()
+                .filter(|(_, (_, ends))| *ends > now)
+                .map(|(address, _)| address.clone())
+                .collect(),
+        ))
+    }
+
+    async fn held_up(&self, id: &str, now_ms: u64) -> Result<u64, BusError> {
+        self.up()?;
+        Ok(self.lock().double(
+            MarkSet::HeldUp,
+            id,
+            None,
+            [FIRST_SLOW_MS, MOST_SLOW_MS, SLOW_REMEMBERED_MS],
+            now_ms,
+        ))
+    }
+
+    async fn passed(&self, id: &str, origin: &str, started_at_ms: u64) -> Result<bool, BusError> {
+        self.up()?;
+        let now_ms = self.clock.now_ms();
+        let mut s = self.lock();
+        let slowing = s.forget(
+            MarkSet::Slowed(origin.to_string()),
+            id,
+            SLOW_REMEMBERED_MS,
+            started_at_ms,
+            now_ms,
+        );
+        let refusal = s.forget(
+            MarkSet::Refused(origin.to_string()),
+            id,
+            REFUSED_REMEMBERED_MS,
+            started_at_ms,
+            now_ms,
+        );
         Ok(slowing && refusal)
     }
 
@@ -393,6 +572,18 @@ impl ProxyStore for MemoryProxyStore {
             now_ms + LEFT_OUT_MS,
         );
         Ok(())
+    }
+
+    async fn forget_left_out(&self, group: &GroupKey, origin: &str) -> Result<bool, BusError> {
+        self.up()?;
+        let set = MarkSet::LeftOut(origin.to_string());
+        let mut s = self.lock();
+        let held = s
+            .marks
+            .get(&set)
+            .is_some_and(|f| f.contains_key(group.as_str()));
+        s.unmark(set, group.as_str());
+        Ok(held)
     }
 
     async fn marks(&self, sets: &[MarkSet]) -> Result<Vec<HashMap<String, u64>>, BusError> {
@@ -426,6 +617,7 @@ impl ProxyStore for MemoryProxyStore {
                 }
                 let mut marks = SeedMarks {
                     down_ends_at_ms: on(&MarkSet::Down, id),
+                    held_up_ends_at_ms: on(&MarkSet::HeldUp, id),
                     ..SeedMarks::default()
                 };
                 for set in s.marks.keys() {
@@ -454,7 +646,7 @@ impl ProxyStore for MemoryProxyStore {
                                 });
                             }
                         }
-                        MarkSet::Down => {}
+                        MarkSet::Down | MarkSet::HeldUp => {}
                     }
                 }
                 marks
@@ -466,7 +658,7 @@ impl ProxyStore for MemoryProxyStore {
         &self,
         kind: &ScraperKind,
         origin: &str,
-    ) -> Result<Option<(ExitBinding, Option<u64>)>, BusError> {
+    ) -> Result<Option<(ProxyRef, Option<u64>)>, BusError> {
         self.up()?;
         let now = self.clock.now_ms();
         let key = (kind.as_str().to_string(), origin.to_string());
@@ -482,7 +674,7 @@ impl ProxyStore for MemoryProxyStore {
         &self,
         kind: &ScraperKind,
         origin: &str,
-        binding: &ExitBinding,
+        binding: &ProxyRef,
         ttl_ms: u64,
     ) -> Result<(), BusError> {
         self.up()?;

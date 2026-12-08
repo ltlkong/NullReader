@@ -10,20 +10,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cdp_pilot::LaunchSettings;
+use cdp_pilot::{LaunchSettings, Window};
 use nr_scraper::engine::ResourceStore;
 use nr_scraper::engine::heavy::BrowserPage;
 use nr_scraper::engine::heavy::{HeavyBrowser, SCREENSHOT};
-use nr_scraper::engine::light::built_in_identity;
 use nr_scraper::interfaces::bundle::{SessionBundle, SessionCapture};
 use nr_scraper::interfaces::tool::{BrowserConfig, PageSetup, Source};
 use nr_scraper::interfaces::{EngineNotes, FetchContext, ScrapeError, Traffic};
 use nr_scraper::net::capture::{Endpoint, Reply};
 use nr_scraper::{HeavyEngine, HeavySizes, ScrapeEngine};
-use nr_shared::model::{Action, Format, ScrapeJob, WarmKey};
+use nr_shared::model::{Action, Format, Route, ScrapeJob, WarmKey};
 use nr_shared::resources::{ResourceHeadStore, entry_key};
 use nr_shared::time::Clock;
 use nr_testing::engine::{Equipped, MemoryBodies};
+use nr_testing::light::IDENTITY;
 use nr_testing::resources::MemoryResourceHeadStore;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -64,7 +64,12 @@ pub(super) fn engine_with(
         steps: nr_testing::machine::places(4),
     };
     let engine = HeavyEngine::new(heavy, |on_lost| {
-        HeavyBrowser::new(config(source), crate::launch::stock_chrome(), on_lost)
+        HeavyBrowser::new(
+            config(source),
+            crate::launch::stock_chrome(),
+            Window::sized(1280, 800),
+            on_lost,
+        )
     })
     .with_setup(Zone);
     Equipped::new(engine, judge, programs)
@@ -83,7 +88,6 @@ fn config(source: Source) -> BrowserConfig {
             launcher: launcher().filter(|_| launch),
             headless: false,
             no_sandbox: false,
-            window: (1280, 800),
         },
     }
 }
@@ -113,6 +117,7 @@ fn acting(
         job,
         session,
         claimed_at_ms: 0,
+        clock: nr_shared::time::Clock::Wall,
         files,
         deadline: Instant::now() + Duration::from_secs(60),
         notes: EngineNotes::default(),
@@ -123,24 +128,22 @@ fn acting(
 pub(super) async fn body_text(page: nr_scraper::FetchedPage) -> (nr_scraper::FetchedPage, String) {
     use futures::StreamExt;
     let mut page = page;
-    let mut body = page.take_document();
-    let mut out = Vec::new();
-    while let Some(chunk) = body.next().await {
-        out.extend_from_slice(&chunk.unwrap());
-    }
+    let held = page.judged.take().expect("a page judged").held;
+    let rest = std::mem::replace(&mut page.body, futures::stream::empty().boxed());
+    let out = nr_scraper::engine::whole(held, rest).await.unwrap();
     (page, String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Report success to the engine and wait for the page to be parked.
 pub(super) async fn succeed(engine: &ChromeEngine, page: &mut nr_scraper::FetchedPage) {
-    let before = engine.parked().len();
+    let before = engine.warm().len();
     page.release.take().expect("release hook").finish(true);
     // Parking runs in the engine's own task, which says nothing when done.
     let until = Instant::now() + Duration::from_secs(5);
-    while engine.parked().len() == before && Instant::now() < until {
+    while engine.warm().len() == before && Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(engine.parked().len() > before, "page was not parked");
+    assert!(engine.warm().len() > before, "page was not parked");
 }
 
 const INDEX: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>smoke</title>\
@@ -323,7 +326,7 @@ async fn chrome_smoke() {
     // 0. Start the browser on another origin, so timings below compare
     // fresh context vs parked page and not browser launch.
     let other = url.replace("127.0.0.1", "localhost");
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let page = engine
         .fetch(&context(&other, None, false, Vec::new()))
         .await
@@ -332,7 +335,7 @@ async fn chrome_smoke() {
     drop(page);
 
     // 1. Fresh context: screenshot + session capture, then parked.
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let page = engine
         .fetch(&context(&url, None, true, vec![SCREENSHOT.format]))
         .await
@@ -377,7 +380,7 @@ async fn chrome_smoke() {
             .any(|m| m.get("visits").is_some())
     );
     println!("identity: {identity:#?}");
-    let built_in = built_in_identity();
+    let built_in = IDENTITY.clone();
     assert_eq!(identity.transport, built_in.transport);
     let names = |h: &[(String, String)]| h.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
     assert_eq!(names(&identity.headers), names(&built_in.headers));
@@ -419,15 +422,17 @@ async fn chrome_smoke() {
         }]
     );
 
-    // 2. Same origin and exit: the parked page is reused (it still has the
-    // cookie run 1 set), then parked again.
-    let started = std::time::Instant::now();
-    let page = engine
-        .fetch(&context(&url, None, false, Vec::new()))
-        .await
-        .unwrap();
+    // 2. Same origin and exit, on the warm route (only a warm route takes a
+    // parked page): the parked page is reused (it still has the cookie run 1
+    // set), then parked again.
+    let mut warm = context(&url, None, false, Vec::new());
+    warm.job.route = Route::Warm {
+        instance: "chrome-smoke".into(),
+    };
+    let started = Instant::now();
+    let page = engine.fetch(&warm).await.unwrap();
     let reused = started.elapsed();
-    assert!(engine.parked().is_empty(), "parked page was not taken");
+    assert!(engine.warm().is_empty(), "parked page was not taken");
     let (mut page, html) = body_text(page).await;
     println!("run 2 (parked page) in {reused:?} vs fresh {fresh:?}");
     assert!(html.contains("from network script returning"), "{html}");
@@ -435,9 +440,6 @@ async fn chrome_smoke() {
 
     // 3. The bundle in a fresh context: its cookies and localStorage come
     // back (the scripts come from the network).
-    for tab in engine.parked().drain() {
-        tab.close().await;
-    }
     let bundle = Arc::new(SessionBundle::new(
         &base,
         0,
@@ -517,7 +519,9 @@ async fn chrome_smoke_consent() {
     let exe = std::env::var("NR_CHROME_SMOKE_EXECUTABLE").expect("NR_CHROME_SMOKE_EXECUTABLE");
     let (base, _) = fixture().await;
     let judge = nr_scraper::judge::Judge::new(
-        nr_testing::judge::compiled(&[nr_testing::judge::base_dir()]),
+        nr_shared::seed::Held::new(nr_testing::judge::compiled(
+            &[nr_testing::judge::base_dir()],
+        )),
         nr_scraper::judge::Limits::default(),
         Arc::new(nr_testing::site::base_rules()),
         nr_shared::time::Clock::Wall,
@@ -532,11 +536,11 @@ async fn chrome_smoke_consent() {
     let ctx = context(&format!("{base}/consent.html"), None, false, Vec::new());
     let page = engine.fetch(&ctx).await.unwrap();
     let (_, html) = body_text(page).await;
-    println!("verdict {:?}", ctx.notes.noted().verdict);
+    println!("verdict {:?}", ctx.notes.noted().verdict());
     assert!(html.contains("The article behind the notice"), "{html}");
     assert!(!html.contains("didomi-popup"), "{html}");
     assert_eq!(
-        ctx.notes.noted().verdict.and_then(|v| v.rule),
+        ctx.notes.noted().verdict().and_then(|v| v.rule),
         None,
         "whole"
     );
@@ -581,12 +585,12 @@ async fn chrome_smoke_stored() {
     let (base, _) = fixture().await;
     let heads = Arc::new(MemoryResourceHeadStore::default());
     let mut engine = engine(exe);
-    engine.equipment.store = Some(Arc::new(ResourceStore::new(
+    engine.equipment.store = Arc::new(ResourceStore::new(
         heads.clone(),
         Arc::new(MemoryBodies::default()),
         64 << 20,
         Clock::Wall,
-    )));
+    ));
     let url = format!("{base}/stored.html");
     let entry = entry_key(None, &format!("{base}/static/app.3f2a9c1b.js"));
     for run in 1..=3 {
@@ -682,7 +686,7 @@ async fn chrome_smoke_cookies() {
         &base,
         0,
         SessionCapture {
-            identity: (*built_in_identity()).clone(),
+            identity: (**IDENTITY).clone(),
             asked_hints: BTreeMap::default(),
             state: SessionState {
                 cookies: vec![cookie("domain", false), cookie("host", true)],

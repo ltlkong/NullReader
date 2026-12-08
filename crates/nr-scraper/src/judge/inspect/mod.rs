@@ -23,7 +23,7 @@ use self::names::{Named, Remembered};
 use self::select::{Carried, ElementSelectors};
 use crate::judge::compile::{Compiled, Found, Lists, Streamed};
 use crate::judge::facts::WINDOW_BYTES;
-use crate::judge::judging::judgement::Unjudged;
+use crate::judge::outcome::Unjudged;
 use crate::judge::seed::DocumentKind;
 
 #[derive(Default)]
@@ -39,8 +39,12 @@ struct State {
     keys: Remembered,
 }
 
-/// The window counts this much of a tag.
+/// The window and the inspection's bound count this much of a tag.
 const TAG_BYTES_COUNTED: usize = 1 << 10;
+
+/// The least of a document fed at once after a piece that held bytes the bound does not count:
+/// near the bound, a long script would otherwise be fed a few bytes at a time.
+const LEAST_PIECE: usize = 64 << 10;
 
 /// The selector of every element.
 static EVERY_ELEMENT: LazyLock<lol_html::Selector> =
@@ -57,15 +61,23 @@ fn lock(state: &Shared) -> MutexGuard<'_, State> {
 pub struct Inspector {
     /// The document read as UTF-8, by the charset its reply named.
     decoding: Decoding,
-    /// `None` once the document ended, the byte cap was reached or the markup could not be
+    /// `None` once the document ended, its markup reached the bound or the markup could not be
     /// tokenized further.
     rewriter: Option<HtmlRewriter<'static, Sink>>,
     /// The tokenizer's error, once it could not read the markup on.
     unread: Option<String>,
     state: Shared,
     document: Option<DocumentKind>,
+    /// Bytes of the document offered.
     seen: usize,
+    /// Of those, the bytes given to be tokenized before the inspection stopped.
+    inspected: usize,
+    /// The most of the document's markup inspected: the content of its scripts and style sheets
+    /// and what a tag carries beyond its first KiB are not counted, as the texts window counts.
     max_bytes: usize,
+    /// The last piece fed held bytes the bound does not count: the next is at least
+    /// [`LEAST_PIECE`].
+    uncounted: bool,
     /// Told the document has no more bytes.
     whole: bool,
 }
@@ -78,7 +90,9 @@ impl std::fmt::Debug for Inspector {
             .field("unread", &self.unread)
             .field("document", &self.document)
             .field("seen", &self.seen)
+            .field("inspected", &self.inspected)
             .field("max_bytes", &self.max_bytes)
+            .field("uncounted", &self.uncounted)
             .field("whole", &self.whole)
             .finish_non_exhaustive()
     }
@@ -734,7 +748,9 @@ impl Inspector {
             state,
             document,
             seen: 0,
+            inspected: 0,
             max_bytes,
+            uncounted: false,
             whole: false,
         }
     }
@@ -744,17 +760,18 @@ impl Inspector {
         self.document
     }
 
-    /// Bytes of the document offered so far (whether or not they were still within the cap).
+    /// Bytes of the document offered so far (whether or not they were inspected).
     pub fn seen(&self) -> usize {
         self.seen
     }
 
-    /// Bytes of the document inspected: those offered, to the cap.
+    /// Bytes of the document inspected: those given to be tokenized before the inspection stopped.
     pub(crate) fn inspected(&self) -> usize {
-        self.seen.min(self.max_bytes)
+        self.inspected
     }
 
-    /// Whether nothing more is inspected: the document ended or the cap was reached.
+    /// Whether nothing more is inspected: the document ended, its markup reached the bound or the
+    /// markup could not be tokenized further.
     pub fn ended(&self) -> bool {
         self.rewriter.is_none()
     }
@@ -764,16 +781,32 @@ impl Inspector {
         self.decoding.sniffed()
     }
 
-    /// The next chunk of the document.
+    /// The next chunk of the document, fed in pieces no longer than the markup the bound has room
+    /// for, so its markup is read to the bound and no further.
     pub fn feed(&mut self, chunk: &[u8]) {
-        let start = self.seen;
-        let room = self.max_bytes.saturating_sub(start);
         self.seen += chunk.len();
-        if self.rewriter.is_none() {
-            return;
-        }
-        let chunk = &chunk[..chunk.len().min(room)];
-        if !chunk.is_empty() {
+        let mut rest = chunk;
+        while self.rewriter.is_some() {
+            // The bytes given, less those read as scripts, style sheets and tags' tails (as UTF-8,
+            // the same bytes in a UTF-8 document).
+            let raw = lock(&self.state).facts.all_raw_bytes;
+            let markup = self.inspected.saturating_sub(raw);
+            if markup >= self.max_bytes {
+                self.stop();
+                return;
+            }
+            if rest.is_empty() {
+                return;
+            }
+            let room = self.max_bytes - markup;
+            let most = if self.uncounted {
+                room.max(LEAST_PIECE)
+            } else {
+                room
+            };
+            let (piece, after) = rest.split_at(rest.len().min(most));
+            rest = after;
+            self.inspected += piece.len();
             let Self {
                 decoding,
                 rewriter,
@@ -781,10 +814,8 @@ impl Inspector {
                 state,
                 ..
             } = self;
-            decoding.feed(chunk, &mut |read| write(rewriter, unread, state, read));
-        }
-        if self.rewriter.is_some() && start + chunk.len() >= self.max_bytes {
-            self.stop();
+            decoding.feed(piece, &mut |read| write(rewriter, unread, state, read));
+            self.uncounted = lock(&self.state).facts.all_raw_bytes > raw;
         }
     }
 

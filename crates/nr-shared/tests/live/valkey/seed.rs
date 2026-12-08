@@ -4,14 +4,14 @@ use redis::AsyncCommands;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::bus::{self, Changes, Heard};
+use crate::stores::{self, Changes, Heard};
 use crate::valkey::signals;
 
 const KIND: &str = "seed-smoke";
 
 /// What is published on `channel` as it is heard, until `shutdown`.
 fn subscribe(kv: &Kv, channel: &str, shutdown: CancellationToken) -> Changes<String> {
-    let (hear, heard) = bus::changes();
+    let (hear, heard) = stores::changes();
     signals::hear(
         kv,
         channel,
@@ -55,7 +55,7 @@ fn at<'a>(
 }
 
 /// The next message of the smoke's kind (other kinds' are skipped).
-async fn next(heard: &mut crate::bus::Changes<String>) -> String {
+async fn next(heard: &mut crate::stores::Changes<String>) -> String {
     loop {
         if let Some(Heard::Change(m)) = heard.recv().await
             && changed_kind(&m) == Some(KIND)
@@ -120,14 +120,9 @@ async fn a_swap_is_taken_only_on_what_was_read_and_is_heard() {
         store.names(KIND).await.unwrap(),
         (Some("v2".into()), vec!["one".into()])
     );
-    let names = ["one", "two"].map(String::from);
     assert_eq!(
-        store.sets(KIND, &names).await.unwrap(),
-        (Some("v2".into()), vec![Some("{\"a\":\"2\"}".into()), None])
-    );
-    assert_eq!(
-        store.sets(KIND, &[]).await.unwrap(),
-        (Some("v2".into()), vec![])
+        store.read(KIND).await.unwrap().sets,
+        [pair("one", "{\"a\":\"2\"}")].into_iter().collect()
     );
 
     // Of writers swapping together on the same read, exactly one is taken.

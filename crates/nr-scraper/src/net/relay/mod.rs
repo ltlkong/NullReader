@@ -2,8 +2,16 @@
 //!
 //! The site sees one client (fingerprint, proxy, cookies) and the renderer never touches the
 //! network. Each request is first asked of the request policy: refused (`403`/`502`, not counted as
-//! activity), held (never answered during the render), served from the store, or sent. The first GET
-//! of the document URL is answered with the document already downloaded, never fetched twice.
+//! activity), held (a list's next part: sent once an act of the request's own lets it go, else
+//! never answered during the render), given in the network's place (from the store, or a style
+//! sheet the document already loaded), or sent. The first GET of the document URL is answered with
+//! the document already downloaded, never fetched twice.
+//!
+//! Before the page is read its relay is cut ([`OpenRelay::cut`]): what is on its way fails, and
+//! what the page asks until the read is answered is held before it is asked of the policy, neither
+//! sent nor answered, so the page is read as it stands. It goes as a request asked then once the
+//! page goes on after its read ([`OpenRelay::go_on`]); a page closed after its read lets it go
+//! nowhere.
 
 mod ca;
 mod handled;
@@ -14,6 +22,7 @@ use crate::judge::RequestKind;
 use bytes::Bytes;
 use http::header::{ACCEPT, UPGRADE};
 use http::{HeaderMap, Method};
+use nr_shared::site::request_address;
 use url::Url;
 
 pub(crate) use self::ca::Relay;
@@ -36,7 +45,15 @@ pub(crate) struct Document {
 /// What a request is for, and whether it is asked by the page's main frame.
 ///
 /// A proxy cannot see the renderer's resource types, so this goes by the upgrade, `Sec-Fetch-Dest`,
-/// `Accept` and the address's extension; every request but a frame's document counts as the main frame's.
+/// the first type `Accept` names (an image's, a style sheet's, a document's, as a browser's request
+/// for one names it first) and the address's extension; every request but a frame's document
+/// counts as the main frame's.
+///
+/// The renderers send `Sec-Fetch-Dest` to a secure (`https`) address alone, as a browser does
+/// (each light renderer measured, 2026-12-08; see `scrapers.md`): every script's load (`script`, a
+/// module's and one a script adds too), every style sheet's (`style`), every data request's
+/// (`empty`). To an `http` address a script's load and a data request carry the same headers in
+/// the same order, so a script whose address names no extension is told data there.
 pub(crate) fn kind_of(url: &Url, headers: &HeaderMap) -> (RequestKind, bool) {
     if headers.contains_key(UPGRADE) {
         return (RequestKind::Socket, true);
@@ -61,29 +78,32 @@ pub(crate) fn kind_of(url: &Url, headers: &HeaderMap) -> (RequestKind, bool) {
         };
         return (kind, true);
     }
-    let accept = headers.get(ACCEPT).and_then(|v| v.to_str().ok());
-    if accept.is_some_and(|a| {
-        a.split(',')
-            .next()
-            .is_some_and(|first| first.trim().to_ascii_lowercase().starts_with("image/"))
-    }) {
-        return (RequestKind::Image, true);
+    let first = first_accepted(headers);
+    match first.as_deref() {
+        Some(first) if first.starts_with("image/") => return (RequestKind::Image, true),
+        Some("text/css") => return (RequestKind::Style, true),
+        _ => {}
     }
     if let Some(kind) = RequestKind::by_extension(url) {
         return (kind, true);
     }
-    if accept.is_some_and(|a| a.trim_start().to_ascii_lowercase().starts_with("text/html")) {
+    if first.as_deref() == Some("text/html") {
         (RequestKind::Document, true)
     } else {
         (RequestKind::Data, true)
     }
 }
 
+/// The first media type a request's `Accept` names, in lower case, without its parameters.
+fn first_accepted(headers: &HeaderMap) -> Option<String> {
+    let accept = headers.get(ACCEPT)?.to_str().ok()?;
+    let first = accept.split(',').next()?.split(';').next()?.trim();
+    (!first.is_empty()).then(|| first.to_ascii_lowercase())
+}
+
 /// The renderer loading the document's own address.
 fn is_document(method: &Method, url: &Url, document: &Url) -> bool {
-    let mut url = url.clone();
-    url.set_fragment(None);
-    *method == Method::GET && url == *document
+    *method == Method::GET && request_address(url.clone()) == *document
 }
 
 /// A CA for this crate's tests.

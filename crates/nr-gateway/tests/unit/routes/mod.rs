@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::*;
-use crate::services::forward::scripted_upstream::{ScriptedUpstream, unreachable};
-use crate::services::forward::{Upstream, client};
+use crate::services::scripted_upstream::{ScriptedUpstream, unreachable};
+use crate::services::{Upstream, client};
 
 /// Every `/v1` route: its method, its path as the document writes it, a request to it as a client
 /// makes one, and the service whose work it is.
@@ -20,6 +20,8 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ("POST", "/v1/crawl", "/v1/crawl", "planner"),
     ("POST", "/v1/map", "/v1/map", "planner"),
     ("POST", "/v1/search", "/v1/search", "planner"),
+    ("POST", "/v1/batch/scrape", "/v1/batch/scrape", "planner"),
+    ("POST", "/v1/parse", "/v1/parse", "planner"),
     ("GET", "/v1/capabilities", "/v1/capabilities", "planner"),
     ("GET", "/v1/tasks", "/v1/tasks", "worker"),
     (
@@ -70,6 +72,7 @@ async fn gateway() -> (Router, ScriptedUpstream, ScriptedUpstream) {
     let app = router(
         state(&planner.url, &worker.url),
         16,
+        2,
         Vec::new(),
         CancellationToken::new(),
     );
@@ -179,6 +182,7 @@ async fn a_service_that_cannot_be_reached_is_a_bad_gateway() {
     let app = router(
         state(&unreachable().await, &unreachable().await),
         16,
+        2,
         Vec::new(),
         CancellationToken::new(),
     );
@@ -198,7 +202,9 @@ async fn a_service_that_cannot_be_reached_is_a_bad_gateway() {
 
 /// The whole document, built the way `router` builds it.
 fn document() -> utoipa::openapi::OpenApi {
-    let (_, v1_doc) = v1_api().split_for_parts();
+    let (_, mut v1_doc) = v1_api().split_for_parts();
+    let (_, upload_doc) = upload_api().split_for_parts();
+    v1_doc.merge(upload_doc);
     let (_, health_doc) = health_api().split_for_parts();
     docs::document(v1_doc, health_doc)
 }
@@ -226,8 +232,12 @@ fn openapi_form(path: &str) -> String {
 #[test]
 fn every_served_route_is_documented() {
     let (v1, _) = v1_api().split_for_parts();
+    let (upload, _) = upload_api().split_for_parts();
     let (health, _) = health_api().split_for_parts();
     let served: BTreeSet<String> = served_paths(&v1)
+        .union(&served_paths(&upload))
+        .cloned()
+        .collect::<BTreeSet<String>>()
         .union(&served_paths(&health))
         .map(|p| openapi_form(p))
         .collect();
@@ -242,6 +252,8 @@ fn every_served_route_is_documented() {
         "/v1/crawl",
         "/v1/map",
         "/v1/search",
+        "/v1/batch/scrape",
+        "/v1/parse",
         "/v1/tasks",
         "/v1/tasks/{id}",
         "/v1/tasks/{id}/detail",
@@ -272,6 +284,22 @@ fn every_operation_is_described() {
             assert!(
                 op["responses"].as_object().is_some_and(|r| !r.is_empty()),
                 "{method} {path}: no responses"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_operation_has_an_id_of_its_own() {
+    // OpenAPI requires unique ids; a client generator merges operations that share one.
+    let json = serde_json::to_value(document()).unwrap();
+    let mut seen = BTreeSet::new();
+    for (path, item) in json["paths"].as_object().unwrap() {
+        for (method, op) in item.as_object().unwrap() {
+            let id = op["operationId"].as_str().unwrap_or_default().to_owned();
+            assert!(
+                seen.insert(id.clone()),
+                "{method} {path}: operationId `{id}` taken"
             );
         }
     }
@@ -310,7 +338,13 @@ async fn serves_the_document_and_the_reference_page() {
     );
     let doc: Value = serde_json::from_str(&body).unwrap();
     assert!(doc["openapi"].as_str().unwrap().starts_with("3.1"));
-    for path in ["/v1/scrape", "/v1/crawl", "/v1/map", "/v1/search"] {
+    for path in [
+        "/v1/scrape",
+        "/v1/crawl",
+        "/v1/map",
+        "/v1/search",
+        "/v1/batch/scrape",
+    ] {
         assert!(doc["paths"][path]["post"].is_object(), "{path}");
     }
 
@@ -341,7 +375,13 @@ fn proxy_schemas_carry_the_group_and_the_marks() {
         schemas["ProxyStatus"]["allOf"][1]["properties"]["marks"]["$ref"],
         "#/components/schemas/SeedMarks"
     );
-    for field in ["down_until_ms", "slowed", "refused", "left_out"] {
+    for field in [
+        "down_until_ms",
+        "held_up_until_ms",
+        "slowed",
+        "refused",
+        "left_out",
+    ] {
         assert!(
             schemas["SeedMarks"]["properties"][field].is_object(),
             "{field}"
@@ -426,4 +466,44 @@ fn blobs_are_sandboxed() {
     let res = blobs::sandboxed(Response::new(Body::empty()));
     assert_eq!(res.headers()["content-security-policy"], "sandbox");
     assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+}
+
+#[tokio::test]
+async fn an_upload_has_its_own_body_limit() {
+    let (app, planner, _) = gateway().await;
+    let sent = |uri: &str, body: Vec<u8>, declared: usize| {
+        let req = Request::post(uri)
+            .header("content-type", "multipart/form-data; boundary=x")
+            .header("content-length", declared)
+            .body(Body::from(body))
+            .unwrap();
+        let app = app.clone();
+        async move { read(app.oneshot(req).await.unwrap()).await }
+    };
+    // A form of a mebibyte is forwarded to the planner as it came, where a scrape's body of that
+    // size is not.
+    let mebibyte = vec![b'x'; 1 << 20];
+    let (status, _, _) = sent("/v1/parse", mebibyte.clone(), 1 << 20).await;
+    assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    assert_eq!(planner.heard().last().unwrap().body, mebibyte);
+    let (status, _, _) = sent("/v1/scrape", mebibyte, 1 << 20).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    // One past 64 MiB is refused before it is read.
+    let (status, _, body) = sent("/v1/parse", Vec::new(), (64 << 20) + 1).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["error"]["code"], "body_too_large");
+    assert_eq!(planner.heard().len(), 1);
+}
+
+#[test]
+fn the_parse_form_is_documented_as_a_multipart_form() {
+    let doc = serde_json::to_value(document()).unwrap();
+    let body = &doc["paths"]["/v1/parse"]["post"]["requestBody"]["content"]["multipart/form-data"];
+    assert_eq!(body["schema"]["$ref"], "#/components/schemas/ParseForm");
+    let form = &doc["components"]["schemas"]["ParseForm"]["properties"];
+    assert_eq!(form["file"]["format"], "binary", "{form}");
+    for part in ["formats", "sync", "timeout_ms"] {
+        assert!(form[part].is_object(), "{part}");
+    }
 }

@@ -2,9 +2,10 @@
 //! engine themselves.
 
 use std::ops::Deref;
+use std::sync::Arc;
 
 use nr_scraper::actions::{Acting, Programs};
-use nr_scraper::engine::{Equipment, FetchedPage, ScrapeEngine};
+use nr_scraper::engine::{Equipment, FetchedPage, ResourceStore, ScrapeEngine};
 use nr_scraper::interfaces::{FetchContext, ScrapeError};
 use nr_scraper::judge::Judge;
 
@@ -17,8 +18,8 @@ pub struct Equipped<E> {
 }
 
 impl<E: ScrapeEngine> Equipped<E> {
-    /// `engine` judging by `judge`, acting by `programs` and its own solver units, keeping nothing
-    /// in a resource store.
+    /// `engine` judging by `judge`, acting by `programs` and its own solver units, with a resource
+    /// store of its own in memory, empty ([`store`]).
     pub fn new(engine: E, judge: Judge, programs: Programs) -> Self {
         let acting = Acting::new(programs, engine.solvers());
         Self {
@@ -26,7 +27,7 @@ impl<E: ScrapeEngine> Equipped<E> {
             equipment: Equipment {
                 judge,
                 acting,
-                store: None,
+                store: store(),
             },
         }
     }
@@ -38,6 +39,16 @@ impl<E: ScrapeEngine> Equipped<E> {
     pub async fn fetch(&self, ctx: &FetchContext) -> Result<FetchedPage, ScrapeError> {
         self.engine.fetch(ctx, &self.equipment).await
     }
+}
+
+/// An empty resource store in memory, on a clock that moves with tokio's.
+pub fn store() -> Arc<ResourceStore> {
+    Arc::new(ResourceStore::new(
+        Arc::new(nr_testing::resources::MemoryResourceHeadStore::default()),
+        Arc::new(super::MemoryBodies::default()),
+        64 << 20,
+        nr_shared::time::Clock::simulated(1_800_000_000_000),
+    ))
 }
 
 impl<E> std::fmt::Debug for Equipped<E> {

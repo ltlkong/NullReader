@@ -34,6 +34,17 @@ fn a_list_is_read_as_it_is_written_or_refused() {
         "list `error-names`: is read as words or patterns"
     );
     assert_eq!(
+        err("{ id: error-names, selectors: [a] }"),
+        "list `error-names`: is read as words or patterns"
+    );
+    // A selector list of another id is the rules' own: taken, the set goes on to the lists it
+    // lacks.
+    let e = err("{ id: rules-own, selectors: [a] }");
+    assert!(
+        e.ends_with("is in no lists.yaml") && !e.contains("rules-own"),
+        "{e}"
+    );
+    assert_eq!(
         err("{ id: language-names, words: [Nederlands] }"),
         "list `language-names`: is read as names"
     );

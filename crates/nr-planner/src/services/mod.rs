@@ -1,20 +1,15 @@
-//! The planner's services: `requests`, the intake, planning, route `choice`, site actions and
-//! templates.
+//! The planner's services: `requests`, the intake, planning, route `choice`, site actions,
+//! templates, and the parents (`parent`, `site_walk`, `search`, `batch`).
 
 pub(crate) mod addresses;
-pub(crate) mod child_files;
+pub(crate) mod batch;
 pub(crate) mod choice;
-pub(crate) mod crawl;
 pub(crate) mod intake;
-pub(crate) mod map;
 pub(crate) mod parent;
 pub(crate) mod planning;
 pub(crate) mod requests;
-pub(crate) mod robots;
-pub(crate) mod scope;
 pub(crate) mod search;
 pub(crate) mod site_walk;
-pub(crate) mod sitemaps;
 pub(crate) mod sites;
 pub(crate) mod templates;
 

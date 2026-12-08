@@ -1,4 +1,4 @@
-//! The light scraper of wreq alone (`nr_scraper_wreq`).
+//! The HTTP scraper of wreq alone (`nr_scraper_wreq`).
 
 use nr_shared::config::ConfigFile;
 

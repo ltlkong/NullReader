@@ -5,15 +5,15 @@ resolver = "3"
 members = [
     "crates/*",
     "packages/cdp-pilot",
+    "packages/doc-markdown",
     "packages/html-encoding",
-    "packages/html-markdown",
     "packages/load-pace",
     "packages/page-reading",
     "packages/url-templates",
 ]
 # Patched copies of crates (`[patch.crates-io]` below) are dependencies, not
 # members: not linted or tested as ours.
-exclude = ["packages/chromey-patches"]
+exclude = ["packages/chromey-patches", "packages/pdf-inspector-patches", "packages/wreq-patches"]
 
 [workspace.package]
 version = "0.1.0"
@@ -69,7 +69,7 @@ nr-parser = { path = "crates/nr-parser" }
 nr-testing = { path = "crates/nr-testing" }
 # Packages of our own, which know nothing of nullreader (`packages/`).
 cdp-pilot = { path = "packages/cdp-pilot" }
-html-markdown = { path = "packages/html-markdown" }
+doc-markdown = { path = "packages/doc-markdown" }
 html-encoding = { path = "packages/html-encoding" }
 page-reading = { path = "packages/page-reading" }
 url-templates = { path = "packages/url-templates" }
@@ -123,7 +123,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tokio-metrics = "0.5.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # The judge's patterns and the URL cleaning rules': linear-time matching (no
-# backtracking); `html-markdown`'s Unicode general categories and scripts,
+# backtracking); `doc-markdown`'s Unicode general categories and scripts,
 # by character class.
 regex = "1.13.2"
 # The address a redirect wrapper carries, `%xx`-decoded (the URL cleaning
@@ -146,7 +146,7 @@ psl = "2.1"
 # HTML parsed by the HTML Standard (html5ever) into a tree. No default
 # features: no command-line binary, no parse errors collected.
 scraper = { version = "0.29.0", default-features = false }
-# The HTML Standard's serializer, `scraper`'s own, named by `html-markdown`
+# The HTML Standard's serializer, `scraper`'s own, named by `doc-markdown`
 # to write an element back as the page wrote it (`html_as_written`).
 html5ever = "0.40.1"
 # XPath 1.0 over the judge's own tree (`crates/nr-scraper/src/judge/tree/adapt`):
@@ -203,14 +203,18 @@ tokio-tungstenite = "0.29"
 # A page's bytes read as text, used by `html-encoding` alone: decoding by the
 # Encoding Standard.
 encoding_rs = "0.8.44"
-# HTML to Markdown, used by `html-markdown` alone: the tree of the HTML
+# Documents read into one model (Firecrawl's anydoc: the office, OpenDocument,
+# RTF, EPUB and CSV files and, through pdf-inspector, PDF), used by
+# `doc-markdown` alone, which writes that model with its own writer.
+anydoc = "0.2.5"
+# HTML to Markdown, used by `doc-markdown` alone: the tree of the HTML
 # Standard's parse (`ego-tree`); the selectors and CSS tokens `scraper` is
 # built on, at the versions it names, for the package's own selector type
 # and the inline `style` read.
 ego-tree = "0.11.1"
 selectors = "0.41.0"
 cssparser = "0.38.0"
-# The colours of a page's own style, used by `html-markdown` alone, read in
+# The colours of a page's own style, used by `doc-markdown` alone, read in
 # one place (`src/cascade/colour.rs`): keywords, hex and CSS Color 4's
 # colour functions, in sRGB, each channel a byte.
 csscolorparser = "0.9.2"
@@ -232,6 +236,9 @@ wreq-util = { git = "https://github.com/0x676e67/wreq-util", rev = "917d2581d676
 # wreq's own HTTP/2 layer (the version wreq resolves to), named for its
 # error type alone: what the site did to a stream.
 http2 = "0.5.20"
+# wreq's own protocol layer (the version wreq resolves to), named for its
+# executor trait alone: the tasks a visitor's client runs, its connections'.
+wreq-proto = { version = "0.2.6", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -244,19 +251,26 @@ strip = true
 
 [patch.crates-io]
 # The revisions wreq-util 917d258 is built against (see `wreq` above):
-# remove with the move back to released crates.
-wreq = { git = "https://github.com/0x676e67/wreq", rev = "cd76bcdf1307153de289d34e072528bdf0510a3b" }
+# remove with the move back to released crates. wreq is that revision
+# (cd76bcd) with the fixes in `packages/wreq-patches/` (its tunnel error keeps
+# the status a proxy answered `CONNECT` with; its jar gives each cookie with
+# the domain it is stored under); `UPSTREAM.md` there gives the fixes, the
+# reports for 0x676e67/wreq, and when to drop the folder. Every workspace
+# that builds wreq repeats the line.
+wreq = { path = "packages/wreq-patches/wreq" }
 btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
 btls-sys = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
 tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
-# chromey 3.0.0 with one fix: `Handler::run` (the CDP connection's loop,
-# `packages/cdp-pilot/src/browser`) sent every `Page.navigate` twice.
-# `packages/chromey-patches/chromey` is the crates.io release with
-# `0001-handler-run-sends-page-navigate-once.patch` applied (and its
-# examples, tests and benches left out of the manifest); `UPSTREAM.md` there
-# is the report for spider-rs/chromey. Drop this line and the folder once a
-# chromey release sends one `Page.navigate` per navigation from
-# `Handler::run` (check its `TargetEvent::Command` branch). A patch belongs
-# to the workspace that is built: every workspace that builds chromey
-# repeats the line.
+# chromey 3.0.0 with the fixes in `packages/chromey-patches/` (the
+# crates.io release with its patches applied, and its examples, tests and
+# benches left out of the manifest); `UPSTREAM.md` there lists each fix, the
+# report for spider-rs/chromey, and when to drop this line and the folder.
+# A patch belongs to the workspace that is built: every workspace that
+# builds chromey repeats the line.
 chromey = { path = "packages/chromey-patches/chromey" }
+# pdf-inspector 1.27.2, which writes a PDF's Markdown for anydoc, with the fixes
+# in `packages/pdf-inspector-patches/` (the crates.io release with its patches
+# applied); `UPSTREAM.md` there gives the fixes, the report for
+# firecrawl/pdf-inspector, and when to drop this line and the folder. Every
+# workspace that builds pdf-inspector repeats the line.
+pdf-inspector = { path = "packages/pdf-inspector-patches/pdf-inspector" }

@@ -79,6 +79,27 @@ pub struct InterceptionSeed {
     /// The request rules of the seed's own, each with why it is there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub block: Vec<Intercept>,
+    /// The fewest characters of a site's brand (the first label of its registrable domain) that
+    /// finds its sister sites, from the one directory that gives it: a site whose registrable
+    /// domain holds the brand is the same site to a page that sends only its own site's requests,
+    /// and to readiness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sister_brand_characters: Option<usize>,
+    /// The shared hosting domains, each with why it is there: a host that is one of them or under
+    /// one serves a site's own files and holds no brand, so it is no other site to a page that
+    /// sends only its own site's requests, nor to readiness.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_hosting: Vec<SharedHosting>,
+}
+
+/// An item of the interception seed's `shared_hosting`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedHosting {
+    /// The domain, a host name in lower case: it and every host under it.
+    pub domain: String,
+    /// Why it is there: whose hosting it is, and what a site serves from it.
+    pub why: String,
 }
 
 /// An item of the interception seed's `block`.
@@ -131,8 +152,10 @@ pub enum Passes {
 pub struct ActivityRules {
     /// What a keep-alive or a poll is: a place asked again and again at a steady pace.
     pub heartbeat: Heartbeat,
-    /// A place whose data requests ended this many readings running with no new content after them
-    /// is no activity (until one brings some).
+    /// A place whose scripts, style sheets and data requests ended this many readings running with
+    /// no new content after them is no activity (until one brings some); a renderer's DOM that
+    /// changed this many readings running with no new content changes as animation, not growth
+    /// (until a change brings some).
     pub no_content_strikes: u8,
     /// The statuses with which a site refused one of the page's own data requests (a reset is one
     /// too).
@@ -143,6 +166,15 @@ pub struct ActivityRules {
     pub list_cursor_fields: Vec<String>,
     /// What tells a request is a prefetch by its headers alone.
     pub prefetch: Prefetch,
+    /// The types (a `Content-Type`'s type and subtype, in lower case; `type/*` names each of its
+    /// subtypes) of a stream's reply: a data request answered `2xx` with one is the page's
+    /// activity until its first bytes come, a live channel from then
+    /// ([`crate::judge::Activity::began`]).
+    pub streams: Vec<String>,
+    /// The types, written as `streams`' are, of a reply that brings media (video, audio, a
+    /// stream's manifest): a data request answered `2xx` with one is the page's activity until its
+    /// first bytes come, none from then, as a stream is ([`crate::judge::Activity::began`]).
+    pub media: Vec<String>,
     /// The bounds of when a live page is ready (`crate::judge::ready`).
     pub ready: ReadyRules,
 }
@@ -174,6 +206,11 @@ pub struct ReadyRules {
     /// The most a document the page commits may take to become ready, ms: each its own, from its
     /// commit.
     pub most_ms: u64,
+    /// The most a check the page shows (one judged `challenged`) is given to pass, ms, from when
+    /// it was found.
+    pub check_ms: u64,
+    /// And at most this much more while an anti-bot vendor's request is on its way, ms.
+    pub check_more_ms: u64,
 }
 
 /// A place asked `beats` times, each gap at least `least_gap_ms` and the gaps within `jitter` of
@@ -217,7 +254,8 @@ pub struct ProbeParams {
     pub shown_counted: u32,
     /// A loader by name shows at most this many characters.
     pub loader_text_max: u32,
-    /// A node whose text is put in place this many times is an animation, not content.
+    /// A node whose text or children, or an image or a link whose address, is put in place this
+    /// many times is an animation, not content.
     pub rewrites_animated: u32,
     /// What a loader is.
     pub loaders: Loaders,
@@ -227,7 +265,9 @@ pub struct ProbeParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Loaders {
-    /// A loader by its name (tag, class, id, an svg's symbol): a JavaScript pattern, in any case.
+    /// A loader by its name (tag, class, id, an svg's symbol): a JavaScript pattern, in any case,
+    /// or the pattern of `conditions.yaml` a rule's `named` sign reads too, `$<id>` (its leading
+    /// `(?i)` the any case); the compiled seed holds the pattern itself.
     pub named: String,
     /// What a loader by name is not, holds none of and is not in (a CSS selector).
     pub controls: String,

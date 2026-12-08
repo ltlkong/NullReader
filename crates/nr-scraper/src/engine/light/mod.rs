@@ -1,50 +1,99 @@
 //! The standard light engine: fetch over HTTP and stream judged documents straight through.
 
-mod config;
-mod declaration;
-mod error;
 mod identity;
 mod page;
 mod render;
-mod traffic;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::content::{self, Content, Kind};
-use crate::judge::{DocumentKind, Held, Judged, Reply, Runs};
+use crate::judge::{DocumentKind, Held, Judged, Reply, Runs, outcome};
 use async_trait::async_trait;
-use bytes::BytesMut;
 use futures::StreamExt;
 use http::HeaderMap;
+use nr_shared::held::weigh::Weigh;
 use nr_shared::machine::Capacity;
-use nr_shared::model::{Delivers, Failure, FailureReason, Route, WaitedOn, WarmKey};
+use nr_shared::model::{
+    Delivers, EngineClass, Failure, FailureReason, Feature, Route, Verb, WarmKey,
+};
 use nr_shared::producer::Declaration;
 use nr_shared::registry::Changes;
+use nr_shared::site::request_address;
 use tokio::time::Instant;
 use url::Url;
 
-pub use self::config::{LightConfig, LightSizes};
-pub use self::error::SetupError;
 use self::identity::Opened;
-pub use self::identity::built_in as built_in_identity;
 pub use self::page::LightPage;
 pub use self::render::{LightRenderer, RenderPage, RenderRequest, Renderer};
 use super::drive::{Drive, Failing, Look, Part, Watched};
-use super::requests::PagePolicy;
-use super::{Equipment, FetchedPage, Release, ScrapeEngine};
+use super::page::join;
+use super::requests::{PagePolicy, context_id};
+use super::sheets::{self, AsLoaded, Fetching, Sheet};
+use super::{Equipment, FetchedPage, Release, ScrapeEngine, whole};
 use crate::engine::live::{DocumentFailure, DocumentResponse, PageEvent, PageEvents};
 use crate::interfaces::bundle::{BrowserIdentity, Cookie};
-use crate::interfaces::helpers::AbortOnDrop;
-use crate::interfaces::tool::{HttpClient, HttpRequest, HttpResponse};
-use crate::interfaces::{FetchContext, ScrapeError};
+use crate::interfaces::tool::{
+    BodyStream, Connections, HttpClient, HttpRequest, HttpResponse, HttpSession, ToolError,
+};
+use crate::interfaces::{EngineNotes, FetchContext, ScrapeError};
 pub use crate::net::relay::RelayConfig;
 use crate::net::relay::{Document, OpenRelay, Relay, response_headers};
-use crate::warm::{RecentWarm, spawn_sweeper};
+use crate::runtime::config::LightConfig;
+use crate::warm::Kept;
+
+/// What the light engine does at once and holds.
+#[derive(Debug, Clone)]
+pub struct LightSizes {
+    /// Steps at once.
+    pub steps: Capacity,
+    /// What the visitors' connections it keeps between steps (warm states' and sessions') may
+    /// weigh, in bytes.
+    pub connections: u64,
+}
+
+/// A visitor's connections, kept between its steps: what they hold is what they weigh.
+struct Visitor(Arc<dyn Connections>);
+
+impl Weigh for Visitor {
+    fn heap(&self) -> usize {
+        usize::try_from(self.0.bytes()).unwrap_or(usize::MAX)
+    }
+}
 
 /// What a page in a renderer that lays nothing out is given in its main world before its own
 /// scripts, the renderer's faults corrected.
 const CORRECTIONS: &str = include_str!("corrections.js");
+
+/// The verbs a renderer's pages run, decided here alone: those its tool runs (`acts`) but `reload`
+/// and `visit`, which a renderer never runs (the verbs table of `actions.md`): another
+/// document on a renderer is fetched by the client, not by the page.
+fn verbs(acts: &[Verb]) -> Vec<Verb> {
+    acts.iter()
+        .copied()
+        .filter(|v| !matches!(v, Verb::Reload | Verb::Visit))
+        .collect()
+}
+
+/// Plain HTTP: proxy, session cookies and warm pages always; with a renderer, class light,
+/// rendering and the verbs its pages run ([`verbs`]); without one, class http.
+fn declaration(renders: Option<&[Verb]>) -> Declaration {
+    let mut features = vec![Feature::Proxy, Feature::Session, Feature::WarmPages];
+    let class = if renders.is_some() {
+        features.push(Feature::Render);
+        EngineClass::Light
+    } else {
+        EngineClass::Http
+    };
+    let acts = renders.unwrap_or_default();
+    Declaration::scraper(
+        class,
+        features,
+        content::kinds(class),
+        vec![content::CONTENT],
+    )
+    .acting(acts)
+}
 
 /// The standard light engine (see the module): an HTTP client, and a renderer when the scraper has
 /// one.
@@ -53,23 +102,25 @@ pub struct LightEngine {
     rendering: Option<Rendering>,
     /// Steps at once ([`ScrapeEngine::concurrency`]).
     steps: Capacity,
-    /// Origins fetched successfully while their connection is still kept open.
-    warm: Arc<RecentWarm>,
-    _sweeper: AbortOnDrop<()>,
+    /// The connections of each visitor whose step went well, kept for its next step: a warm
+    /// route's on its origin through its exit, or a step of the same session.
+    kept: Arc<Kept<Visitor>>,
 }
 
 impl std::fmt::Debug for LightEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LightEngine")
             .field("steps", &self.steps)
-            .field("warm", &self.warm)
+            .field("kept", &self.kept)
             .finish_non_exhaustive()
     }
 }
 
-/// The renderer and the relay its pages go through.
+/// The renderer, the verbs its pages run ([`verbs`]) and the relay its pages go
+/// through.
 struct Rendering {
     renderer: Box<dyn Renderer>,
+    acts: Vec<Verb>,
     relay: Relay,
 }
 
@@ -115,6 +166,20 @@ fn page(resp: HttpResponse, content: Content) -> FetchedPage {
     )
 }
 
+/// The body of a reply taken as it was sent, which nothing parses: its document is whole and parsed
+/// at the body's end (`EngineNotes::document_parsed`), told `notes` as it is read to its end, or at
+/// once when the part held while it was judged `ended` it.
+fn taken_as_sent(body: BodyStream, ended: bool, notes: &EngineNotes) -> BodyStream {
+    if ended {
+        notes.document_parsed();
+        return body;
+    }
+    let notes = notes.clone();
+    let told = futures::stream::once(async move { notes.document_parsed() })
+        .filter_map(|()| std::future::ready(None::<Result<bytes::Bytes, ScrapeError>>));
+    body.chain(told).boxed()
+}
+
 fn render_failed(message: impl Into<String>) -> ScrapeError {
     Failure::new(FailureReason::RenderFailed, message).into()
 }
@@ -123,7 +188,7 @@ impl LightEngine {
     /// Assembles a light scraper with `sizes` (`RuntimeConfig::sizes`).
     ///
     /// # Errors
-    /// [`SetupError`] when the HTTP client cannot reproduce the built-in identity, or a renderer is
+    /// [`ToolError`] when the HTTP client cannot reproduce the built-in identity, or a renderer is
     /// given without `light.relay`, or the relay's host does not resolve or its CA certificate or
     /// key cannot be read or used.
     pub fn new(
@@ -131,64 +196,82 @@ impl LightEngine {
         renderer: Option<Box<dyn Renderer>>,
         cfg: LightConfig,
         sizes: LightSizes,
-    ) -> Result<Self, SetupError> {
+    ) -> Result<Self, ToolError> {
         identity::check(&http)?;
         let rendering = match renderer {
             Some(renderer) => {
                 let relay = cfg.relay.as_ref().ok_or_else(|| {
-                    SetupError::new(
+                    ToolError::new(
                         "a renderer needs light.relay (host, ca_cert, ca_key): \
                          every request of a rendered page goes through the relay",
                     )
                 })?;
+                let relay = Relay::load(relay, renderer.address())?;
                 Some(Rendering {
+                    acts: verbs(renderer.acts()),
                     renderer,
-                    relay: Relay::load(relay)?,
+                    relay,
                 })
             }
             None => None,
         };
-        let warm = Arc::new(RecentWarm::new(http.keep_alive(), sizes.warm_origins));
-        let sweeper = AbortOnDrop(spawn_sweeper(Arc::downgrade(&warm)));
         Ok(Self {
             http: Box::new(http),
             rendering,
             steps: sizes.steps,
-            warm,
-            _sweeper: sweeper,
+            kept: Arc::new(Kept::new(sizes.connections)),
         })
     }
 
-    /// A warm route's step runs on the connection kept to its origin through its exit, and its
-    /// record says so.
-    fn warm_route(&self, ctx: &FetchContext) -> Result<(), ScrapeError> {
-        if !matches!(ctx.job.route, Route::Warm { .. }) {
-            return Ok(());
+    /// The step's connections (2026-12-07): a warm route's are those kept to its origin
+    /// through its exit, and its record says so; a session's step takes those its session's last
+    /// step kept, if any; any other is a new visitor, with connections of its own.
+    fn connections(&self, ctx: &FetchContext) -> Result<Arc<dyn Connections>, ScrapeError> {
+        if matches!(ctx.job.route, Route::Warm { .. }) {
+            let Some(Visitor(connections)) =
+                self.kept.take_warm(&ctx.job.site.origin, ctx.proxy())
+            else {
+                return Err(Failure::new(
+                    FailureReason::NoParkedPage,
+                    format!(
+                        "no connection to {} is kept through its exit",
+                        ctx.job.site.origin
+                    ),
+                )
+                .into());
+            };
+            ctx.notes.warm();
+            return Ok(connections);
         }
-        if !self.warm.holds(&ctx.job.site.origin, ctx.proxy()) {
-            return Err(Failure::new(
-                FailureReason::NoParkedPage,
-                format!(
-                    "no connection to {} is kept through its exit",
-                    ctx.job.site.origin
-                ),
-            )
-            .into());
+        if let Some(session) = ctx.job.route.session()
+            && let Some(Visitor(connections)) = self.kept.take_session(&session.storage_key)
+        {
+            return Ok(connections);
         }
-        ctx.notes.warm();
-        Ok(())
+        self.http.connections()
     }
 
-    /// Keep the step's origin warm through its exit once the runtime reports success, unless it
-    /// carried a session.
-    fn warm_on_success(&self, ctx: &FetchContext, page: &mut FetchedPage) {
-        if ctx.session.is_some() {
-            return;
-        }
-        let (warm, key) = (self.warm.clone(), ctx.warm_key());
+    /// Keep the step's connections once the runtime reports success: a session's for its next step,
+    /// any other as the warm state of its origin through its exit while one of them is open. A step
+    /// that failed keeps none.
+    fn keep_on_success(
+        &self,
+        ctx: &FetchContext,
+        connections: Arc<dyn Connections>,
+        page: &mut FetchedPage,
+    ) {
+        let kept = self.kept.clone();
+        let session = ctx.job.route.session().map(|s| s.storage_key.clone());
+        let key = ctx.warm_key();
         page.release = Some(Release::new(move |ok| {
-            if ok {
-                warm.touch(key);
+            if !ok {
+                return;
+            }
+            if let Some(storage_key) = session {
+                kept.keep_session(storage_key, Visitor(connections));
+            } else {
+                let closed = connections.closed();
+                kept.keep_warm(key, Visitor(connections), closed);
             }
         }));
     }
@@ -212,29 +295,22 @@ impl LightEngine {
             headers,
             final_url,
             headers_at,
-            body: mut rest,
+            body: rest,
         } = resp;
         // The page starts from the document already downloading: the rest of it is read, never
         // fetched again.
-        let mut body = BytesMut::new();
-        for chunk in &held.chunks {
-            body.extend_from_slice(chunk);
-        }
-        if !held.ended {
-            while let Some(chunk) = rest.next().await {
-                body.extend_from_slice(&chunk?);
-            }
-        }
+        let body = whole(held, rest).await?;
         // How long the document took to come.
         let fetched_in = started.elapsed();
-        let mut url = Url::parse(&final_url).map_err(|e| ScrapeError::engine("document url", e))?;
-        url.set_fragment(None);
+        let url = request_address(
+            Url::parse(&final_url).map_err(|e| ScrapeError::engine("document url", e))?,
+        );
         let document = Document {
             url,
             status: http::StatusCode::from_u16(status)
                 .map_err(|e| ScrapeError::engine("document status", e))?,
             headers: response_headers(&headers),
-            body: body.freeze(),
+            body,
         };
         let reply = DocumentResponse {
             status,
@@ -244,19 +320,18 @@ impl LightEngine {
         let policy = Arc::new(PagePolicy::relay(
             &equipment.judge,
             ctx.url(),
-            ctx.actions(),
-            rendering.renderer.lays_out(),
             equipment.store.clone(),
         ));
         let mut relay = rendering
             .relay
             .open(
                 opened.session.clone(),
-                opened.context.clone(),
+                context_id(&ctx.clock),
                 ctx.proxy_url(),
                 document,
                 reply.clone(),
                 policy.clone(),
+                ctx.traffic.clone(),
             )
             .await
             .map_err(|e| ScrapeError::engine("relay listener", e))?;
@@ -266,7 +341,8 @@ impl LightEngine {
             ctx,
             judge: &equipment.judge,
             acting: &equipment.acting,
-            can: rendering.renderer.acts(),
+            can: &rendering.acts,
+            scoped: rendering.renderer.scopes_styles(),
             policy: &policy,
             started,
         };
@@ -300,27 +376,45 @@ impl LightEngine {
         if look.judged.held.is_blank() {
             return Err(render_failed("document still empty after rendering"));
         }
-        Ok(FetchedPage::judged(
+        // The style sheets the page links to, for the parses that read how it looks: those the
+        // relay brought the renderer, nothing fetched (owner, 2026-12-08: no second load of what
+        // the renderer loaded).
+        let sheets = if ctx.job.sheets && outcome::delivered(look.status, look.judgement()) {
+            let html = join(look.judged.held.chunks.clone());
+            let source = AsLoaded {
+                loaded: policy.loaded_sheets(),
+                page: None,
+            };
+            sheets::read(ctx, html, Some("utf-8"), &look.final_url, &source).await
+        } else {
+            Vec::new()
+        };
+        let mut page = FetchedPage::judged(
             look.status,
             look.headers,
             look.final_url,
             look.judged,
             headers_at,
-        ))
+        );
+        page.sheets = sheets;
+        Ok(page)
     }
 
     async fn fetch_page(
         &self,
         ctx: &FetchContext,
         equipment: &Equipment,
+        connections: &dyn Connections,
     ) -> Result<FetchedPage, ScrapeError> {
         let started = Instant::now();
-        self.warm_route(ctx)?;
-        let opened = identity::open(ctx, self.http.as_ref())?;
-        let mut resp = opened
-            .session
-            .send(HttpRequest::navigation(ctx.url()))
-            .await?;
+        let opened = identity::open(ctx, self.http.as_ref(), connections)?;
+        // A warm route's document goes out on the connection kept, or not at all: with that one
+        // closed, its step is no warm step (`NetError::NotKept`).
+        let navigation = HttpRequest {
+            kept_only: matches!(ctx.job.route, Route::Warm { .. }),
+            ..HttpRequest::navigation(ctx.url())
+        };
+        let mut resp = opened.session.send(navigation).await?;
         ctx.notes.document_came();
         let (content, body) = content::of_reply(&resp.headers, resp.body).await?;
         resp.body = body;
@@ -331,6 +425,7 @@ impl LightEngine {
             || !(200..300).contains(&resp.status)
             || content.kind != Kind::Html
         {
+            resp.body = taken_as_sent(resp.body, false, &ctx.notes);
             return Ok(page(resp, content));
         }
 
@@ -348,7 +443,8 @@ impl LightEngine {
                 &mut resp.body,
             )
             .await?;
-        ctx.notes.judged(held.judgement.as_ref());
+        // The document fetched is the step's first, which a render shows.
+        ctx.notes.judged(1, held.judgement.as_ref());
         let why = match &held.judgement {
             Some(j) if j.is_incomplete() => {
                 Some(format!("document is incomplete (rule `{}`)", j.rule))
@@ -369,12 +465,86 @@ impl LightEngine {
                 })
                 .await;
         }
+        // Not rendered: the reply is taken as it was sent.
+        let rest = std::mem::replace(&mut resp.body, futures::stream::empty().boxed());
+        resp.body = taken_as_sent(rest, held.ended, &ctx.notes);
+
+        // A page whose parses read how it looks is read whole here, and the style sheets it links
+        // to fetched as the page would: never rendered, nothing else loaded them.
+        if ctx.job.sheets && outcome::delivered(resp.status, held.judgement.as_ref()) {
+            let rest = std::mem::replace(&mut resp.body, futures::stream::empty().boxed());
+            let Held {
+                chunks,
+                ended,
+                judgement,
+            } = held;
+            let body = whole(
+                Held {
+                    chunks,
+                    ended,
+                    judgement: None,
+                },
+                rest,
+            )
+            .await?;
+            let charset = content::charset(&resp.headers);
+            let sheets = read_sheets(
+                ctx,
+                equipment,
+                opened.session.clone(),
+                body.clone(),
+                charset.as_deref(),
+                &resp.final_url,
+            )
+            .await;
+            let mut page = page(resp, content);
+            page.judged = Some(Judged {
+                held: Held {
+                    chunks: vec![body],
+                    ended: true,
+                    judgement,
+                },
+            });
+            page.sheets = sheets;
+            return Ok(page);
+        }
 
         // Judged, it goes on: what was held, and the rest of the download after it.
         let mut page = page(resp, content);
         page.judged = Some(Judged { held });
         Ok(page)
     }
+}
+
+/// The style sheets the page `html` at `url`, never rendered, links to, fetched through the step's
+/// `session` asked of a request policy of the page's own, and what became of the page's requests
+/// noted once they are heard.
+async fn read_sheets(
+    ctx: &FetchContext,
+    equipment: &Equipment,
+    session: Arc<dyn HttpSession>,
+    html: bytes::Bytes,
+    charset: Option<&str>,
+    url: &str,
+) -> Vec<Sheet> {
+    let page = match Url::parse(url) {
+        Ok(page) => page,
+        Err(err) => {
+            ctx.notes.note(format!(
+                "the page's style sheets were not read: its address: {err}"
+            ));
+            return Vec::new();
+        }
+    };
+    let policy = Arc::new(PagePolicy::relay(
+        &equipment.judge,
+        ctx.url(),
+        equipment.store.clone(),
+    ));
+    let fetching = Fetching::new(session, policy, context_id(&ctx.clock), page);
+    let sheets = sheets::read(ctx, html, charset, url, &fetching).await;
+    ctx.notes.requests(fetching.done().await);
+    sheets
 }
 
 /// Load the document, as it was fetched to `draw.url`, in a renderer page behind `draw.relay`, and
@@ -397,7 +567,8 @@ async fn draw(drive: &Drive<'_>, draw: Draw<'_>) -> Result<Look, ScrapeError> {
             cookies,
             origin: &ctx.job.site.origin,
             identity,
-            deadline: ctx.deadline,
+            clock: ctx.clock,
+            notes: ctx.notes.clone(),
         })
         .await?;
     // The page is closed before the step goes on, whatever it came to.
@@ -423,16 +594,8 @@ async fn draw(drive: &Drive<'_>, draw: Draw<'_>) -> Result<Look, ScrapeError> {
         if !rendering.renderer.lays_out() {
             prepared.watch = prepared.watch.without_layout();
         }
-        let navigated = tokio::time::timeout_at(ctx.deadline, page.goto(url)).await;
-        navigated.map_err(|_| {
-            ScrapeError::from(
-                Failure::new(
-                    FailureReason::Timeout,
-                    "the step's time ran out as the renderer navigated",
-                )
-                .waiting_on(WaitedOn::Site),
-            )
-        })??;
+        // Bounded by the step alone: its deadline's failure is the runner's.
+        page.goto(url, ctx.deadline).await?;
         let part = LightPart { relay: &*relay };
         drive.drive(&part, page.as_mut(), prepared).await
     }
@@ -478,9 +641,17 @@ impl Part for LightPart<'_> {
             .filter(|_| self.relay.site_answered(&failure.url))
     }
 
-    /// What is still on its way is cut before the page is read.
-    fn before_read(&self) {
-        self.relay.cut();
+    /// What is still on its way is cut before the page is read, and what the page asks until the
+    /// read is answered is held ([`OpenRelay::cut`]): the page is read as it stands, nothing
+    /// reaching it meanwhile but the cut's failures.
+    async fn read<R: Send>(&self, read: impl Future<Output = R> + Send) -> R {
+        let _reading = self.relay.cut();
+        read.await
+    }
+
+    /// What the page asked while it was read goes as it goes on ([`OpenRelay::go_on`]).
+    fn goes_on(&self) {
+        self.relay.go_on();
     }
 
     /// The page as it was judged.
@@ -497,8 +668,8 @@ impl Part for LightPart<'_> {
 #[async_trait]
 impl ScrapeEngine for LightEngine {
     fn declaration(&self) -> Declaration {
-        let renders = self.rendering.as_ref().map(|r| r.renderer.acts());
-        declaration::declaration(renders)
+        let renders = self.rendering.as_ref().map(|r| r.acts.as_slice());
+        declaration(renders)
     }
 
     fn concurrency(&self) -> Capacity {
@@ -506,11 +677,19 @@ impl ScrapeEngine for LightEngine {
     }
 
     fn warm(&self) -> Vec<WarmKey> {
-        self.warm.keys()
+        self.kept.keys()
     }
 
     fn warm_changes(&self) -> Changes {
-        self.warm.changes()
+        self.kept.changes()
+    }
+
+    /// Its renderer, when it has one; with none, nothing apart from its process.
+    async fn reach(&self) -> Result<(), ScrapeError> {
+        match &self.rendering {
+            Some(rendering) => rendering.renderer.reach().await,
+            None => Ok(()),
+        }
     }
 
     async fn shutdown(&self) {
@@ -525,8 +704,9 @@ impl ScrapeEngine for LightEngine {
         ctx: &FetchContext,
         equipment: &Equipment,
     ) -> Result<FetchedPage, ScrapeError> {
-        let mut page = self.fetch_page(ctx, equipment).await?;
-        self.warm_on_success(ctx, &mut page);
+        let connections = self.connections(ctx)?;
+        let mut page = self.fetch_page(ctx, equipment, connections.as_ref()).await?;
+        self.keep_on_success(ctx, connections, &mut page);
         Ok(page)
     }
 }

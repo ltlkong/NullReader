@@ -47,6 +47,11 @@ impl Traffic {
         self.0.bytes.load(Ordering::Relaxed)
     }
 
+    /// What the step may still send and receive; none: no limit.
+    pub fn left(&self) -> Option<u64> {
+        self.0.left.map(|left| left.saturating_sub(self.bytes()))
+    }
+
     /// Whether the count reached what the step was given (at once when it was given nothing).
     pub fn is_spent(&self) -> bool {
         self.0.spent.is_cancelled()

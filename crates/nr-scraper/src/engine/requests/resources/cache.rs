@@ -49,6 +49,12 @@ fn less(headers: &HeaderMap, left_out: &[HeaderName]) -> HeaderMap {
     kept
 }
 
+/// A reply's headers as a stored copy of it is described and given again: never the cookies it
+/// set, nor how it crossed the wire.
+pub(crate) fn stored_headers(headers: &HeaderMap) -> HeaderMap {
+    less(headers, &RESPONSE_LEFT_OUT)
+}
+
 /// The request as the package reads it; none for an address or method it cannot take.
 fn request(asking: &Request<'_>) -> Option<http::request::Parts> {
     let method = Method::from_bytes(asking.method.as_bytes()).ok()?;
@@ -109,7 +115,7 @@ impl Policy {
             .ok()?
             .into_parts()
             .0;
-        response.headers = less(headers, &RESPONSE_LEFT_OUT);
+        response.headers = stored_headers(headers);
         let options = CacheOptions {
             shared: true,
             cache_heuristic: heuristic,

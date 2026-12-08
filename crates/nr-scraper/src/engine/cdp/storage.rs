@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use cdp_pilot::{Context, Page, SetCookie};
+use nr_shared::time::Clock;
 
 use crate::interfaces::bundle::{Cookie, SameSite};
 
@@ -53,31 +54,71 @@ pub(crate) fn from_pilot(cookie: &cdp_pilot::Cookie) -> Cookie {
     }
 }
 
-/// Put `cookies`, a session's of the site whose origin is `origin`, into the context, those that
-/// have not expired at `now_secs`, and read them back.
-pub(crate) async fn set_cookies(
-    context: &Context,
+/// The cookie jar a page's cookies are planted in: its browser context's whole jar (`Storage.*`), or
+/// the jar its own session reaches (`Network.*`), for a renderer whose contexts take no `Storage`
+/// command.
+#[derive(Clone, Copy)]
+pub(crate) enum Jar<'a> {
+    Context(&'a Context),
+    Page(&'a Page),
+}
+
+/// Why a session's cookies are not all in the jar.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Unplanted {
+    /// The tool failed `what`.
+    #[error("{what}")]
+    Tool {
+        what: &'static str,
+        #[source]
+        err: cdp_pilot::Error,
+    },
+    /// The tool took the cookies but did not keep this one.
+    #[error("the tool did not keep the session's cookie `{name}` of {domain}")]
+    Dropped { name: String, domain: String },
+}
+
+/// Plant `cookies`, a session's of the site whose origin is `origin`, in `jar`: those that have not
+/// expired by `clock`, every one of them or none, read back to be sure the tool kept them.
+pub(crate) async fn plant(
+    jar: Jar<'_>,
     cookies: &[Cookie],
     origin: &str,
-    now_secs: f64,
-) -> Result<(), String> {
-    let live: Vec<&Cookie> = cookies.iter().filter(|c| !c.is_expired(now_secs)).collect();
+    clock: Clock,
+) -> Result<(), Unplanted> {
+    let now = clock.now_ms() as f64 / 1000.0;
+    let live: Vec<&Cookie> = cookies.iter().filter(|c| !c.is_expired(now)).collect();
     if live.is_empty() {
         return Ok(());
     }
     let params: Vec<SetCookie> = live.iter().map(|c| to_param(c, origin)).collect();
-    context
-        .set_cookies(&params)
-        .await
-        .map_err(|e| format!("the browser refused the session's cookies: {e}"))?;
-    let held = get_cookies(context)
-        .await
-        .map_err(|e| format!("the session's cookies could not be read back: {e}"))?;
+    let set = match jar {
+        Jar::Context(context) => context.set_cookies(&params).await,
+        Jar::Page(page) => page.set_cookies(&params).await,
+    };
+    set.map_err(|err| Unplanted::Tool {
+        what: "set cookies",
+        err,
+    })?;
+    let held = match jar {
+        Jar::Context(context) => context.cookies().await,
+        Jar::Page(page) => {
+            let mut urls: Vec<String> = live.iter().map(|c| c.origin_url(origin)).collect();
+            urls.sort_unstable();
+            urls.dedup();
+            page.cookies(&urls).await
+        }
+    }
+    .map_err(|err| Unplanted::Tool {
+        what: "read cookies back",
+        err,
+    })?;
+    let held: Vec<Cookie> = held.iter().map(from_pilot).collect();
     match missing(&live, &held) {
-        Some(cookie) => Err(format!(
-            "the browser did not keep the session's cookie `{}` of {}",
-            cookie.name, cookie.domain
-        )),
+        Some(cookie) => Err(Unplanted::Dropped {
+            name: cookie.name.clone(),
+            domain: cookie.domain.clone(),
+        }),
         None => Ok(()),
     }
 }

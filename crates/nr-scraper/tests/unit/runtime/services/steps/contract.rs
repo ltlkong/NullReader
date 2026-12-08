@@ -1,5 +1,6 @@
 //! A scrape step by the producer contract.
 
+use nr_shared::model::Country;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ use crate::interfaces::{FetchContext, NetError, ScrapeError};
 use crate::runtime::services::bundles::BundleCache;
 use crate::runtime::services::document::DocumentService;
 use crate::runtime::services::templates::TemplateFiler;
-use nr_shared::bus::Heard;
+use nr_shared::stores::Heard;
 use nr_shared::templates::{TemplateChange, TemplateStore};
 use nr_testing::formats::{PICTURE, TEXT_A, TEXT_B};
 use nr_testing::kinds::{heavy_a, light_a};
@@ -110,6 +111,7 @@ impl ScrapeEngine for FakeEngine {
                     html: Bytes::from_static(html.as_bytes()),
                 })
                 .collect(),
+            Vec::new(),
         );
         // What crossed its exit: the reply.
         let sent = self.reply.chunks();
@@ -250,10 +252,12 @@ async fn world_of(
             template: None,
         },
         steps: vec![Step {
+            sheets: false,
             id: 1,
             scraper: kind.clone(),
             class: nr_shared::model::EngineClass::Light,
             late_after_ms: None,
+            exit_late_after_ms: None,
             proxy: None,
             route: nr_shared::model::Route::New,
             capture_session: false,
@@ -267,18 +271,18 @@ async fn world_of(
         notes: Vec::new(),
         site_actions: None,
     };
-    let task = TaskId::now_v7();
     let clock = Clock::simulated(1_700_000_000_000);
+    let task = clock.new_id();
     let start = StepStart {
         spec: Some(TaskSpec {
             id: task,
             type_spec: nr_shared::model::TaskTypeSpec::Scrape,
             parent: None,
-            url: "http://origin.example/page".into(),
-            original_url: "http://origin.example/page".into(),
-            origin: "http://origin.example".into(),
+            url: Some("http://origin.example/page".into()),
+            original_url: Some("http://origin.example/page".into()),
+            origin: Some("http://origin.example".into()),
             formats: requested,
-            country: "US".into(),
+            country: Country::from_static("US"),
             country_chosen: CountryChoice::Default,
             actions: vec![],
             selectors: std::collections::BTreeMap::new(),
@@ -286,6 +290,7 @@ async fn world_of(
             traffic_limit_bytes: nr_shared::tasks::TRAFFIC_LIMIT_BYTES,
             created_at_ms: clock.now_ms(),
             reply_to: None,
+            max_age_ms: 0,
         }),
         plan: Some(plan),
         canceled: false,
@@ -297,14 +302,21 @@ async fn world_of(
         engine: engine.clone(),
         scraper: kind.clone(),
         kinds: declaration.kinds().to_vec(),
-        templates: TemplateFiler::new(templates.clone(), clock, nr_testing::machine::places(1)),
+        templates: TemplateFiler::new(
+            templates.clone(),
+            clock,
+            crate::runtime::config::machine::Filings {
+                at_once: nr_testing::machine::places(1),
+                bytes: 1 << 20,
+            },
+        ),
         equipment: Equipment {
             judge: judge(),
             acting: crate::actions::Acting::new(
                 crate::actions::Programs::default(),
                 crate::actions::Solvers::default(),
             ),
-            store: None,
+            store: crate::engine::equipped::store(),
         },
         documents: DocumentService {
             declaration,
@@ -453,6 +465,7 @@ async fn a_format_a_parser_makes_has_the_document_stored_once_for_its_parse() {
     assert_eq!(
         document,
         StoredDocument {
+            sheets: Vec::new(),
             content: Kind::Html.declared(),
             storage_key: document.storage_key.clone(),
             size: PAGE.concat().len() as u64,
@@ -675,10 +688,11 @@ async fn a_light_render_at_rest_judged_incomplete_is_collected_not_whole() {
         scraper: light_a(),
         instance: "i".into(),
     };
-    let record = draft.into_record(&w.job(false), &runner, 0, Some(failure), Duration::ZERO);
+    let record = draft.into_record(&w.job(false), &runner, 0, Some(failure), Instant::now());
     assert!(nr_shared::tasks::ends::not_whole(&record));
-    let counted = nr_shared::learning::counted(&record, Some(EngineClass::Light), Some("US"), None)
-        .expect("it adds");
+    let counted =
+        nr_shared::learning::counted(&record, true, Some(Country::from_static("US")), None)
+            .expect("it adds");
     let kind_row = nr_shared::learning::Row::Kind {
         scraper: light_a(),
         state: nr_shared::learning::State::New,

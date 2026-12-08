@@ -19,11 +19,15 @@ bench = false
 
 [dependencies]
 nr-shared = { workspace = true, features = ["postgres"] }
+# An enum's list of variants (`strum::VariantArray`).
+strum.workspace = true
 nr-scraper.workspace = true
 nr-parser.workspace = true
-html-markdown.workspace = true
+doc-markdown.workspace = true
 html-encoding.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+# A renderer page's events, followed by the light renderers' live harness (`light`).
+futures.workspace = true
 tokio-util.workspace = true
 bytes.workspace = true
 async-trait.workspace = true

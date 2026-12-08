@@ -21,8 +21,8 @@ mod tasks;
 pub use error::Error;
 pub use tasks::{
     Finish, Listed, Stored, StoredTask, children, delete, earliest_deadline, expired, find,
-    find_detail, finish, finish_lost, finished, insert, insert_all, newest, oldest_finished,
-    unfinished,
+    find_detail, finish, finish_lost, finished, insert, insert_all, kept, newest, oldest_finished,
+    served, served_from, stored_pages, unfinished,
 };
 
 use std::time::Duration;

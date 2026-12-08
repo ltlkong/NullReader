@@ -7,8 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::time::Instant;
 
-use nr_shared::bus::BusError;
 use nr_shared::resources::{BODY_PUT_AGAIN_AFTER_MS, Head, Kept, ResourceHeadStore, head_kept_ms};
+use nr_shared::stores::BusError;
 
 /// The heads and the bodies' markers in memory.
 #[derive(Default)]
@@ -65,16 +65,13 @@ impl ResourceHeadStore for MemoryResourceHeadStore {
     ) -> Result<(), BusError> {
         let mut state = self.lock();
         let mut brought_by = live(&state.heads, entry_key)
-            .filter(|before| before.digest == kept.digest)
+            .filter(|before| before.kept.digest == kept.digest)
             .map_or_default(|before| before.brought_by.clone());
         if !brought_by.iter().any(|c| c == context) && brought_by.len() < most.max(1) {
             brought_by.push(context.to_string());
         }
         let head = Head {
-            policy: kept.policy.clone(),
-            every_visitor_alike: kept.every_visitor_alike,
-            digest: kept.digest.clone(),
-            body: kept.body.clone(),
+            kept: kept.clone(),
             brought_by,
         };
         let now = Instant::now();

@@ -39,3 +39,15 @@ pub struct Page<Item> {
     /// What to pass as `after` for the page that follows; null when this is the last.
     pub next: Option<String>,
 }
+
+impl<Item> Page<Item> {
+    /// The one cut of every list: the page of `items`, read one past `size` when a page follows,
+    /// cut to `size`, its `next` the key of its last item (`key_of`) when one follows.
+    pub fn cut(mut items: Vec<Item>, size: u32, key_of: impl FnOnce(&Item) -> String) -> Self {
+        let size = size as usize;
+        let more = items.len() > size;
+        items.truncate(size);
+        let next = items.last().filter(|_| more).map(key_of);
+        Self { items, next }
+    }
+}

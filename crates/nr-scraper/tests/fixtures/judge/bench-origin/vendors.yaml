@@ -1,0 +1,11 @@
+# The judge's seed set of the development stack alone: a made-up anti-bot vendor, so the
+# bench origin's pages show what a page does with a vendor's requests. A vendor is written as
+# any set writes one (`id`; `hosts`, each with its subdomains or only under a `path`; `paths`;
+# `scripts`; `checks`); see seed/scraper/judge/interception.yaml for what a page that loads the
+# least sends.
+#
+# nr-bench-vendor (a host only the development network has): /nr-shell/earn.html on
+# nr-bench-origin asks it for a style sheet, a script, an XHR and a frame, which a step that
+# loads the least sends, as it sends no other site's but a sister site's.
+- id: bench-vendor
+  hosts: [nr-bench-vendor]

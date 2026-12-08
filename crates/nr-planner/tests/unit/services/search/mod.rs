@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use nr_shared::model::{FailureReason, LiveState, TaskResult, TaskSpec, TaskTypeSpec};
+use nr_shared::model::{FailureReason, LiveState, TaskId, TaskResult, TaskSpec, TaskTypeSpec};
 use nr_shared::tasks::TaskSnapshot;
 use uuid::Uuid;
 
 use super::*;
-use crate::services::child_files::sample::MemoryFiles;
+use crate::services::parent::files::sample::MemoryFiles;
 use crate::services::parent::sample::{SCRAPE_MS, T0, collected, failed, key_of, snapshot};
 use crate::services::search::sample::{
     StubApi, VALUES, hit, search_of, search_service, search_task, values_body, with_apis,
@@ -44,7 +44,7 @@ fn after(spec: &TaskSpec, turned: Turned) -> (TaskSnapshot, Vec<TaskSpec>) {
 
 /// The list a closed search stored, read back, and its closing words.
 fn listed(files: &MemoryFiles, turned: Turned) -> (serde_json::Value, String) {
-    let Turned::Close { plan, result } = turned else {
+    let Turned::Close(Closed { plan, result }) = turned else {
         panic!("not closed");
     };
     let TaskResult::Success { artifacts, .. } = result else {
@@ -95,7 +95,7 @@ async fn a_first_turn_asks_the_first_result_page_with_its_engines_selectors() {
     };
     assert_eq!(child.type_spec, TaskTypeSpec::Scrape);
     assert_eq!(child.parent, Some(PARENT));
-    assert_eq!(child.url, BING_FIRST);
+    assert_eq!(child.url.as_deref(), Some(BING_FIRST));
     assert_eq!(child.formats, [VALUES]);
     assert_eq!(child.selectors, engines::named("bing").unwrap().selectors());
     assert_eq!(child.deadline_at_ms, T0 + 5 + SCRAPE_MS);
@@ -124,7 +124,7 @@ async fn duckduckgos_next_page_is_asked_with_the_fields_its_page_read_and_one_wi
         service.turn(&snapshot(spec.clone()), T0).await.unwrap(),
     );
     let first = &children[0];
-    assert_eq!(first.url, first_url);
+    assert_eq!(first.url.as_deref(), Some(first_url));
     files.put(
         &key_of(first.id, &VALUES),
         duckduckgo_body(
@@ -132,21 +132,33 @@ async fn duckduckgos_next_page_is_asked_with_the_fields_its_page_read_and_one_wi
             &[("next_s", "10"), ("next_dc", "11"), ("next_vqd", "4-225")],
         ),
     );
-    read.child_ends = vec![collected(first.id, &first.url, None, &[VALUES])];
+    read.child_ends = vec![collected(
+        first.id,
+        first.url.as_deref().unwrap(),
+        None,
+        &[VALUES],
+    )];
     let (mut read, children) = after(&spec, service.turn(&read, T0 + 10).await.unwrap());
     let [second] = children.as_slice() else {
         panic!("one child: {children:?}");
     };
     assert_eq!(
-        second.url,
-        "https://html.duckduckgo.com/html/?api=d.js&dc=11&kl=wt-wt&nextParams=&o=json&q=rust&s=10&v=l&vqd=4-225"
+        second.url.as_deref(),
+        Some(
+            "https://html.duckduckgo.com/html/?api=d.js&dc=11&kl=wt-wt&nextParams=&o=json&q=rust&s=10&v=l&vqd=4-225"
+        )
     );
     // The second page has no Next form: it is the last.
     files.put(
         &key_of(second.id, &VALUES),
         duckduckgo_body(&page_of(10), &[]),
     );
-    read.child_ends = vec![collected(second.id, &second.url, None, &[VALUES])];
+    read.child_ends = vec![collected(
+        second.id,
+        second.url.as_deref().unwrap(),
+        None,
+        &[VALUES],
+    )];
     let (list, words) = listed(&files, service.turn(&read, T0 + 20).await.unwrap());
     let results = list["results"].as_array().unwrap();
     assert_eq!(results.len(), 20);
@@ -168,14 +180,27 @@ async fn a_page_short_of_the_limit_asks_the_next_and_the_last_stores_the_list() 
     );
     let first = &children[0];
     files.put(&key_of(first.id, &VALUES), body(&page_of(0)));
-    read.child_ends = vec![collected(first.id, &first.url, None, &[VALUES])];
+    read.child_ends = vec![collected(
+        first.id,
+        first.url.as_deref().unwrap(),
+        None,
+        &[VALUES],
+    )];
     let (mut read, children) = after(&spec, service.turn(&read, T0 + 10).await.unwrap());
     let [second] = children.as_slice() else {
         panic!("one child: {children:?}");
     };
-    assert_eq!(second.url, "https://www.bing.com/search?first=11&q=rust");
+    assert_eq!(
+        second.url.as_deref(),
+        Some("https://www.bing.com/search?first=11&q=rust")
+    );
     files.put(&key_of(second.id, &VALUES), body(&page_of(10)));
-    read.child_ends = vec![collected(second.id, &second.url, None, &[VALUES])];
+    read.child_ends = vec![collected(
+        second.id,
+        second.url.as_deref().unwrap(),
+        None,
+        &[VALUES],
+    )];
     let (list, words) = listed(&files, service.turn(&read, T0 + 20).await.unwrap());
     assert_eq!(list["query"], "rust");
     assert_eq!(list["engine"], "bing");
@@ -217,7 +242,12 @@ async fn a_page_whose_values_were_not_made_lists_nothing_and_ends_it() {
         service.turn(&snapshot(spec.clone()), T0).await.unwrap(),
     );
     let first = &children[0];
-    read.child_ends = vec![collected(first.id, &first.url, None, &[])];
+    read.child_ends = vec![collected(
+        first.id,
+        first.url.as_deref().unwrap(),
+        None,
+        &[],
+    )];
     let (list, words) = listed(&files, service.turn(&read, T0 + 10).await.unwrap());
     assert_eq!(list["results"], serde_json::json!([]));
     assert_eq!(words, "0 results");
@@ -232,8 +262,12 @@ async fn its_first_page_not_collected_fails_it() {
         service.turn(&snapshot(spec.clone()), T0).await.unwrap(),
     );
     let first = &children[0];
-    read.child_ends = vec![failed(first.id, &first.url, "the site answered 503")];
-    let Turned::Close { plan, result } = service.turn(&read, T0 + 10).await.unwrap() else {
+    read.child_ends = vec![failed(
+        first.id,
+        first.url.as_deref().unwrap(),
+        "the site answered 503",
+    )];
+    let Turned::Close(Closed { plan, result }) = service.turn(&read, T0 + 10).await.unwrap() else {
         panic!("not closed");
     };
     let TaskResult::Failed { cause: error, .. } = result else {
@@ -256,10 +290,16 @@ async fn a_values_file_that_cannot_be_read_fails_the_turn_which_the_planner_then
         service.turn(&snapshot(spec.clone()), T0).await.unwrap(),
     );
     let first = &children[0];
-    read.child_ends = vec![collected(first.id, &first.url, None, &[VALUES])];
+    read.child_ends = vec![collected(
+        first.id,
+        first.url.as_deref().unwrap(),
+        None,
+        &[VALUES],
+    )];
     let err = service.turn(&read, T0 + 10).await.unwrap_err();
-    assert!(matches!(err, SearchError::Read(_)), "{err:?}");
-    let closed = service.cut(&read, &err.to_string(), T0 + 20).await.unwrap();
+    assert!(matches!(err, ParentError::Read(_)), "{err:?}");
+    let cut = Cut::could_not_go_on(&err.to_string());
+    let closed = service.cut(&read, &cut, T0 + 20).await.unwrap();
     let TaskResult::Failed { cause: error, .. } = closed.result else {
         panic!("not failed");
     };
@@ -284,7 +324,12 @@ async fn at_its_deadline_it_closes_with_what_it_got() {
     );
     let first = &children[0];
     files.put(&key_of(first.id, &VALUES), body(&page_of(0)));
-    read.child_ends = vec![collected(first.id, &first.url, None, &[VALUES])];
+    read.child_ends = vec![collected(
+        first.id,
+        first.url.as_deref().unwrap(),
+        None,
+        &[VALUES],
+    )];
     let (mut read, _) = after(&spec, service.turn(&read, T0 + 10).await.unwrap());
     read.deadline_passed = true;
     let (list, words) = listed(&files, service.turn(&read, T0 + 20).await.unwrap());
@@ -330,7 +375,8 @@ async fn a_search_api_that_fails_fails_the_search() {
     let api = StubApi::failing("the API refused the key");
     let service = with_apis(Arc::default(), SearchApis::new([api as Arc<dyn SearchApi>]));
     let spec = search_task(PARENT, "", search_of("rust", "stub", 10));
-    let Turned::Close { result, .. } = service.turn(&snapshot(spec), T0).await.unwrap() else {
+    let Turned::Close(Closed { result, .. }) = service.turn(&snapshot(spec), T0).await.unwrap()
+    else {
         panic!("not closed");
     };
     let TaskResult::Failed { cause: error, .. } = result else {
@@ -341,6 +387,33 @@ async fn a_search_api_that_fails_fails_the_search() {
         (
             FailureReason::Unavailable,
             "the search API stub failed: the API refused the key"
+        )
+    );
+}
+
+/// A search on an API picked after its deadline does not ask the API: it fails as one whose API did
+/// not answer within its task's time.
+#[tokio::test(start_paused = true)]
+async fn a_search_api_is_not_asked_once_its_time_ran_out() {
+    let api = StubApi::answering(vec![hit("https://a.example/", "A", "a")]);
+    let service = with_apis(
+        Arc::default(),
+        SearchApis::new([api.clone() as Arc<dyn SearchApi>]),
+    );
+    let mut read = snapshot(search_task(PARENT, "", search_of("rust", "stub", 10)));
+    read.deadline_passed = true;
+    let Turned::Close(Closed { result, .. }) = service.turn(&read, T0).await.unwrap() else {
+        panic!("not closed");
+    };
+    assert!(api.asked.lock().unwrap().is_empty());
+    let TaskResult::Failed { cause: error, .. } = result else {
+        panic!("not failed");
+    };
+    assert_eq!(
+        (error.reason, error.message.as_str()),
+        (
+            FailureReason::Timeout,
+            "the search API stub did not answer within its task's time"
         )
     );
 }

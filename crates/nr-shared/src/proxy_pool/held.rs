@@ -7,13 +7,12 @@ use arc_swap::ArcSwapOption;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::choice::MAX_CANDIDATES;
 use super::{
     ExitBound, MarkChange, MarkSet, ProxyState, ProxyStore, SeedWritten, SiteMarks, ranked_speed,
 };
-use crate::bus::BusError;
 use crate::held::{self, Follow, Held};
-use crate::model::{ExitBinding, GroupKey, ScraperKind};
+use crate::model::{GroupKey, ProxyRef, ScraperKind};
+use crate::stores::BusError;
 use crate::time::Clock;
 
 /// The healthy seeds, fastest first, as the seeds' writes leave them.
@@ -48,22 +47,14 @@ impl HeldSeeds {
         self.changed.subscribe()
     }
 
-    /// The `limit` fastest healthy seeds: held, else read.
-    pub(crate) async fn fastest(&self, limit: usize) -> Result<Vec<ProxyState>, BusError> {
-        match self.held.load_full() {
-            Some(seeds) => Ok(seeds.iter().take(limit).cloned().collect()),
-            None => self.store.fastest(limit).await,
-        }
-    }
-
-    /// The healthy seeds, fastest first.
+    /// The healthy seeds, fastest first: held, else read.
     ///
     /// # Errors
     /// `BusError` when they are not held and cannot be read from the store.
     pub async fn ranked(&self) -> Result<Arc<Vec<ProxyState>>, BusError> {
         match self.held.load_full() {
             Some(seeds) => Ok(seeds),
-            None => Ok(Arc::new(self.store.fastest(MAX_CANDIDATES).await?)),
+            None => Ok(Arc::new(self.store.healthy().await?)),
         }
     }
 
@@ -111,7 +102,7 @@ fn apply(seeds: &mut Vec<ProxyState>, SeedWritten { id, state }: SeedWritten) {
         return;
     };
     let at = seeds.partition_point(|s| {
-        (s.speed_ms.unwrap_or(u64::MAX), s.seed.id.as_str()) < (speed, state.seed.id.as_str())
+        (ranked_speed(s).unwrap_or(u64::MAX), s.seed.id.as_str()) < (speed, state.seed.id.as_str())
     });
     seeds.insert(at, state);
 }
@@ -165,6 +156,7 @@ impl HeldMarks {
             MarkSet::Down,
             MarkSet::Slowed(origin.to_string()),
             MarkSet::Refused(origin.to_string()),
+            MarkSet::HeldUp,
         ];
         let read = self
             .held
@@ -173,7 +165,7 @@ impl HeldMarks {
                 Ok::<_, BusError>(read.into_iter().map(Arc::new).collect())
             })
             .await?;
-        let [left_out, down, slowed, refused] = &read[..] else {
+        let [left_out, down, slowed, refused, held_up] = &read[..] else {
             unreachable!("one per set");
         };
         let on = |set: &Marks, field: &str| set.get(field).is_some_and(|end| *end > now_ms);
@@ -184,6 +176,7 @@ impl HeldMarks {
                 down: on(down, id),
                 slowed: on(slowed, id),
                 refused: on(refused, id),
+                held_up: on(held_up, id),
             })
             .collect())
     }
@@ -224,7 +217,7 @@ impl Follow for HeldMarks {
 pub const SITE_MAX_MS: u64 = 30 * 60 * 1000;
 
 /// A binding as held: until when it is kept (unix ms).
-type Kept = Option<Arc<(ExitBinding, u64)>>;
+type Kept = Option<Arc<(ProxyRef, u64)>>;
 
 /// Held by kind (the scraper kind's name) and origin.
 type SiteKey = (String, String);
@@ -275,11 +268,7 @@ impl HeldExits {
     /// # Errors
     /// [`BusError`] when it is not held and the store cannot be read, or what it holds does not
     /// decode.
-    pub async fn of(
-        &self,
-        kind: &ScraperKind,
-        origin: &str,
-    ) -> Result<Option<ExitBinding>, BusError> {
+    pub async fn of(&self, kind: &ScraperKind, origin: &str) -> Result<Option<ProxyRef>, BusError> {
         let key = (kind.as_str().to_string(), origin.to_string());
         let read = async {
             let read = self.store.origin_exit(kind, origin).await?;
@@ -299,7 +288,7 @@ impl HeldExits {
         &self,
         kind: &ScraperKind,
         origin: &str,
-        b: &ExitBinding,
+        b: &ProxyRef,
         now_ms: u64,
     ) -> Result<(), BusError> {
         self.store
@@ -327,7 +316,7 @@ impl Follow for HeldExits {
 }
 
 /// A binding read or heard, with the ms it is kept (`None`: no end), as held: until when.
-fn kept(read: Option<(ExitBinding, Option<u64>)>, now_ms: u64) -> Kept {
+fn kept(read: Option<(ProxyRef, Option<u64>)>, now_ms: u64) -> Kept {
     let (binding, left_ms) = read?;
     let until = match left_ms {
         None => u64::MAX,

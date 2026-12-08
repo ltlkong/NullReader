@@ -24,6 +24,7 @@ async fn a_filing_decided_on_an_older_version_writes_nothing() {
     );
     let origin = "https://a.example";
     let first = filed(
+        origin,
         &OriginTemplates::default(),
         &page("https://a.example/p/1"),
         10,
@@ -34,7 +35,7 @@ async fn a_filing_decided_on_an_older_version_writes_nothing() {
         "filed since"
     );
     let held = store.read(origin).await.unwrap();
-    let second = filed(&held, &page("https://a.example/p/2"), 20);
+    let second = filed(origin, &held, &page("https://a.example/p/2"), 20);
     assert_eq!(second.id, first.id, "merged into it");
     assert!(store.write(origin, 1, &second).await.unwrap());
     let read = store.read(origin).await.unwrap();

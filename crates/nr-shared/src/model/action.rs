@@ -12,6 +12,9 @@ pub const MAX_CAPTURE_NAME_CHARS: usize = 100;
 /// its own timeout.
 pub const TARGET_WAIT_MS: u64 = 5_000;
 
+/// A loop runs at most this many turns.
+pub const MAX_LOOP_TIMES: u32 = 50;
+
 /// One action, run in order with the others of its list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -92,6 +95,29 @@ pub enum Action {
         /// Its name, by which a selector reads it: 1 to 100 characters.
         name: String,
     },
+    /// Run `actions` in order, turn after turn, at most `times` turns: it ends, with no failure, at
+    /// the first action of a turn whose target the page lacks (one `optional` is passed over). Its
+    /// last turn ends at its last `capture`: what follows only leads to a next turn.
+    Loop {
+        /// The most turns: 1 to 50.
+        times: u32,
+        /// What each turn runs, in order: one action or more, no loop among them.
+        #[cfg_attr(feature = "openapi", schema(no_recursion))]
+        actions: Vec<Action>,
+    },
+    /// Wait until the page is ready, then judge it: put it after an action that loads another
+    /// page or more content, so the next action runs on what came.
+    Judge {},
+}
+
+/// A `capture` written in a list of actions ([`Action::captures`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrittenCapture<'a> {
+    /// Its name.
+    pub name: &'a str,
+    /// The `times` of the loop it is written in, which takes its snapshot once a turn; none
+    /// outside any loop.
+    pub looped: Option<u32>,
 }
 
 #[expect(
@@ -103,9 +129,23 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// The name of an action, which is what a scraper declares it can run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::VariantArray,
+)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Verb {
     /// Pause for a fixed time (`wait`).
     Wait,
@@ -132,51 +172,40 @@ pub enum Verb {
 }
 
 impl Verb {
-    /// Every verb, in the order they are declared.
-    pub const ALL: [Verb; 11] = [
-        Verb::Wait,
-        Verb::WaitFor,
-        Verb::Click,
-        Verb::Type,
-        Verb::Press,
-        Verb::Scroll,
-        Verb::Move,
-        Verb::Select,
-        Verb::Reload,
-        Verb::Visit,
-        Verb::Capture,
-    ];
-
     /// The name as written (`wait_for`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            Verb::Wait => "wait",
-            Verb::WaitFor => "wait_for",
-            Verb::Click => "click",
-            Verb::Type => "type",
-            Verb::Press => "press",
-            Verb::Scroll => "scroll",
-            Verb::Move => "move",
-            Verb::Select => "select",
-            Verb::Reload => "reload",
-            Verb::Visit => "visit",
-            Verb::Capture => "capture",
-        }
+        self.into()
     }
 
-    /// The verbs `actions` use, each once.
+    /// The verbs `actions` use, each once: a loop's are those of its actions.
     pub fn of(actions: &[Action]) -> Vec<Verb> {
-        let mut verbs: Vec<Verb> = actions.iter().map(Action::verb).collect();
+        let mut verbs: Vec<Verb> = actions
+            .iter()
+            .flat_map(|action| match action {
+                Action::Loop { actions, .. } => Verb::of(actions),
+                other => other.verb().into_iter().collect(),
+            })
+            .collect();
         verbs.sort();
         verbs.dedup();
         verbs
     }
 }
 
+/// Whose seeded steps are checked ([`Action::check_seeded`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seeded {
+    /// An action program's (seed kind `actions`).
+    Program,
+    /// Site actions (seed kind `planner`).
+    Site,
+}
+
 impl Action {
-    /// The verb the action is written with.
-    pub fn verb(&self) -> Verb {
-        match self {
+    /// The verb the action is written with; none for a loop, which is no verb of a page's (its
+    /// actions' are, [`Verb::of`]), nor for a judge, which every kind that acts runs.
+    pub fn verb(&self) -> Option<Verb> {
+        Some(match self {
             Action::Wait { .. } => Verb::Wait,
             Action::WaitFor { .. } => Verb::WaitFor,
             Action::Click { .. } => Verb::Click,
@@ -188,7 +217,28 @@ impl Action {
             Action::Reload {} => Verb::Reload,
             Action::Visit { .. } => Verb::Visit,
             Action::Capture { .. } => Verb::Capture,
+            Action::Loop { .. } | Action::Judge {} => return None,
+        })
+    }
+
+    /// The captures `actions` write, in the order written, a loop's among its actions.
+    pub fn captures(actions: &[Action]) -> Vec<WrittenCapture<'_>> {
+        let mut written = Vec::new();
+        for action in actions {
+            match action {
+                Action::Capture { name } => written.push(WrittenCapture { name, looped: None }),
+                Action::Loop { times, actions } => {
+                    written.extend(Action::captures(actions).into_iter().map(|capture| {
+                        WrittenCapture {
+                            looped: Some(*times),
+                            ..capture
+                        }
+                    }));
+                }
+                _ => {}
+            }
         }
+        written
     }
 
     /// Whether the action is well formed.
@@ -200,7 +250,9 @@ impl Action {
             Action::Scroll { screens: Some(0) } => {
                 return Err("a scroll goes at least one screen".into());
             }
-            Action::Wait { .. } | Action::Scroll { .. } | Action::Reload {} => &[],
+            Action::Wait { .. } | Action::Scroll { .. } | Action::Reload {} | Action::Judge {} => {
+                &[]
+            }
             Action::WaitFor { selector, .. } | Action::Click { selector, .. } => {
                 &[("selector", selector.as_str())]
             }
@@ -242,6 +294,25 @@ impl Action {
                 }
                 &[("name", name.as_str())]
             }
+            Action::Loop { times, actions } => {
+                if !(1..=MAX_LOOP_TIMES).contains(times) {
+                    return Err(format!(
+                        "a loop runs 1 to {MAX_LOOP_TIMES} turns (got {times})"
+                    ));
+                }
+                if actions.is_empty() {
+                    return Err("a loop runs one action or more".into());
+                }
+                for (i, action) in actions.iter().enumerate() {
+                    if matches!(action, Action::Loop { .. }) {
+                        return Err(format!("action {i} of the loop: a loop does not nest"));
+                    }
+                    action
+                        .check()
+                        .map_err(|why| format!("action {i} of the loop: {why}"))?;
+                }
+                &[]
+            }
         };
         for (what, text) in texts {
             if text.trim().is_empty() {
@@ -250,6 +321,49 @@ impl Action {
             if text.len() > MAX_TEXT_LEN {
                 return Err(format!("{what} longer than {MAX_TEXT_LEN} bytes"));
             }
+        }
+        Ok(())
+    }
+
+    /// Seeded steps (`seeded` says whose): at least one, each well formed ([`Action::check`]), no
+    /// `wait` and no `capture`, a loop's actions among them; a program's, no `loop` and no `judge`.
+    ///
+    /// # Errors
+    /// A message naming the step and what is wrong.
+    pub fn check_seeded(steps: &[Action], seeded: Seeded) -> Result<(), String> {
+        if steps.is_empty() {
+            return Err("at least one step is written".into());
+        }
+        for (i, step) in steps.iter().enumerate() {
+            if seeded == Seeded::Program {
+                if matches!(step, Action::Loop { .. }) {
+                    return Err(format!(
+                        "step {i}: a program's step is no loop (only a request's actions or site actions loop)"
+                    ));
+                }
+                if matches!(step, Action::Judge {}) {
+                    return Err(format!(
+                        "step {i}: a program's step is no judge (the page is judged again after the program)"
+                    ));
+                }
+            }
+            let looped = match step {
+                Action::Loop { actions, .. } => actions.as_slice(),
+                _ => std::slice::from_ref(step),
+            };
+            for one in looped {
+                if matches!(one, Action::Wait { .. }) {
+                    return Err(format!(
+                        "step {i}: a seeded step does not wait a fixed time (wait_for an element instead)"
+                    ));
+                }
+                if matches!(one, Action::Capture { .. }) {
+                    return Err(format!(
+                        "step {i}: a seeded step takes no snapshot (only a request's selectors read one)"
+                    ));
+                }
+            }
+            step.check().map_err(|why| format!("step {i}: {why}"))?;
         }
         Ok(())
     }
@@ -287,8 +401,13 @@ impl Action {
                 selector, value, ..
             } => format!("select {value:?} in {selector:?}"),
             Action::Reload {} => "reload".to_string(),
+            Action::Judge {} => "judge".to_string(),
             Action::Visit { url } => format!("visit {url:?}"),
             Action::Capture { name } => format!("capture {name:?}"),
+            Action::Loop { times, actions } => {
+                let each: Vec<String> = actions.iter().map(Action::describe).collect();
+                format!("loop {times} times: {}", each.join(", "))
+            }
         };
         if self.optional() {
             format!("{described} (optional)")

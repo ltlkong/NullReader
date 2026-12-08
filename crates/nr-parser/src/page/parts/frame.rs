@@ -2,9 +2,9 @@
 
 use super::{
     ARTICLE_OR_MAIN, BANNER, FOOTER, FOOTER_ANYWHERE, FramePart, HEADINGS, LINKS, NAVIGATION,
-    PartsReading, SECTIONS, SIDEBAR, Viewed,
+    Paging, PartsReading, SECTIONS, SIDEBAR, Viewed,
 };
-use html_markdown::address::link_address;
+use doc_markdown::address::link_address;
 use page_reading::collapsed_len;
 
 /// What an element is to the frame.
@@ -124,6 +124,33 @@ impl PartsReading<'_> {
         })
     }
 
+    /// Directional pagination is content navigation, even without numbered links.
+    pub(crate) fn is_directional_pager(&mut self, element: Viewed<'_>) -> bool {
+        if !element.matches(NAVIGATION) {
+            return false;
+        }
+        let mut left: Vec<_> = element.children().collect();
+        let mut found = false;
+        while let Some(at) = left.pop() {
+            if !self.shown(at) {
+                continue;
+            }
+            if at.matches(LINKS) {
+                if at
+                    .attr("rel")
+                    .and_then(|rel| Paging::of_rel(rel.split_ascii_whitespace()))
+                    .is_none()
+                {
+                    return false;
+                }
+                found = true;
+            } else {
+                left.extend(at.children());
+            }
+        }
+        found
+    }
+
     /// Whether an element holds an article or the main content, shown and no notice, through what
     /// is shown and no notice.
     fn holds_article_or_main(&mut self, element: Viewed<'_>) -> bool {
@@ -179,7 +206,7 @@ impl PartsReading<'_> {
     /// Whether most of the links a navigation shows lead to another host than the page's.
     fn leads_off_site(&mut self, element: Viewed<'_>) -> bool {
         let base = self.page.base();
-        let own = (base.host_str(), base.port());
+        let own = base.map(|base| (base.host_str(), base.port()));
         let mut links = 0usize;
         let mut off_site = 0usize;
         let mut left: Vec<Viewed<'_>> = element.children().collect();
@@ -191,7 +218,7 @@ impl PartsReading<'_> {
             links += 1;
             let address = at.attr("href").and_then(|href| link_address(href, base));
             if let Some(address) = address
-                && (address.host_str(), address.port()) != own
+                && Some((address.host_str(), address.port())) != own
             {
                 off_site += 1;
             }
@@ -205,4 +232,14 @@ impl PartsReading<'_> {
             .as_ref()
             .is_some_and(|held| held.notices.contains(&element.key()))
     }
+}
+
+/// Whether an element is the site's banner by its own marking (`banner`), whether or not it shows a
+/// heading: outside every section, and no navigation nor footer, which the frame reads first.
+pub(crate) fn is_banner(element: Viewed<'_>) -> bool {
+    element.matches(BANNER)
+        && ![NAVIGATION, FOOTER_ANYWHERE, FOOTER]
+            .into_iter()
+            .any(|marking| element.matches(marking))
+        && std::iter::successors(element.parent(), Viewed::parent).all(|up| !up.matches(SECTIONS))
 }

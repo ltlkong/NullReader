@@ -9,8 +9,6 @@
 //! Nothing waits: expiry is simulated by deletion, and in-flight signals
 //! are resent (cancel is idempotent).
 
-use uuid::Uuid;
-
 use super::*;
 use crate::cancel::CancelRegistry;
 use crate::tasks::Tasks;
@@ -45,7 +43,10 @@ async fn signal(kv: &Kv, task: TaskId, step: StepId) {
 #[ignore = "needs Valkey: set NR_CANCEL_SMOKE_VALKEY"]
 async fn a_step_start_sees_the_marker_naming_its_step() {
     let kv = valkey().await;
-    let (task, other) = (Uuid::now_v7(), Uuid::now_v7());
+    let (task, other) = (
+        crate::time::Clock::Wall.new_id(),
+        crate::time::Clock::Wall.new_id(),
+    );
     let key = keys::task_cancel(task);
     let mut conn = kv.conn();
     let _: () = conn.del(&key).await.unwrap();
@@ -65,7 +66,13 @@ async fn a_step_start_sees_the_marker_naming_its_step() {
 #[ignore = "needs Valkey: set NR_CANCEL_SMOKE_VALKEY"]
 async fn a_signal_reaches_the_steps_it_names_in_a_listening_process() {
     let kv = valkey().await;
-    let task = Uuid::now_v7();
+    let task = crate::time::Clock::Wall.new_id();
+    // The task runs: a step of a task gone is stopped as the subscription comes.
+    let mut conn = kv.conn();
+    let _: () = conn
+        .hset(keys::task(task), fields::STATUS, "running")
+        .await
+        .unwrap();
     let registry = CancelRegistry::new();
     let (first, second) = (registry.register(task, 1), registry.register(task, 2));
     let shutdown = CancellationToken::new();
@@ -93,6 +100,7 @@ async fn a_signal_reaches_the_steps_it_names_in_a_listening_process() {
     assert!(second.token().is_cancelled(), "step 2 named now");
 
     shutdown.cancel();
+    let _: () = conn.del(keys::task(task)).await.unwrap();
 }
 
 /// A cancel sent while the subscription was down is not missed.
@@ -100,7 +108,11 @@ async fn a_signal_reaches_the_steps_it_names_in_a_listening_process() {
 #[ignore = "needs Valkey: set NR_CANCEL_SMOKE_VALKEY"]
 async fn once_subscribed_the_work_whose_task_ended_is_stopped() {
     let kv = valkey().await;
-    let (gone, marked, job) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let (gone, marked, job) = (
+        crate::time::Clock::Wall.new_id(),
+        crate::time::Clock::Wall.new_id(),
+        crate::time::Clock::Wall.new_id(),
+    );
     let mut conn = kv.conn();
     let _: () = conn
         .hset(keys::task(marked), fields::STATUS, "running")

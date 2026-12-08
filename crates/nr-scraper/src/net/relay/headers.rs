@@ -1,8 +1,8 @@
 //! Headers on their way between a rendered page and the HTTP session.
 
 use http::header::{
-    CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE, HOST, PROXY_AUTHORIZATION, SET_COOKIE,
-    TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+    CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE, HOST, PROXY_AUTHORIZATION, TE, TRAILER,
+    TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderName};
 
@@ -54,11 +54,13 @@ pub(super) fn page_cookies(page: &HeaderMap) -> Vec<(String, String)> {
 }
 
 /// A response's headers as the page is given them: the body comes decoded, so its wire headers no
-/// longer apply; cookies stay in the session's jar.
+/// longer apply. Its cookies go to the page too, as a browser's replies set them, so the page's
+/// scripts read them (`document.cookie`); the session's jar keeps them as well and decides what
+/// each request sends.
 pub(crate) fn response_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in headers {
-        if !is_hop_header(name) && ![CONTENT_ENCODING, CONTENT_LENGTH, SET_COOKIE].contains(name) {
+        if !is_hop_header(name) && ![CONTENT_ENCODING, CONTENT_LENGTH].contains(name) {
             out.append(name.clone(), value.clone());
         }
     }

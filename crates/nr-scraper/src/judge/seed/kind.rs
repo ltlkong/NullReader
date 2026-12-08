@@ -1,10 +1,8 @@
 //! The judge's seed as a kind of seed data ([`nr_shared::seed`]).
 
-use std::path::PathBuf;
-
 use nr_shared::seed::{NamedSet, SeedKind};
 
-use super::{Dir, FILES, Seeds, merge};
+use super::{FILES, Seeds, merge};
 use crate::judge::compile::Compiled;
 
 /// The judge's seed.
@@ -18,14 +16,9 @@ impl SeedKind for JudgeSeed {
     type Held = Compiled;
 
     fn merge(sets: &[NamedSet]) -> Result<Seeds, String> {
-        let dirs: Vec<Dir> = sets
-            .iter()
-            .map(|set| Dir::of(PathBuf::from(&set.name), &set.docs))
-            .collect();
-        let read = merge(&dirs)
+        merge(sets)
             .map_err(|e| e.to_string())?
-            .ok_or("the sets hold no item: there is nothing to judge by")?;
-        Ok(read.seeds)
+            .ok_or_else(|| "the sets hold no item: there is nothing to judge by".into())
     }
 
     fn compile(seeds: Seeds) -> Result<Compiled, String> {

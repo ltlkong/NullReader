@@ -1,32 +1,39 @@
-//! [`HourCountStore`] on Valkey.
+//! [`MinuteCountStore`] on Valkey: each name a hash of its minutes' counts, written by its script.
+
+use std::sync::LazyLock;
 
 use async_trait::async_trait;
+use redis::Script;
+use serde_json::json;
 
 use super::conn::Kv;
 use super::keys;
-use crate::bus::BusError;
-use crate::counts::HourCountStore;
+use super::lua;
+use crate::stores::{BusError, MinuteCountStore};
 
-const HOUR_MS: u64 = 3_600_000;
+const MINUTE_MS: u64 = 60_000;
 
-/// The counts by hour in Valkey.
+static WRITE: LazyLock<Script> =
+    LazyLock::new(|| lua::script(&[include_str!("scripts/minute_counts_write.lua")]));
+
+/// The counts by minute in Valkey.
 #[derive(Debug)]
-pub struct ValkeyHourCountStore {
+pub struct ValkeyMinuteCountStore {
     kv: Kv,
 }
 
-impl ValkeyHourCountStore {
-    /// The counts by hour on the connection `kv`.
+impl ValkeyMinuteCountStore {
+    /// The counts by minute on the connection `kv`.
     pub fn new(kv: Kv) -> Self {
         Self { kv }
     }
 }
 
 #[async_trait]
-impl HourCountStore for ValkeyHourCountStore {
+impl MinuteCountStore for ValkeyMinuteCountStore {
     async fn read(&self, name: &str) -> Result<Vec<(u64, u64)>, BusError> {
         Ok(redis::cmd("HGETALL")
-            .arg(keys::hour_counts(name))
+            .arg(keys::minute_counts(name))
             .query_async(&mut self.kv.conn())
             .await?)
     }
@@ -35,24 +42,27 @@ impl HourCountStore for ValkeyHourCountStore {
         &self,
         name: &str,
         cells: &[(u64, u64)],
-        now_hour: u64,
-        keep_hours: u64,
+        now_minute: u64,
+        keep_minutes: u64,
     ) -> Result<(), BusError> {
         if cells.is_empty() {
             return Ok(());
         }
-        let key = keys::hour_counts(name);
-        // The hours that just left what is kept.
-        let old: Vec<u64> = (keep_hours..keep_hours + 24)
-            .filter_map(|back| now_hour.checked_sub(back))
-            .collect();
-        let mut pipe = redis::pipe();
-        pipe.hset_multiple(&key, cells).ignore();
-        if !old.is_empty() {
-            pipe.hdel(&key, old).ignore();
-        }
-        pipe.pexpire(&key, (keep_hours * HOUR_MS) as i64).ignore();
-        let _: () = pipe.query_async(&mut self.kv.conn()).await?;
+        let cfg = json!({
+            "cells": cells
+                .iter()
+                .map(|(minute, count)| [minute.to_string(), count.to_string()])
+                .collect::<Vec<_>>(),
+            "oldest": (now_minute + 1).saturating_sub(keep_minutes).to_string(),
+            "keep_ms": (keep_minutes * MINUTE_MS).to_string(),
+        });
+        let _: i64 = lua::call(&WRITE, &[keys::minute_counts(name)], &cfg)
+            .invoke_async(&mut self.kv.conn())
+            .await?;
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/live/valkey/counts.rs"]
+mod live;

@@ -47,9 +47,19 @@ fn a_character_cut_between_pieces_is_read_whole() {
     // Shift_JIS for 日本, each character cut in two.
     let pieces: [&[u8]; 3] = [b"\x93", b"\xFA\x96", b"\x7B"];
     assert_eq!(read(&pieces, Some("shift_jis")).0, "日本");
-    // UTF-8 for é, cut in two: given as it came, for a reader of UTF-8.
+    // UTF-8 for é, cut in two.
     let pieces: [&[u8]; 2] = [b"caf\xC3", b"\xA9"];
     assert_eq!(read(&pieces, Some("utf-8")).0, "café");
+}
+
+#[test]
+fn a_malformed_sequence_of_a_utf_8_page_is_given_as_a_replacement_character() {
+    assert_eq!(
+        read(&[b"caf\xE9 au lait"], Some("utf-8")).0,
+        "caf\u{FFFD} au lait"
+    );
+    // A sequence cut by the page's end.
+    assert_eq!(read(&[b"caf\xC3"], Some("utf-8")).0, "caf\u{FFFD}");
 }
 
 #[test]

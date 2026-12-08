@@ -15,7 +15,7 @@ fn key(origin: &str) -> WarmKey {
     }
 }
 
-/// The exit of the rotating seed `rot` its token `token` picks.
+/// The exit of the rotating seed `rot` through the site token `token`.
 fn rotating(token: &str) -> ProxyRef {
     ProxyRef {
         id: "rot".into(),
@@ -26,6 +26,10 @@ fn rotating(token: &str) -> ProxyRef {
         place: None,
         group: None,
         exit_ip: None,
+        token: Some(nr_shared::model::SiteToken {
+            token: token.into(),
+            given_at_ms: 1,
+        }),
     }
 }
 
@@ -52,10 +56,7 @@ fn pool(max_parked: usize, idle_ms: u64, max_uses: u32) -> (WarmPool<&'static st
 fn take_is_exclusive_and_keyed_by_exit() {
     let (pool, _) = pool(4, 60_000, 10);
     let through = |token: &str| WarmKey {
-        exit: Some(nr_shared::model::ExitBinding {
-            proxy: rotating(token),
-            bound_at_ms: 1,
-        }),
+        exit: Some(rotating(token)),
         ..key("https://a.com")
     };
     pool.park(through("sess1"), "a1", 1, 1);
@@ -98,7 +99,7 @@ async fn purge_closes_idle_without_traffic() {
     tokio::time::advance(Duration::from_secs(6)).await;
     pool.purge();
     assert_eq!(*disposed.lock().unwrap(), vec!["a1"]);
-    assert_eq!(pool.len(), 1);
+    assert_eq!(origins(&pool), vec!["https://b.com".to_string()]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -124,7 +125,7 @@ fn max_uses_retires_the_page() {
     pool.park(key("https://a.com"), "a", 2, 1);
     let lease = pool.take("https://a.com", None).unwrap();
     pool.park(key("https://a.com"), lease.value, lease.uses + 1, 1);
-    assert!(pool.is_empty());
+    assert!(pool.keys().is_empty());
     assert_eq!(*disposed.lock().unwrap(), vec!["a"]);
 }
 
@@ -145,9 +146,9 @@ fn browser_replacement_invalidates() {
         in_flight.uses + 1,
         in_flight.generation,
     );
-    assert!(pool.is_empty());
+    assert!(pool.keys().is_empty());
     pool.park(key("https://c.com"), "new", 1, 2);
-    assert_eq!(pool.len(), 1);
+    assert_eq!(origins(&pool), vec!["https://c.com".to_string()]);
     assert_eq!(*disposed.lock().unwrap(), vec!["old", "in-flight"]);
 }
 
@@ -180,11 +181,11 @@ async fn the_sweeper_closes_each_page_when_it_expires() {
     tokio::time::sleep(Duration::from_millis(19_999)).await;
     assert!(disposed.lock().unwrap().is_empty());
     tokio::time::sleep(Duration::from_millis(1)).await;
-    crate::warm::sweeper::let_it_run().await;
+    crate::warm::let_it_run().await;
     assert_eq!(*disposed.lock().unwrap(), vec!["a"], "at its expiry");
     assert_eq!(origins(&pool), vec!["https://b.com".to_string()]);
     tokio::time::sleep(Duration::from_secs(10)).await;
-    crate::warm::sweeper::let_it_run().await;
+    crate::warm::let_it_run().await;
     assert_eq!(*disposed.lock().unwrap(), vec!["a", "b"]);
     sweeper.abort();
 }

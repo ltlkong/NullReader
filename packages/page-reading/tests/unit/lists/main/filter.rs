@@ -1,4 +1,4 @@
-use html_markdown::Selector;
+use doc_markdown::Selector;
 
 use super::*;
 use crate::sample::parse;

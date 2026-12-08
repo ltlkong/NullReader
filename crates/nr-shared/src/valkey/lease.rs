@@ -10,8 +10,7 @@ use serde_json::json;
 use super::conn::Kv;
 use super::keys;
 use super::lua;
-use crate::bus::BusError;
-use crate::lease::LeaseStore;
+use crate::stores::{BusError, LeaseStore};
 
 static TAKE: LazyLock<Script> =
     LazyLock::new(|| lua::script(&[include_str!("scripts/lease_take.lua")]));

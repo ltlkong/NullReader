@@ -1,7 +1,5 @@
 //! Waiting for a sync request's result.
 
-use std::time::Duration;
-
 use nr_shared::api::SYNC_GRACE_MS;
 
 use super::waiters::Waiter;
@@ -10,19 +8,17 @@ use nr_shared::records::state::{self, State};
 
 use super::RequestService;
 
-/// How long a sync request waits past its task's deadline.
-pub(super) const SYNC_GRACE: Duration = Duration::from_millis(SYNC_GRACE_MS);
-
 impl RequestService {
-    /// Wait until the completion message arrives or the task's deadline plus [`SYNC_GRACE`] passes.
+    /// Wait until the completion message arrives or the task's deadline plus [`SYNC_GRACE_MS`]
+    /// passes, on the one clock.
     pub(crate) async fn wait(
         &self,
         waiter: Waiter,
         deadline_at_ms: u64,
     ) -> Result<State, ApiError> {
         let id = waiter.id();
-        let now = self.tasks.clock().now_ms();
-        if let Some(result) = waiter.wait(budget(deadline_at_ms, now, SYNC_GRACE)).await {
+        let until_ms = deadline_at_ms.saturating_add(SYNC_GRACE_MS);
+        if let Some(result) = waiter.wait(&self.tasks.clock(), until_ms).await {
             return Ok(State::Finished(Box::new(result)));
         }
         // The task exists: an error reading it says which, so the caller can poll it once the store
@@ -32,11 +28,6 @@ impl RequestService {
             .map_err(|err| ApiError::from(err).for_task(id))?
             .ok_or_else(|| ApiError::internal("the task's row is gone from Postgres").for_task(id))
     }
-}
-
-/// How long a sync request waits.
-pub(super) fn budget(deadline_at_ms: u64, now_ms: u64, grace: Duration) -> Duration {
-    Duration::from_millis(deadline_at_ms.saturating_sub(now_ms)) + grace
 }
 
 #[cfg(test)]

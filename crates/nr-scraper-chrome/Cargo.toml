@@ -14,7 +14,8 @@ nr-shared.workspace = true
 # The standard engines, and the `chrome` section's browser settings
 # (`interfaces::tool::BrowserSettings`).
 nr-scraper.workspace = true
-# The switches stock Chrome is launched with (`cdp_pilot::Build`).
+# The switches stock Chrome is launched with (`cdp_pilot::Build`), and its
+# pages' window (`cdp_pilot::Window`).
 cdp-pilot.workspace = true
 tokio = { workspace = true, features = ["full"] }
 anyhow.workspace = true

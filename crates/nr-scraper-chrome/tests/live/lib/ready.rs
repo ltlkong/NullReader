@@ -15,7 +15,7 @@ const ORIGIN: &str = "http://nr-bench-origin";
 /// A judge by the seed sets in `dirs`, in order.
 fn seeded_by(dirs: &[std::path::PathBuf]) -> Judge {
     Judge::new(
-        nr_testing::judge::compiled(dirs),
+        nr_shared::seed::Held::new(nr_testing::judge::compiled(dirs)),
         Limits::default(),
         Arc::new(nr_testing::site::base_rules()),
         nr_shared::time::Clock::Wall,
@@ -40,58 +40,65 @@ fn source() -> Source {
 #[ignore = "needs a browser and the bench origin"]
 async fn chrome_ready() {
     let engine = engine_with(source(), seeded(), nr_scraper::actions::Programs::default());
-    // Each fixture with how long after its commit it is whole (`None`: never, it fails at its
-    // time).
-    let fixtures: &[(&str, Option<u64>)] = &[
-        ("/nr-shell/index.html", Some(0)),
-        ("/page.html", Some(0)),
-        ("/ready/late-script.html", Some(2000)),
-        ("/ready/late-xhr.html", Some(1500)),
-        ("/ready/loader.html", Some(3000)),
-        ("/ready/poller.html", Some(0)),
-        ("/ready/pings.html", Some(0)),
-        ("/ready/blank.html", Some(1200)),
-        ("/ready/stuck.html", None),
+    // Each fixture with how long after its commit it is first at rest at the soonest (`None`:
+    // never, it fails at its time), and what the page delivered shows.
+    let fixtures: &[(&str, Option<u64>, Option<&str>)] = &[
+        ("/nr-shell/index.html", Some(0), None),
+        ("/page.html", Some(0), None),
+        ("/ready/late-script.html", Some(2000), None),
+        ("/ready/late-xhr.html", Some(1500), None),
+        // Its listings come 3 s after they were asked. A laid-out page's loader holds it only
+        // once the walk brought it back: it is first at rest once the request's time is up (2 s,
+        // `quiet_ms`), then walked, its spinner brought back and waited on until they came.
+        ("/ready/loader.html", Some(2000), Some("The fifth listing")),
+        ("/ready/poller.html", Some(0), None),
+        ("/ready/pings.html", Some(0), None),
+        ("/ready/blank.html", Some(1200), None),
+        ("/ready/stuck.html", None, None),
+        // Its content slotted into a wrapper in a shadow tree, shown; hidden by its own styles,
+        // blank until the page is quiet (what a renderer's probe reads as a browser draws it).
+        ("/ready/slotted.html", Some(0), Some("Slotted into the app")),
+        ("/ready/slotted-hidden.html", Some(1500), None),
     ];
-    for round in ["fresh", "parked"] {
-        for (path, whole) in fixtures {
-            let url = format!("{ORIGIN}{path}");
-            let ctx = context(&url, None, false, Vec::new());
-            let started = Instant::now();
-            let fetched = engine.fetch(&ctx).await;
-            let took = started.elapsed();
-            let times = ctx.notes.noted().page;
-            let ms = |d: Option<Duration>| d.map_or(-1, |d| d.as_millis() as i64);
-            println!(
-                "READY {round:6} {path:24} took {:>5} commit {:>5} dcl {:>5} ready {:>5} (from commit {:>5}) ready_held_by {:?} {}",
-                took.as_millis(),
-                ms(times.committed),
-                ms(times.dom_content_loaded),
-                ms(times.ready),
-                ms(times.ready) - ms(times.committed),
-                times.ready_held_by,
-                fetched
-                    .as_ref()
-                    .err()
-                    .map_or("ok".into(), ToString::to_string),
-            );
-            match (fetched, whole) {
-                (Ok(page), Some(whole)) => {
-                    let ready = times.ready.unwrap() - times.committed.unwrap();
-                    assert!(
-                        ready >= Duration::from_millis(*whole),
-                        "{path} ready before it was whole"
-                    );
-                    let (mut page, html) = body_text(page).await;
-                    assert!(!html.is_empty());
-                    // Fresh pages are parked for the second round.
-                    page.release.take().unwrap().finish(round == "fresh");
+    for (path, whole, shows) in fixtures {
+        let url = format!("{ORIGIN}{path}");
+        let ctx = context(&url, None, false, Vec::new());
+        let started = Instant::now();
+        let fetched = engine.fetch(&ctx).await;
+        let took = started.elapsed();
+        let times = ctx.notes.noted().page;
+        let ms = |d: Option<Duration>| d.map_or(-1, |d| d.as_millis() as i64);
+        println!(
+            "READY {path:24} took {:>5} commit {:>5} dcl {:>5} ready {:>5} (from commit {:>5}) ready_held_by {:?} {}",
+            took.as_millis(),
+            ms(times.committed),
+            ms(times.dom_content_loaded),
+            ms(times.ready),
+            ms(times.ready) - ms(times.committed),
+            times.ready_held_by,
+            fetched
+                .as_ref()
+                .err()
+                .map_or("ok".into(), ToString::to_string),
+        );
+        match (fetched, whole) {
+            (Ok(page), Some(whole)) => {
+                let ready = times.ready.unwrap() - times.committed.unwrap();
+                assert!(
+                    ready >= Duration::from_millis(*whole),
+                    "{path} ready before it was whole"
+                );
+                let (mut page, html) = body_text(page).await;
+                assert!(!html.is_empty());
+                if let Some(shows) = shows {
+                    assert!(html.contains(shows), "{path} delivered without `{shows}`");
                 }
-                (Err(err), None) => {
-                    assert!(err.to_string().contains("still incomplete"), "{err}");
-                }
-                (got, whole) => panic!("{path}: {:?} (whole at {whole:?})", got.err()),
+                page.release.take().unwrap().finish(true);
             }
+            (Err(err), None) => {
+                assert!(err.to_string().contains("still incomplete"), "{err}");
+            }
+            (got, whole) => panic!("{path}: {:?} (whole at {whole:?})", got.err()),
         }
     }
     // The probe is not seen by the page it watches.

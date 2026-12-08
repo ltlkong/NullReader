@@ -21,15 +21,15 @@ pub(crate) use self::written::Conditions;
 use crate::judge::compile::{
     DECLARED_LOADERS, DRAWN_CONTENT, HIDING_MARKUP, Lists, PATTERN_SIZE_LIMIT,
 };
-use crate::judge::judging::judgement::Replied;
-use crate::judge::reply::{check_address, sent_home};
+use crate::judge::judging::Replied;
+use crate::judge::judging::{check_address, sent_home};
 use crate::judge::seed::ProbeParams;
 use crate::judge::tree::{
     Args, Css, Functions, Item, NodeId, NodeKind, Packages, Scalar, Tree, Value, XPath, XPathReader,
 };
 
 /// A function a rule's expression may call, with the fewest and the most arguments it takes.
-const FUNCTIONS: [(&str, usize, usize); 26] = [
+const FUNCTIONS: [(&str, usize, usize); 27] = [
     ("css", 1, 1),
     ("list", 1, 1),
     ("matches", 2, 3),
@@ -50,6 +50,7 @@ const FUNCTIONS: [(&str, usize, usize); 26] = [
     ("loading-items", 3, 3),
     ("partly-loading-items", 3, 3),
     ("placeholder-rows", 2, 2),
+    ("copied-items", 2, 2),
     ("unshown-listed", 3, 3),
     ("undrawn-listed-ids", 2, 2),
     ("check-address", 2, 2),
@@ -111,7 +112,7 @@ pub(crate) struct PageSet {
     packages: Packages,
     selectors: HashMap<String, Box<dyn Css>>,
     /// The selector lists of `lists.yaml`, by id, as written: what `list(id)` finds.
-    lists: HashMap<&'static str, String>,
+    lists: HashMap<String, String>,
     patterns: HashMap<(String, String), Regex>,
     hidden: Box<dyn Css>,
     drawn: Box<dyn Css>,
@@ -128,6 +129,12 @@ impl std::fmt::Debug for PageSet {
             .field("patterns", &self.patterns.len())
             .finish_non_exhaustive()
     }
+}
+
+/// The pattern the named condition `source` writes as one string, as written; none when `source`
+/// is not one string.
+pub(crate) fn condition_text(source: &str) -> Result<Option<String>, String> {
+    written::literal(source)
 }
 
 /// `pattern` with `flags` as the `regex` crate compiles it: `\b` is an ASCII word boundary.
@@ -165,7 +172,7 @@ impl PageSet {
     /// `lists`: every selector list of the seed by its id, what `list(id)` reads.
     pub(crate) fn new(
         packages: Packages,
-        lists: HashMap<&'static str, String>,
+        lists: HashMap<String, String>,
         probe: &ProbeParams,
     ) -> Result<Self, String> {
         let css = |id: &str| match lists.get(id) {
@@ -275,6 +282,23 @@ impl PageSet {
             compiled,
             variables: named.variables,
         })
+    }
+
+    /// The pattern the named condition `source` writes as one string, compiled as `matches()`
+    /// compiles it with no flags: the one compiled pattern a rule's xpath reads by its name and its
+    /// fact names (`$<id>`); none when `source` is not one string.
+    pub(crate) fn condition_pattern(&mut self, source: &str) -> Result<Option<Regex>, String> {
+        let Some(text) = condition_text(source)? else {
+            return Ok(None);
+        };
+        let compiled = match self.patterns.entry((text, String::new())) {
+            Entry::Occupied(known) => known.get().clone(),
+            Entry::Vacant(new) => {
+                let compiled = pattern(&new.key().0, "")?;
+                new.insert(compiled).clone()
+            }
+        };
+        Ok(Some(compiled))
     }
 
     /// `html` parsed.
@@ -688,7 +712,8 @@ impl Measures<'_> {
             ),
             "loaders" => nodes(&self.loaders()?),
             "drawn" => nodes(&self.drawn(&nodes_of(0)?)?),
-            "unfilled-text" | "loading-items" | "partly-loading-items" | "placeholder-rows" => {
+            "unfilled-text" | "loading-items" | "partly-loading-items" | "placeholder-rows"
+            | "copied-items" => {
                 let (drawn, hidden) = self.items();
                 let hidden_itself = |n: NodeId| texts::holds(&hidden, n);
                 let items = items::ItemsOf {
@@ -703,7 +728,8 @@ impl Measures<'_> {
                     "partly-loading-items" => {
                         items.partly_loading_items(&roots, &nodes_of(1)?, &nodes_of(2)?)
                     }
-                    _ => items.placeholder_rows(&roots, &nodes_of(1)?),
+                    "placeholder-rows" => items.placeholder_rows(&roots, &nodes_of(1)?),
+                    _ => items.copied_items(&roots, &nodes_of(1)?),
                 })
             }
             "unshown-listed" => Value::Number(listed::unshown_listed(

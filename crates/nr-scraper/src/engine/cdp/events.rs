@@ -3,16 +3,16 @@
 use futures::StreamExt;
 
 use super::kind::kind_of;
+use super::navigate::net_kind;
 use crate::engine::live::{DocumentFailure, PageEvent, PageEvents};
+use crate::interfaces::NetError;
 use crate::judge::Ended;
-use crate::judge::RequestKind;
+use crate::judge::{Listing, RequestKind};
 
-/// A request failed because its connection or HTTP/2 stream was reset.
+/// A request failed because its connection or HTTP/2 stream was reset, as the browser's error
+/// says ([`net_kind`]).
 fn is_reset(error: &str) -> bool {
-    error.contains("CONNECTION_RESET")
-        || error.contains("CONNECTION_CLOSED")
-        || error.contains("EMPTY_RESPONSE")
-        || error.contains("HTTP2_PROTOCOL_ERROR")
+    net_kind(error) == Some(NetError::Reset)
 }
 
 fn page_event(event: cdp_pilot::PageEvent) -> PageEvent {
@@ -30,13 +30,22 @@ fn page_event(event: cdp_pilot::PageEvent) -> PageEvent {
             kind: kind.map_or(RequestKind::Other, kind_of),
             headers,
             document: Some(document),
-            named: false,
+            listing: Listing::Clear,
         },
         E::RequestRedirected {
             id,
             status,
             headers,
         } => PageEvent::RequestRedirected {
+            id,
+            status,
+            headers,
+        },
+        E::ReplyBegan {
+            id,
+            status,
+            headers,
+        } => PageEvent::ReplyBegan {
             id,
             status,
             headers,

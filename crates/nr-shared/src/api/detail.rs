@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{FailureView, PageView};
+use super::{FailureView, PageView, TaskView};
 use crate::model::{
-    CheckId, EngineClass, ExitPlace, Format, Means, NotMade, PageRequests, ProxyKind, RouteState,
-    ScraperKind, Selector, StepId, TaskEnd, TaskId, TaskStatus, TaskTypeSpec,
+    CheckId, Country, EngineClass, ExitPlace, Format, LoopRun, Means, NotMade, PageRequests,
+    ProxyKind, RouteState, ScraperKind, Selector, ServedFrom, StepId, TaskEnd, TaskId, TaskStatus,
+    TaskTypeSpec,
 };
 
 /// Everything known about a task.
@@ -41,6 +42,10 @@ pub struct TaskDetail {
     pub given_up: Vec<GivenUpStepView>,
     /// Steps offered to the scrapers that have not reported yet.
     pub in_progress: Vec<PendingStepView>,
+    /// The scraper kind of the step that won the task, for a finished success, as
+    /// [`TaskView::scraper`].
+    #[serde(rename = "kind", skip_serializing_if = "Option::is_none")]
+    pub scraper: Option<ScraperKind>,
     /// The task's results, one per requested format, with the producer that stored each.
     pub artifacts: Vec<ProducedArtifact>,
     /// A finished crawl's pages, in the order they ended, each with its artifacts.
@@ -49,12 +54,18 @@ pub struct TaskDetail {
     /// The formats asked for that the page could not be made into, each with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_made: Vec<NotMade>,
+    /// When its page came from the cache, as [`TaskView::served_from`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_from: Option<ServedFrom>,
     /// Why the task failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<FailureView>,
-    /// How the task came to end failed, as [`super::TaskView::ended`].
+    /// How the task came to end failed, as [`TaskView::ended`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<TaskEnd>,
+    /// A finished batch's pages, as [`TaskView::results`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<TaskView>,
 }
 
 /// The request as accepted: after the URL was normalized and the default formats applied.
@@ -68,14 +79,16 @@ pub struct RequestView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<uuid::Uuid>))]
     pub parent: Option<TaskId>,
-    /// The URL fetched (normalized).
-    pub url: String,
-    /// The URL as sent.
-    pub original_url: String,
+    /// The URL fetched (normalized); none for a parse, which has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The URL as sent; none for a parse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_url: Option<String>,
     /// The formats asked for.
     pub formats: Vec<Format>,
     /// The country the task runs in, its preferred exit market (ISO country code).
-    pub country: String,
+    pub country: Country,
     /// The browser actions, described (typed text is left out).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
@@ -144,7 +157,7 @@ pub struct ExitView {
     pub group: Option<String>,
     /// The exit market the operator set for the seed (ISO country code).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub market: Option<String>,
+    pub market: Option<Country>,
     /// Where the seed's last health check came out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub place: Option<ExitPlace>,
@@ -200,12 +213,23 @@ pub struct StepView {
     /// What became of the requests of the page the scraper ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requests: Option<PageRequests>,
+    /// How each `loop` of its actions went: the turns it ran whole, and why it ended before its
+    /// `times` when it did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loops: Vec<LoopRun>,
     /// What the detection rules made of the page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verdict: Option<VerdictView>,
     /// Why the step did not succeed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureView>,
+    /// What its scraper noted of it: a style sheet of its page left out, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// When it was served from the cache: the earlier task and step whose stored page it took,
+    /// and when that step fetched it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_from: Option<ServedFrom>,
     /// The parses of the document it stored, for the formats the scraper does not make itself.
     pub parsers: Vec<ParserCallView>,
 }
@@ -234,8 +258,13 @@ pub struct TimingsView {
     /// Until that document was parsed (its DOMContentLoaded).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dom_content_loaded_ms: Option<u64>,
-    /// Until the page was ready: at rest by the rules of a live page, or its time to become ready
-    /// up.
+    /// From the scraper claiming the step until its document came whole and was parsed: its
+    /// page's first DOMContentLoaded, or the end of the body of a reply taken as it was sent. What
+    /// the step is late by and its time to its document learned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_ms: Option<u64>,
+    /// Until the page's last document was first ready: at rest by the rules of a live page, or its
+    /// time to become ready up; what was done on it after (actions, the walk) is not in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready_ms: Option<u64>,
     /// The rule of a live page that held its readiness last.
@@ -258,7 +287,8 @@ pub struct StepExitView {
     /// The seed, as the plan recorded it.
     #[serde(flatten)]
     pub seed: ExitView,
-    /// A `rotating` seed's step goes out with a sticky session token of its own.
+    /// The step went out through one of a `rotating` seed's tokens on the site: an address the
+    /// site sees from the seed for as long as that token lives.
     pub sticky_session: bool,
 }
 
@@ -295,13 +325,11 @@ pub struct ParserCallView {
     /// The parser type, as it registered.
     pub parser: String,
     /// The parser instance that ran it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub instance: Option<String>,
+    pub instance: String,
     /// The formats it made.
     pub formats: Vec<Format>,
     /// From its parser's claim until its last output was stored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
+    pub duration_ms: u64,
     /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureView>,
@@ -369,9 +397,10 @@ pub struct ProducerView {
 }
 
 /// Where a detail was read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Source {
     /// The task's live data in Valkey.
     Live,
@@ -382,17 +411,15 @@ pub enum Source {
 impl Source {
     /// The source by the name the API writes.
     pub fn as_str(self) -> &'static str {
-        match self {
-            Source::Live => "live",
-            Source::Stored => "stored",
-        }
+        self.into()
     }
 }
 
 /// How a step's try ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Outcome {
     /// It delivered the page.
     Succeeded,
@@ -405,18 +432,15 @@ pub enum Outcome {
 impl Outcome {
     /// The outcome by the name the API writes.
     pub fn as_str(self) -> &'static str {
-        match self {
-            Outcome::Succeeded => "succeeded",
-            Outcome::Failed => "failed",
-            Outcome::Canceled => "canceled",
-        }
+        self.into()
     }
 }
 
 /// Where a step offered to the scrapers stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum PendingState {
     /// In its pool: no scraper has claimed it yet.
     Waiting,
@@ -431,19 +455,15 @@ pub enum PendingState {
 impl PendingState {
     /// The state by the name the API writes.
     pub fn as_str(self) -> &'static str {
-        match self {
-            PendingState::Waiting => "waiting",
-            PendingState::Claimed => "claimed",
-            PendingState::Reporting => "reporting",
-            PendingState::Unknown => "unknown",
-        }
+        self.into()
     }
 }
 
 /// Who stored an artifact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum ProducerKind {
     /// The scraper stored what it fetched or captured.
     Scraper,
@@ -454,10 +474,7 @@ pub enum ProducerKind {
 impl ProducerKind {
     /// The producer's kind by the name the API writes.
     pub fn as_str(self) -> &'static str {
-        match self {
-            ProducerKind::Scraper => "scraper",
-            ProducerKind::Parser => "parser",
-        }
+        self.into()
     }
 }
 

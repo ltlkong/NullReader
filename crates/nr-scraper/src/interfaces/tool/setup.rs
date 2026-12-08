@@ -35,3 +35,17 @@ pub trait PageSetup<P: NewPage>: Send + Sync + 'static {
     /// [`ScrapeError`] when the page cannot be set up at all, which fails the step.
     async fn set_up(&self, page: &mut P, ctx: &FetchContext) -> Result<(), ScrapeError>;
 }
+
+/// The standard heavy engine's own setup of a new page: nothing.
+pub(crate) struct NoSetup;
+
+#[async_trait]
+impl<P: NewPage> PageSetup<P> for NoSetup {
+    async fn set_up(&self, _: &mut P, _: &FetchContext) -> Result<(), ScrapeError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/interfaces/tool/setup.rs"]
+mod tests;

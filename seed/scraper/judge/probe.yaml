@@ -1,16 +1,21 @@
 # What the in-page probe of a live page counts (`shown_characters`, `content_characters`,
 # `loaders_brought_back`, `loaders_shown`, `new_content` in the rules). The parts of a page
 # it reads as lists.yaml writes them: the page's frame (`page-frame`) and a loader by its
-# markup (`declared-loaders`).
+# markup (`declared-loaders`); a loader by its name as conditions.yaml writes it
+# (`loader-names`).
 
 # Shown characters, and content characters, are counted to this.
 shown_counted: 200
 # A loader by name shows at most this many characters.
 loader_text_max: 50
-# A node whose text is put in place this many times is an animation, not new content.
+# A node whose text or children, or an image or a link whose address (what the Markdown writes
+# of it), is put in place this many times is an animation, not new content (a counter, a
+# slideshow, a picture refreshed; 2026-12-08: new content is what the Markdown writes).
 rewrites_animated: 3
 loaders:
-  # A loader by its name (tag, class, id, an svg's symbol): a JavaScript pattern, in any case.
-  named: 'skeleton|spinner|shimmer|loader|loading'
+  # A loader by its name (tag, class, id, an svg's symbol), in any case: conditions.yaml's
+  # loader-names, which a rule's `named` sign reads too (2026-12-08: logic fix). The probe takes
+  # it as a JavaScript pattern, and `loaders()` as the judge's.
+  named: $loader-names
   # What a loader by name is not, holds none of and is not in (CSS).
   controls: 'button, a[href], input:not([type=hidden]), select, textarea'

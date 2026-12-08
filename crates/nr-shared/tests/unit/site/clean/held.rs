@@ -8,7 +8,7 @@ use super::*;
 fn set(name: &str, providers: &str) -> NamedSet {
     NamedSet {
         name: name.into(),
-        docs: [(
+        files: [(
             UrlCleanSeed::DOCUMENTS[0].to_string(),
             format!(r#"{{"providers": {{{providers}}}}}"#),
         )]
@@ -39,7 +39,7 @@ async fn a_process_holds_the_rules_stored_and_takes_each_new_set() {
         .await
         .unwrap();
     let (cleaner, mut taker) = HeldCleaner::hold(store.clone()).await.unwrap();
-    assert_eq!(taker.kinds(), [UrlCleanSeed::NAME]);
+    assert!(taker.takes(UrlCleanSeed::NAME));
     let address = "https://example.com/a?utm_source=x&ref=1";
     assert_eq!(
         clean(&cleaner, address),

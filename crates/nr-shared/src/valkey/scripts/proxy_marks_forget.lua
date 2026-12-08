@@ -3,7 +3,8 @@
 -- mark's two hashes, in pairs, as `proxy_mark_doubling.lua`'s KEYS[1..2].
 -- cfg: the seed (`seed`) and the step's start (`started_at`, ms). A mark
 -- forgotten is published on `$HELD_MARKS`. Replies 0 when a mark was kept
--- so, else 1.
+-- so, else 1. What is kept is `proxy_pool::outlives_pass`'s rule, which the
+-- in-memory store calls.
 local cfg = cjson.decode(ARGV[1])
 local kept = 0
 for i = 1, #KEYS, 2 do

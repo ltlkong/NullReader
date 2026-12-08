@@ -22,7 +22,7 @@ pub(crate) fn router(state: AppState) -> Router {
     let internal = Router::new()
         .route(
             paths::INTERNAL_BLOB,
-            put(blobs::upload).get(blobs::download),
+            put(blobs::upload).get(blobs::download).head(blobs::present),
         )
         .route(paths::INTERNAL_SESSION, put(sessions::store))
         // Bodies are streamed straight to object storage; no size cap here.

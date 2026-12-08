@@ -51,19 +51,29 @@ async fn wreqs_own_proxy_errors() {
         "nothing listens"
     );
     let status = |line: &'static [u8]| vec![line];
+    // Only the proxy's own refusal of the destination is `ProxyConnect` (`tunnel_answer`).
     for (answer, kind) in [
         (
             &b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"[..],
             NetError::ProxyUnavailable,
         ),
         (
-            &b"HTTP/1.1 502 Bad Gateway\r\n\r\n"[..],
+            &b"HTTP/1.1 403 Forbidden\r\n\r\n"[..],
             NetError::ProxyConnect,
         ),
         (
-            &b"HTTP/1.1 503 Service Unavailable\r\n\r\n"[..],
+            &b"HTTP/1.1 302 Found\r\nLocation: http://blocked.test/\r\n\r\n"[..],
             NetError::ProxyConnect,
         ),
+        (
+            &b"HTTP/1.1 502 Bad Gateway\r\n\r\n"[..],
+            NetError::TunnelGaveUp,
+        ),
+        (
+            &b"HTTP/1.1 503 Service Unavailable\r\n\r\n"[..],
+            NetError::TunnelGaveUp,
+        ),
+        (&b"HTTP/1.1 404 Not Found\r\n\r\n"[..], NetError::Connect),
     ] {
         let port = proxy(status(answer)).await;
         assert_eq!(
@@ -74,7 +84,7 @@ async fn wreqs_own_proxy_errors() {
         );
     }
     // SOCKS5: no authentication, then "connection refused" (5) or "host unreachable" (4) for the
-    // destination.
+    // destination: the proxy did not reach it.
     for code in [
         b"\x05\x05\x00\x01\0\0\0\0\0\0",
         b"\x05\x04\x00\x01\0\0\0\0\0\0",
@@ -82,9 +92,15 @@ async fn wreqs_own_proxy_errors() {
         let port = proxy(vec![b"\x05\x00", code]).await;
         assert_eq!(
             through(&format!("socks5h://127.0.0.1:{port}")).await,
-            NetError::ProxyConnect
+            NetError::Connect
         );
     }
+    // SOCKS5: "connection not allowed by ruleset" (2), the proxy's own refusal.
+    let port = proxy(vec![b"\x05\x00", b"\x05\x02\x00\x01\0\0\0\0\0\0"]).await;
+    assert_eq!(
+        through(&format!("socks5h://127.0.0.1:{port}")).await,
+        NetError::ProxyConnect
+    );
     // SOCKS5 refusing every authentication method offered.
     let port = proxy(vec![b"\x05\xff"]).await;
     assert_eq!(

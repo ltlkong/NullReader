@@ -1,33 +1,54 @@
 # Which of a live page's requests are its activity: what it still loads (counted by nr_scraper::judge's
 # `Activity` as the engine that runs the page tells it each request; `own_data_refused` in the
 # rules), and the bounds of when the page is ready (`ready`, the statement nr_scraper::judge's `ready`
-# makes). Counted: its scripts and its data requests (XHR, fetch). Not counted: one with no host (a `blob:` or `data:` address: no network),
+# makes). Counted: its scripts, its style sheets and its data requests (XHR, fetch). Not counted: one with no host (a `blob:` or `data:` address: no network),
 # prefetches, data requests for an image (what a request is for, prefetches and images among
 # them, is nr_scraper::judge's `RequestKind`), a script the document already got, a heartbeat,
-# and the data requests of a place whose requests ended
+# a stream and a player's media once their first bytes came (`streams`, `media`),
+# and the requests of a place whose scripts, style sheets and data requests ended
 # `no_content_strikes` readings running with no new content after them, none of them on its
 # way at each (until one brings some), for the page's own site as for others: from then on
-# those on their way too. Every reading of the page strikes or forgives each place whose
+# those on their way too, scripts, style sheets and data requests alike (owner, 2026-12-08: a
+# page's content was in place seconds before the scripts and data requests no list names
+# stopped). A place is a request's host and path on the page's own site, its host on another
+# site (owner, 2026-12-08: a tracker that asks a new random path each time is one place); the
+# heartbeat reads the same places. Every reading of the page strikes or forgives each place whose
 # requests ended since, whatever else is on its way, by its new content, a renderer's page as a
 # browser's (each change of a renderer's DOM is a reading, and an end of its activity has it
 # read at its next idle moment; a change that brings no content forgives none). In a renderer, a script
 # that came is still on its way while an element of the page's for it has not run it (fired
-# `load` or `error`), as a request sent when it came. A page's own site is its registrable
-# domain (the public suffix list's).
+# `load` or `error`), as a request sent when it came: its run is its end, to its place too. A
+# style sheet is counted until it comes,
+# on a browser as on a renderer: a page's script that adds one may draw only once it came
+# (owner, 2026-12-07). A page's own site is the judge's one recognition of it, the request
+# policy's too (2026-12-08): its registrable domain (the public suffix list's), a sister
+# site by brand and the shared hosting domains (interception.yaml).
 
 # The same place asked `beats` times, every gap at least `least_gap_ms` and the longest gap
-# less than `jitter` of itself longer than the shortest: a keep-alive or a poll.
+# less than `jitter` of itself longer than the shortest: a keep-alive or a poll. An act of the
+# request's own (a click, a key, a screen of its scroll) starts the judgement of every place
+# anew: what the page asks after it is that act's, not a beat of its timer, and what a place's
+# requests brought before it says nothing of what they bring after. Each act starts every
+# place's beats and its `no_content_strikes` strikes anew (owner, 2026-12-06).
 heartbeat:
   beats: 3
   least_gap_ms: 250
   jitter: 0.25
+# The strikes of a place (above) are the DOM's too: a renderer's DOM that changed
+# `no_content_strikes` readings running with no new content changes as animation, not growth,
+# and holds the page no more until a change brings new content (owner, 2026-12-08: YouTube's
+# player moved its progress bar every 57 ms with nothing new; tesla's page was held 14.5 s past
+# its last request to its bound). A reading that finds the DOM unchanged neither strikes nor
+# forgives it; an act of the request's own and a new document start its strikes anew.
 no_content_strikes: 3
 # A data request asks for a list's next part when it goes where the page was served data
 # already (method, origin and path) and carries a value of at least this many characters (a
 # cursor; a count, a flag or a language is shorter) that none of those requests carried and
-# one of their replies gave. A renderer that lays nothing out has every list's end in view, so
-# each part would ask for the next and the page would never rest: such a request is held
-# unanswered, and the page is taken with its lists' first parts.
+# one of their replies gave. Each act of the request's own actions (a click, a key, a screen
+# of its scroll) takes the page's lists one part further: a next part whose cursor came of a
+# request sent before the act in force is sent; one whose cursor came during it (the page
+# asking on by itself, as a renderer that lays nothing out does with every list's end in view)
+# is held until the next act begins. With no act the page is taken with its lists' first parts.
 list_cursor_characters: 8
 # The values a request carries are its address's, and those its body (JSON, at any depth, else
 # a form) carries under these names alone: one address answers a page's every GraphQL
@@ -45,6 +66,31 @@ refused: [401, 403, [429, 499]]
 prefetch:
   says: { sec-purpose: prefetch, purpose: prefetch }
   carries: [next-router-prefetch]
+# A stream is told by its reply, never by what it asked for: a data request answered `2xx` with
+# one of these types (its Content-Type's type and subtype, in lower case). It is the page's
+# activity until its reply's first bytes come after its head (its first event: the page is read
+# again for what that brings), and a live channel from then, for as long as the page lives: none
+# of the requests on the page's way, of its own data on its way or of its place's, no ask of its
+# place's heartbeat, its end no work. A request whose Accept names text/event-stream answered
+# with JSON is a data request as any other. A stream that sends nothing is held as a data
+# request that never answers. Both engines tell its reply's head and first bytes as the page's
+# events: a browser from its network events, the light relay as it reads the reply from the
+# site (the relay hands the renderer each reply whole, so a renderer's page never gets a
+# stream's events). A browser's EventSource is a data request. Later events are live updates,
+# never waited for (owner, 2026-12-08: bloomberg's market stream, open from 0.6 s and never
+# ended, held its page, done by 4.6 s, to its 20 s bound on both engines, as its own data on
+# its way while loaders showed).
+streams: [text/event-stream]
+# A player's media is told by its reply too: a data request answered `2xx` with one of these
+# types (each as `streams` writes it; `type/*` names each of its subtypes): video and audio,
+# their segments among them (video/mp2t, video/iso.segment, audio/mp4), and HLS and DASH
+# manifests. It is the page's activity until its reply's first bytes come, and none of it
+# from then, as a stream is: its bytes are no content of the page's, its end no work
+# (2026-12-08: logic fix; a player's segments on a shared hosting domain, the page's own site,
+# each went to a new place of host and path, never struck, and held the page). What its
+# reply's type does not tell (a segment answered application/octet-stream) is held as a data
+# request: its player's manifest is interception.yaml's `hls-manifests` item.
+media: [video/*, audio/*, application/vnd.apple.mpegurl, application/x-mpegurl, application/dash+xml]
 # When a live page is ready (nr_scraper::judge's `ready`, where the whole statement is). A request of its
 # activity holds it while younger than the time its document took to come (`document_ms`: the
 # page's requests go the same way), at least `quiet_ms` and at most `request_given_most_ms`;
@@ -62,10 +108,19 @@ prefetch:
 # clearing by itself, a solver unit, the walk); one still loading then fails its step. That and
 # the step's deadline are the only bounds. The values below leave room for a
 # slow exit's document (around 5.1 s) and for a challenge or walk inside
-# `most_ms`, while a short busy spell is not treated as work.
+# `most_ms`, while a short busy spell is not treated as work. Within them, a check the page
+# shows (a page judged `challenged`) has `check_ms` from when it was first found to pass, and
+# at most `check_more_ms` more while an anti-bot vendor's request is on its way (its script
+# still works): the page found showing it again on the documents it goes to keeps that time.
+# Past it the step ends challenged, a unit acting on it stopped, but one that asks an outside
+# service, which has the step's deadline (2026-12-07: the previous
+# project's 8 s and 8 s more; a check that did not pass in a round of its vendor's sensors
+# seldom passes later, and its route's time is better given to another).
 ready:
   quiet_ms: 2000
   request_given_most_ms: 6000
   after_work_ms: 100
   content_characters: 100
   most_ms: 20000
+  check_ms: 8000
+  check_more_ms: 8000

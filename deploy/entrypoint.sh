@@ -2,7 +2,7 @@
 # The image's entry (run by tini): `entrypoint.sh <role>`.
 #
 #   gateway | planner | worker | parser | scraper-wreq | scraper-chrome
-#   scraper-wreqlightpanda
+#   scraper-wreqlightpanda | scraper-wreqmoli
 #                   one service, started in place of this script (it is
 #                   `nr-<role>` run on the config below)
 #   relay-ca        makes the relay CA, once, and exits
@@ -66,14 +66,36 @@ else
   fi
 fi
 
+# This container's address on the renderers' network: the one of its
+# addresses that `alias`, its name on that network alone (compose.yml),
+# resolves to (several when it is scaled, one of them its own).
+render_address() { # alias
+  local own ip
+  own=$(awk -v h="$HOSTNAME" '$2 == h { print $1 }' /etc/hosts)
+  for ip in $(getent ahostsv4 "$1" | awk '{ print $1 }' | sort -u); do
+    if grep -qxF "$ip" <<<"$own"; then
+      echo "$ip"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # The renderer connects back to this container's relay. The standard
-# configuration uses the container's address. With a mounted configuration,
-# an explicit override is applied to a copy so the mount can stay read-only.
+# configuration uses the container's address on the renderers' network. With
+# a mounted configuration, an explicit override is applied to a copy so the
+# mount can stay read-only.
 case "$ROLE" in
-  scraper-wreqlightpanda)
+  scraper-wreqlightpanda | scraper-wreqmoli)
     if [ -z "${NR_CONFIG:-}" ] || [ -n "${NR_RELAY_HOST:-}" ]; then
       relay_host=${NR_RELAY_HOST:-auto}
-      if [ "$relay_host" = auto ]; then relay_host=$HOSTNAME; fi
+      if [ "$relay_host" = auto ]; then
+        alias=relay-${ROLE#scraper-}
+        if ! relay_host=$(render_address "$alias"); then
+          log "no address of this container on the renderers' network: $alias does not resolve to one (compose.yml gives it on \`render\`)"
+          exit 1
+        fi
+      fi
       if [ "$CONFIG" != "$RUN/config.yaml" ]; then
         cp "$CONFIG" "$RUN/config.yaml"
         CONFIG=$RUN/config.yaml
@@ -163,6 +185,10 @@ case "$ROLE" in
   scraper-wreqlightpanda)
     wait_worker
     wait_renderer lightpanda
+    ;;
+  scraper-wreqmoli)
+    wait_worker
+    wait_renderer moli
     ;;
   scraper-chrome)
     wait_worker

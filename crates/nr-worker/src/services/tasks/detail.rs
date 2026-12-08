@@ -1,17 +1,16 @@
 //! Everything known about a task, for its detail view.
 
 use nr_shared::api::Source;
-use nr_shared::bus::BusError;
+use nr_shared::http::ApiError;
 use nr_shared::model::{
     GivenUpStep, ParseRecord, Plan, StepId, StepRecord, TaskId, TaskResult, TaskSpec, TaskStatus,
 };
 use nr_shared::pool::ItemState;
-use nr_shared::records::{Stored, StoredTask, state};
+use nr_shared::records::state::{self, Read};
+use nr_shared::records::{Stored, StoredTask};
 use nr_shared::tasks::TaskSnapshot;
 
 use super::TaskService;
-use crate::records;
-use nr_shared::http::ApiError;
 
 /// A task as one record, whichever store it was read from.
 #[derive(Debug, Clone)]
@@ -82,7 +81,7 @@ impl TaskRecord {
     pub(crate) fn stored(row: StoredTask) -> Self {
         let (status, result) = match row.state {
             Stored::Todo => (state::status(None, None), None),
-            Stored::Finished(result) => (TaskStatus::from(result.status()), Some(*result)),
+            Stored::Finished(result) => (state::status(Some(result.status()), None), Some(*result)),
         };
         Self {
             source: Source::Stored,
@@ -100,37 +99,26 @@ impl TaskRecord {
 }
 
 impl TaskService {
-    /// The task's record, or `None` if there is no such task.
+    /// The task's record, read where the one rule says ([`state::read`]), or `None` if there is no
+    /// such task.
     pub(crate) async fn detail(&self, id: TaskId) -> Result<Option<TaskRecord>, ApiError> {
-        let live = match self.tasks.snapshot(id).await {
-            Ok(Some(snapshot)) => {
-                if snapshot.result.is_some()
-                    && let Some(row) = records::find_detail(&self.db, id).await?
-                    && matches!(row.state, Stored::Finished(_))
-                {
-                    return Ok(Some(TaskRecord::stored(row)));
-                }
+        let open = |snapshot: &TaskSnapshot| snapshot.result.is_none();
+        let finished = |row: &StoredTask| matches!(row.state, Stored::Finished(_));
+        let read = state::read(
+            self.tasks.snapshot(id).await,
+            open,
+            || nr_shared::records::find_detail(&self.db, id),
+            finished,
+        )
+        .await?;
+        match read {
+            Some(Read::Live(snapshot)) => {
                 let in_pool = self.tasks.in_pool(id, &snapshot).await;
-                return TaskRecord::live(snapshot, in_pool).map(Some);
+                TaskRecord::live(snapshot, in_pool).map(Some)
             }
-            Ok(None) => Ok(()),
-            Err(err) => Err(err),
-        };
-        stored(records::find_detail(&self.db, id).await?, live)
-    }
-}
-
-/// The record of a task Valkey holds no live data of (`Ok`), or could not be read for (`Err`).
-fn stored(
-    row: Option<StoredTask>,
-    live: Result<(), BusError>,
-) -> Result<Option<TaskRecord>, ApiError> {
-    match (row, live) {
-        (Some(row), _) if matches!(row.state, Stored::Finished(_)) => {
-            Ok(Some(TaskRecord::stored(row)))
+            Some(Read::Stored(row)) => Ok(Some(TaskRecord::stored(row))),
+            None => Ok(None),
         }
-        (_, Err(err)) => Err(err.into()),
-        (row, Ok(())) => Ok(row.map(TaskRecord::stored)),
     }
 }
 

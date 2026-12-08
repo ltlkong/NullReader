@@ -10,6 +10,8 @@ use adblock::request::Request;
 use adblock::url_parser::{ResolvesDomain, set_domain_resolver};
 use nr_shared::site::{is_public_suffix, site};
 
+use crate::judge::requests::RequestKind;
+
 /// The package's work on one list, `compile`.
 pub(crate) fn alone<T>(compile: impl FnOnce() -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(compile)).map_err(|panic| {
@@ -74,6 +76,26 @@ pub(crate) struct Asked<'a> {
     pub third_party: bool,
 }
 
+/// A request of `kind` (of the main frame: `main_frame`) as the lists name its type, and the mask of
+/// the rules that may block it: the one place a request's kind is told the lists' way.
+pub(super) fn listed(kind: RequestKind, main_frame: bool) -> (&'static str, NetworkFilterMask) {
+    match kind {
+        RequestKind::Document if main_frame => ("main_frame", NetworkFilterMask::FROM_DOCUMENT),
+        RequestKind::Document => ("sub_frame", NetworkFilterMask::FROM_SUBDOCUMENT),
+        RequestKind::Script => ("script", NetworkFilterMask::FROM_SCRIPT),
+        RequestKind::Style => ("stylesheet", NetworkFilterMask::FROM_STYLESHEET),
+        RequestKind::Image => ("image", NetworkFilterMask::FROM_IMAGE),
+        RequestKind::Media | RequestKind::TextTrack => ("media", NetworkFilterMask::FROM_MEDIA),
+        RequestKind::Font => ("font", NetworkFilterMask::FROM_FONT),
+        RequestKind::Data => ("xhr", NetworkFilterMask::FROM_XMLHTTPREQUEST),
+        RequestKind::Ping => ("ping", NetworkFilterMask::FROM_PING),
+        RequestKind::Manifest
+        | RequestKind::Prefetch
+        | RequestKind::Socket
+        | RequestKind::Other => ("other", NetworkFilterMask::FROM_OTHER),
+    }
+}
+
 impl Rules {
     /// No rule: matches nothing.
     pub(super) fn empty() -> Self {
@@ -103,21 +125,9 @@ impl Rules {
         self
     }
 
-    /// Whether a rule may block a request of `kind`.
-    pub(super) fn may_block(&self, kind: &str) -> bool {
-        let of_kind = match kind {
-            "main_frame" => NetworkFilterMask::FROM_DOCUMENT,
-            "sub_frame" => NetworkFilterMask::FROM_SUBDOCUMENT,
-            "script" => NetworkFilterMask::FROM_SCRIPT,
-            "stylesheet" => NetworkFilterMask::FROM_STYLESHEET,
-            "image" => NetworkFilterMask::FROM_IMAGE,
-            "media" => NetworkFilterMask::FROM_MEDIA,
-            "font" => NetworkFilterMask::FROM_FONT,
-            "xhr" => NetworkFilterMask::FROM_XMLHTTPREQUEST,
-            "ping" => NetworkFilterMask::FROM_PING,
-            _ => NetworkFilterMask::FROM_OTHER,
-        };
-        self.types.intersects(of_kind)
+    /// Whether a rule may block a request of `kind` (of the main frame: `main_frame`).
+    pub(super) fn may_block(&self, kind: RequestKind, main_frame: bool) -> bool {
+        self.types.intersects(listed(kind, main_frame).1)
     }
 
     /// Whether a rule blocks the request, the rules' exceptions honoured.

@@ -14,7 +14,8 @@ use serde::Deserialize;
 use tokio::time::Instant;
 
 use super::Page;
-use super::session::{FrameSession, Session};
+use super::frame_session::{FrameSession, target_of};
+use super::session::Session;
 use super::world::{self, World};
 use crate::browser::Browser;
 use crate::error::{Error, Result, chain};
@@ -86,7 +87,7 @@ impl CrossSite for Browser {
     }
 
     async fn attach(&self, frame: &FrameId) -> Result<FrameSession> {
-        FrameSession::attach(self, frame).await
+        FrameSession::attach(self, target_of(frame)).await
     }
 
     async fn detach(&self, session: FrameSession) {

@@ -3,15 +3,14 @@
 use std::sync::Arc;
 
 use nr_shared::model::{CrawlSpec, Format, MapSpec, Reach, SitemapUse, TaskSpec};
-use nr_shared::time::Clock;
 use nr_testing::site::PassThrough;
 use serde::Serialize;
 
 use crate::services::addresses::Writing;
-use crate::services::child_files::sample::MemoryFiles;
-use crate::services::crawl::Patterns;
-use crate::services::parent::sample::{SCRAPE_MS, T0};
+use crate::services::parent::files::sample::MemoryFiles;
+use crate::services::parent::sample::{T0, making};
 use crate::services::site_walk::SiteWalkService;
+use crate::services::site_walk::crawl::Patterns;
 use crate::services::site_walk::running::Rules;
 
 /// The format the site walk's tests read a page's links by.
@@ -26,15 +25,7 @@ pub(crate) static SITEMAP_HELD: Format = SITEMAP;
 
 /// The site walk over `files`, writing every address as it is.
 pub(crate) fn site_walk_service(files: Arc<MemoryFiles>) -> SiteWalkService {
-    SiteWalkService::new(
-        files,
-        Arc::new(PassThrough),
-        false,
-        LINKS,
-        SITEMAP,
-        SCRAPE_MS,
-        Clock::simulated(T0),
-    )
+    SiteWalkService::new(files, making(), LINKS, SITEMAP)
 }
 
 /// A crawl's own fields: `limit` pages, `max_depth` links, its sitemaps read as `sitemap`, the

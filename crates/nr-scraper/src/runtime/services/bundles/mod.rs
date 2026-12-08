@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use moka::future::Cache;
-use nr_shared::clients::{ClientError, WorkerClient};
+use nr_shared::api::client::ClientError;
 use nr_shared::error::chain;
 use nr_shared::held::weigh;
 use nr_shared::model::{Failure, FailureReason, ScraperKind, SessionRef, WaitedOn};
-use nr_shared::storage_key;
+use nr_shared::storage::{self, WorkerClient};
 
 use crate::interfaces::bundle::SessionBundle;
 
@@ -141,7 +141,7 @@ pub(crate) async fn store(
         .map_err(|e| chain(&e).to_string())?;
     let stored = worker
         .put_session(
-            &storage_key::session(created_at_ms),
+            &storage::key::session(created_at_ms),
             keep_ms,
             Bytes::from(packed),
         )

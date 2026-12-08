@@ -6,7 +6,7 @@ use nr_shared::machine::Machine;
 
 use crate::config::Config;
 use crate::routes;
-use crate::services::forward::{self, Upstream};
+use crate::services::{self, Upstream};
 
 /// The services the routes forward to.
 #[derive(Debug, Clone)]
@@ -23,7 +23,7 @@ pub(crate) struct AppState {
 /// When the HTTP client cannot be built, the listener cannot be bound or serving fails.
 pub async fn run(cfg: Config, machine: Machine) -> anyhow::Result<()> {
     let shutdown = shutdown_token();
-    let http = forward::client().context("cannot build the gateway's HTTP client")?;
+    let http = services::client().context("cannot build the gateway's HTTP client")?;
     let state = AppState {
         planner: Upstream::new(
             "planner",
@@ -39,12 +39,14 @@ pub async fn run(cfg: Config, machine: Machine) -> anyhow::Result<()> {
         worker = %cfg.infra.worker_url,
         forward_timeout_ms = cfg.forward_timeout.as_millis() as u64,
         in_flight = cfg.in_flight,
+        uploads_in_flight = cfg.uploads_in_flight,
         "gateway ready"
     );
     let listener = nr_shared::http::bind(cfg.addr).await?;
     let app = routes::router(
         state,
         cfg.in_flight,
+        cfg.uploads_in_flight,
         cfg.mcp_allowed_hosts,
         shutdown.clone(),
     );

@@ -1,13 +1,9 @@
 //! The page facts a rule may test.
 
-mod own;
-
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub(crate) use self::own::cookie_names;
-pub use self::own::{OWN_REQUESTS, OwnRequest};
 use crate::judge::ready::Runs;
 
 /// The head of the body that `source` holds, as read (UTF-8).
@@ -30,8 +26,21 @@ pub enum FactKind {
     List,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Fact {
     /// Characters of shown text in the body (UTF-16 units, as written), the white space around each
     /// text left out.
@@ -120,47 +129,6 @@ pub enum Fact {
 }
 
 impl Fact {
-    pub const ALL: [Fact; 38] = [
-        Fact::ShownText,
-        Fact::MainShownText,
-        Fact::UnframedShownText,
-        Fact::ParkedText,
-        Fact::MainHiddenText,
-        Fact::MainDrawn,
-        Fact::ListedUnshown,
-        Fact::ListedShown,
-        Fact::Scripts,
-        Fact::Drawn,
-        Fact::Fields,
-        Fact::ProseParagraphs,
-        Fact::Forms,
-        Fact::MostDataKeys,
-        Fact::HasH1,
-        Fact::DeclaresProduct,
-        Fact::DeclaresItemList,
-        Fact::DataListsIds,
-        Fact::Source,
-        Fact::Title,
-        Fact::Text,
-        Fact::FirstText,
-        Fact::FirstTexts,
-        Fact::Texts,
-        Fact::Headings,
-        Fact::TopHeadings,
-        Fact::ErrorHeadings,
-        Fact::Ids,
-        Fact::ShownNames,
-        Fact::FormActions,
-        Fact::FrameSrcs,
-        Fact::ScriptSrcs,
-        Fact::InlineScripts,
-        Fact::MetaRefreshes,
-        Fact::Noscripts,
-        Fact::OwnDataRefused,
-        Fact::LoadersBroughtBack,
-        Fact::FrameUrls,
-    ];
-
     pub fn kind(self) -> FactKind {
         match self {
             Fact::ShownText
@@ -201,46 +169,7 @@ impl Fact {
     }
 
     pub fn as_str(self) -> &'static str {
-        match self {
-            Fact::ShownText => "shown_text",
-            Fact::MainShownText => "main_shown_text",
-            Fact::UnframedShownText => "unframed_shown_text",
-            Fact::ParkedText => "parked_text",
-            Fact::MainHiddenText => "main_hidden_text",
-            Fact::MainDrawn => "main_drawn",
-            Fact::ListedUnshown => "listed_unshown",
-            Fact::ListedShown => "listed_shown",
-            Fact::Scripts => "scripts",
-            Fact::Drawn => "drawn",
-            Fact::Fields => "fields",
-            Fact::ProseParagraphs => "prose_paragraphs",
-            Fact::Forms => "forms",
-            Fact::MostDataKeys => "most_data_keys",
-            Fact::HasH1 => "has_h1",
-            Fact::DeclaresProduct => "declares_product",
-            Fact::DeclaresItemList => "declares_item_list",
-            Fact::DataListsIds => "data_lists_ids",
-            Fact::Source => "source",
-            Fact::Title => "title",
-            Fact::Text => "text",
-            Fact::FirstText => "first_text",
-            Fact::FirstTexts => "first_texts",
-            Fact::Texts => "texts",
-            Fact::Headings => "headings",
-            Fact::TopHeadings => "top_headings",
-            Fact::ErrorHeadings => "error_headings",
-            Fact::Ids => "ids",
-            Fact::ShownNames => "shown_names",
-            Fact::FormActions => "form_actions",
-            Fact::FrameSrcs => "frame_srcs",
-            Fact::ScriptSrcs => "script_srcs",
-            Fact::InlineScripts => "inline_scripts",
-            Fact::MetaRefreshes => "meta_refreshes",
-            Fact::Noscripts => "noscripts",
-            Fact::OwnDataRefused => "own_data_refused",
-            Fact::LoadersBroughtBack => "loaders_brought_back",
-            Fact::FrameUrls => "frame_urls",
-        }
+        self.into()
     }
 
     /// Measured of a live page ([`Measurements`]), not read from its document.
@@ -274,20 +203,19 @@ pub struct Measurements {
     pub navigating: bool,
     /// The requests of its activity on their way.
     pub requests_open: u64,
-    /// Of those open, the scripts of the document's own host.
-    pub own_scripts_open: u64,
     /// Of those open, the data requests to the page's own site.
     pub own_data_open: u64,
     /// How long ago the newest request of its activity open was sent, ms; `None`: none is open.
     pub newest_request_ms: Option<u64>,
     /// Its own data requests the site refused and has not served since.
     pub own_data_refused: u64,
-    /// A list's next parts held on the document.
+    /// A list's next parts held now on the document.
     pub parts_held: u64,
     /// How long ago a request of its activity last ended on the document, ms.
     pub since_activity_ended_ms: Option<u64>,
     /// The probe, answering on the document, has not read the page since a request of its activity
-    /// last ended, or since the walk brought the loaders in its view back.
+    /// last ended, since an act of the request's own, or since the walk brought the loaders in its
+    /// view back.
     pub unread: Option<bool>,
     /// What the probe read of the page at its last reading; `None`: it was not read yet.
     pub reading: Option<Probed>,
@@ -345,7 +273,8 @@ pub struct Probed {
     pub busy_ms: u64,
     /// How long ago its main thread last worked, ms; `None`: it has not worked yet.
     pub since_work_ms: Option<u64>,
-    /// Pieces of content this reading found that the one before did not.
+    /// Pieces of content this reading found that the one before did not: what the page's Markdown
+    /// writes (its texts, its images' addresses and alternative texts, its links' addresses).
     pub new_content: u64,
     /// Characters of text the page shows, counted up to the probe's bound (`probe.yaml`'s
     /// `shown_counted`).
@@ -355,7 +284,9 @@ pub struct Probed {
     pub content_characters: u64,
     /// Its loaders, as its tool can tell them.
     pub loaders: Loaders,
-    /// Its DOM changed between the probe's last two readings.
+    /// Its DOM changed between the probe's last two readings, and still grows: fewer than
+    /// `no_content_strikes` readings running found it changed with no new content (past them its
+    /// changes are animation; [`crate::judge::Activity::dom_grows`]).
     pub dom_growing: Option<bool>,
 }
 

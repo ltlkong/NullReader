@@ -20,7 +20,8 @@ use crate::engine::requests::{PagePolicy, RequestPolicy};
 use crate::engine::{MemoryBodies, ResourceStore};
 use crate::interfaces::bundle::SessionState;
 use crate::interfaces::tool::{HttpRequest, HttpResponse, HttpSession, Requester};
-use crate::interfaces::{NetError, ScrapeError};
+use crate::interfaces::{NetError, ScrapeError, Traffic};
+use crate::net::accept::BrowserAddress;
 use nr_shared::resources::{ResourceHeadStore, entry_key};
 use nr_shared::time::Clock;
 use nr_testing::resources::MemoryResourceHeadStore;
@@ -37,6 +38,23 @@ enum Reply {
     Failed(NetError, &'static str),
     /// No reply ever comes.
     Never,
+    /// A `200` whose head and first chunks come, its body's rest never.
+    Opening(Vec<&'static str>),
+    /// A `200` of `text/event-stream` whose head and first events come, and no end.
+    Stream(Vec<&'static str>),
+}
+
+/// A `200` with `headers` whose head and first `chunks` come, its body's rest never.
+fn opening(url: String, headers: HeaderMap, chunks: Vec<&'static str>) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        headers,
+        final_url: url,
+        headers_at: Instant::now(),
+        body: futures::stream::iter(chunks.into_iter().map(|c| Ok(Bytes::from(c))))
+            .chain(futures::stream::pending())
+            .boxed(),
+    }
 }
 
 fn text(body: &'static str) -> Reply {
@@ -82,6 +100,12 @@ impl HttpSession for Session {
         };
         match reply {
             Reply::Never => futures::future::pending().await,
+            Reply::Opening(chunks) => Ok(opening(req.url, HeaderMap::new(), chunks)),
+            Reply::Stream(events) => {
+                let mut headers = HeaderMap::new();
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                Ok(opening(req.url, headers, events))
+            }
             Reply::Failed(kind, message) => Err(ScrapeError::network(kind, message)),
             Reply::Err => Err(ScrapeError::network(
                 NetError::ProxyConnect,
@@ -113,13 +137,22 @@ impl HttpSession for Session {
 struct Fixture {
     relay: Relay,
     ca_cert: String,
+    /// The step's traffic: unbounded unless a test gives it a limit.
+    traffic: Traffic,
 }
 
 fn fixture() -> Fixture {
     let (ca_cert, ca_key) = test_ca();
     Fixture {
-        relay: Relay::new(IpAddr::V4(Ipv4Addr::LOCALHOST), &ca_cert, &ca_key).unwrap(),
+        relay: Relay::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &ca_cert,
+            &ca_key,
+            BrowserAddress::default(),
+        )
+        .unwrap(),
         ca_cert,
+        traffic: Traffic::default(),
     }
 }
 
@@ -171,7 +204,8 @@ impl Fixture {
         doc: Document,
         judge: &crate::judge::Judge,
     ) -> Opened {
-        self.open_with(session, doc, judge, None, "c").await
+        self.open_with(session, doc, judge, crate::engine::equipped::store(), "c")
+            .await
     }
 
     /// A relay for a render in `context`, asking and offering to `store`.
@@ -180,16 +214,10 @@ impl Fixture {
         session: &Session,
         doc: Document,
         judge: &crate::judge::Judge,
-        store: Option<Arc<ResourceStore>>,
+        store: Arc<ResourceStore>,
         context: &str,
     ) -> Opened {
-        let policy = Arc::new(PagePolicy::relay(
-            judge,
-            doc.url.as_str(),
-            &[],
-            false,
-            store,
-        ));
+        let policy = Arc::new(PagePolicy::relay(judge, doc.url.as_str(), store));
         let landed = crate::engine::live::DocumentResponse {
             status: doc.status.as_u16(),
             headers: doc.headers.clone(),
@@ -204,6 +232,7 @@ impl Fixture {
                 doc,
                 landed,
                 policy.clone(),
+                self.traffic.clone(),
             )
             .await
             .unwrap();
@@ -252,7 +281,8 @@ async fn plain_http_request_is_relayed_with_the_sessions_headers() {
     assert_eq!(resp.status(), 201);
     assert_eq!(resp.headers()[CONTENT_TYPE], "application/json");
     assert!(resp.headers().get(CONTENT_ENCODING).is_none());
-    assert!(resp.headers().get(SET_COOKIE).is_none());
+    // Its cookies go to the page too, as a browser's replies set them.
+    assert_eq!(resp.headers()[SET_COOKIE], "n=1");
     assert_eq!(resp.text().await.unwrap(), "{\"ok\":true}");
 
     let sent = session.sent();
@@ -279,6 +309,59 @@ async fn plain_http_request_is_relayed_with_the_sessions_headers() {
         out.cookies,
         vec![("sid".into(), "stale".into()), ("js".into(), "1".into())]
     );
+}
+
+/// An upload is read no further than the step's traffic left: one past it is answered `502` and
+/// never sent; one within it is.
+#[tokio::test]
+async fn an_upload_past_the_steps_traffic_left_is_refused_unsent() {
+    let session = Session::default().reply("http://a.test/api", text("ok"));
+    let mut f = fixture();
+    f.traffic = Traffic::new(10);
+    f.traffic.cross(4);
+    let relay = f.open(&session, document(DOC, "doc")).await;
+    let post = |body: &'static str| f.client(&relay).post("http://a.test/api").body(body).send();
+
+    assert_eq!(post("seven b").await.unwrap().status(), 502);
+    assert!(session.sent().is_empty(), "{:?}", session.sent());
+    assert_eq!(post("six b!").await.unwrap().status(), 200);
+    assert_eq!(session.sent().len(), 1);
+}
+
+/// The relay takes a connection from the renderer's address alone: any other is closed with
+/// nothing read or sent.
+#[tokio::test]
+async fn a_connection_not_from_the_renderer_is_closed_with_nothing_sent() {
+    let session = Session::default().reply("http://a.test/api", text("ok"));
+    let (ca_cert, ca_key) = test_ca();
+    // The renderer is elsewhere: a connection from loopback is not its.
+    let renderer = BrowserAddress::new("192.0.2.7".parse().unwrap());
+    let f = Fixture {
+        relay: Relay::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &ca_cert,
+            &ca_key,
+            renderer.clone(),
+        )
+        .unwrap(),
+        ca_cert,
+        traffic: Traffic::default(),
+    };
+    let relay = f.open(&session, document(DOC, "doc")).await;
+    let refused = f.client(&relay).get("http://a.test/api").send().await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(session.sent().is_empty(), "{:?}", session.sent());
+
+    // Its connection made to this address since: taken.
+    renderer.set(Ipv4Addr::LOCALHOST.into());
+    let resp = f
+        .client(&relay)
+        .get("http://a.test/api")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(session.sent().len(), 1);
 }
 
 #[tokio::test]
@@ -564,6 +647,55 @@ fn a_request_is_told_by_its_kind_as_a_proxy_sees_it() {
         ),
         (RequestKind::Document, true)
     );
+    // A style sheet's request names `text/css` first, as a browser's does (and a renderer's,
+    // measured 2026-12-08): one whose address names no extension is a style sheet too.
+    let sheet = headers(&[("accept", "text/css,*/*;q=0.1")]);
+    assert_eq!(
+        kind("http://a.test/w/load.php?modules=site&only=styles", &sheet),
+        (RequestKind::Style, true)
+    );
+    assert_eq!(
+        kind("http://a.test/s", &headers(&[("accept", "Text/CSS")])),
+        (RequestKind::Style, true)
+    );
+    // Fetch metadata decides over it: a script's fetch asking for a sheet's text is data.
+    assert_eq!(
+        kind(
+            "https://a.test/s",
+            &headers(&[("accept", "text/css"), ("sec-fetch-dest", "empty")])
+        ),
+        (RequestKind::Data, true)
+    );
+    // As the renderers ask a secure address (each light renderer measured, 2026-12-08): a
+    // script's load is a script whatever its address names, a sheet's (one renderer's accepting
+    // anything) a style sheet, a data request data.
+    let sensor = "https://a.test/6Cjy-7/rn8JCt/DAuHiu/xIsgNAw-/A/cp9wmXaz3rYr/cFZrcFIKBg";
+    let renderer = |dest: &'static str| {
+        headers(&[
+            ("accept", "*/*"),
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "no-cors"),
+            ("sec-fetch-dest", dest),
+        ])
+    };
+    assert_eq!(
+        kind(sensor, &renderer("script")),
+        (RequestKind::Script, true)
+    );
+    assert_eq!(
+        kind("https://a.test/w/load.php", &renderer("style")),
+        (RequestKind::Style, true)
+    );
+    assert_eq!(kind(sensor, &renderer("empty")), (RequestKind::Data, true));
+    // To an `http` address they send no fetch metadata, and a script's load carries what a data
+    // request does: one whose address names no extension is told data.
+    assert_eq!(
+        kind(
+            "http://a.test/6Cjy-7/rn8JCt/DAuHiu/xIsgNAw-/A/cp9wmXaz3rYr/cFZrcFIKBg",
+            &headers(&[("accept", "*/*")])
+        ),
+        (RequestKind::Data, true)
+    );
     let none = HeaderMap::new();
     for (u, k) in [
         ("http://a.test/app.js", RequestKind::Script),
@@ -578,7 +710,7 @@ fn a_request_is_told_by_its_kind_as_a_proxy_sees_it() {
     }
     // A prefetch is told by its headers, by the request policy (the judge's seed).
     let judge = crate::judge::judges::base();
-    let policy = PagePolicy::relay(&judge, "https://a.test/", &[], false, None);
+    let policy = PagePolicy::relay(&judge, "https://a.test/", crate::engine::equipped::store());
     let told = |h: &HeaderMap| {
         let (named, main_frame) = kind("https://a.test/next", h);
         (policy.kind(named, h), main_frame)
@@ -643,6 +775,37 @@ async fn a_lists_next_part_is_held_unsent_until_the_render_ends() {
     );
 }
 
+/// A list's next part held is sent once an act of the request's own lets it go, and told let go.
+#[tokio::test]
+async fn a_held_next_part_is_sent_once_an_act_lets_it_go() {
+    use crate::actions::Acts;
+    const FIRST: &str = "https://a.test/svc/more/?after=t3_first0001";
+    const NEXT: &str = "https://a.test/svc/more/?after=t3_second002";
+    let session = Session::default()
+        .reply(FIRST, text("{\"after\":\"t3_second002\"}"))
+        .reply(NEXT, text("{}"));
+    let f = fixture();
+    let mut relay = f.open(&session, document(DOC, "doc")).await;
+    let mut events = relay.events();
+    let client = f.client(&relay);
+    let fetch = |url: &'static str| client.get(url).header("sec-fetch-dest", "empty").send();
+    assert_eq!(fetch(FIRST).await.unwrap().status(), 200);
+    let held = tokio::spawn(fetch(NEXT));
+    while !matches!(
+        events.next().await.expect("told held"),
+        crate::engine::live::PageEvent::RequestHeld { .. }
+    ) {}
+    assert_eq!(session.sent().len(), 1);
+    relay.policy.begin();
+    assert_eq!(held.await.unwrap().unwrap().status(), 200);
+    let sent: Vec<_> = session.sent().into_iter().map(|r| r.url).collect();
+    assert_eq!(sent, [FIRST, NEXT]);
+    while !matches!(
+        events.next().await.expect("told let go"),
+        crate::engine::live::PageEvent::RequestReleased { .. }
+    ) {}
+}
+
 /// A list's next part asked for by the cursor its POST's body carries is held too.
 #[tokio::test]
 async fn a_next_part_a_body_asks_for_is_held_unsent() {
@@ -676,8 +839,10 @@ async fn a_next_part_a_body_asks_for_is_held_unsent() {
     assert_eq!(held.await.unwrap().unwrap().status(), 502);
 }
 
+/// A cut fails what is on its way; once the read it was for is answered, what the page asks goes
+/// out.
 #[tokio::test]
-async fn a_cut_fails_what_is_on_its_way_and_lets_later_requests_go() {
+async fn a_cut_fails_what_is_on_its_way_and_lets_what_is_asked_after_the_read_go() {
     const SLOW: &str = "https://a.test/slow";
     const LATER: &str = "https://a.test/later";
     let session = Session::default()
@@ -694,14 +859,88 @@ async fn a_cut_fails_what_is_on_its_way_and_lets_later_requests_go() {
         events.next().await,
         Some(crate::engine::live::PageEvent::RequestSent { .. })
     ));
-    relay.cut();
+    let reading = relay.cut();
     assert_eq!(slow.await.unwrap().unwrap().status(), 502);
     assert!(matches!(
         events.next().await,
         Some(crate::engine::live::PageEvent::RequestEnded { ended, .. }) if ended.status.is_none()
     ));
+    drop(reading);
     let later = client.get(LATER).send().await.unwrap();
     assert_eq!(later.text().await.unwrap(), "came");
+}
+
+/// What the page asks while it is read is held before anything is done with it, neither sent nor
+/// answered (an image it is never given too), and told held. Once the read is answered, what it
+/// asks goes out again; a page closed after its read lets what it asked meanwhile go nowhere.
+#[tokio::test]
+async fn what_the_page_asks_while_it_is_read_is_held_and_goes_nowhere_with_the_page_closed() {
+    use crate::engine::live::PageEvent;
+    const ASKED: &str = "https://a.test/asked";
+    const IMAGE: &str = "https://a.test/i.png";
+    const LATER: &str = "https://a.test/later";
+    let session = Session::default()
+        .reply(ASKED, text("asked"))
+        .reply(LATER, text("later"));
+    let f = fixture();
+    let mut relay = f.open(&session, document(DOC, "doc")).await;
+    let mut events = relay.events();
+    let client = f.client(&relay);
+
+    let reading = relay.cut();
+    let asked = tokio::spawn(client.get(ASKED).header("sec-fetch-dest", "empty").send());
+    let image = tokio::spawn(client.get(IMAGE).send());
+    for _ in 0..2 {
+        assert!(matches!(
+            events.next().await,
+            Some(PageEvent::RequestHeld { .. })
+        ));
+    }
+    // The read answered: what the page asks now goes out; what it asked meanwhile is still held.
+    drop(reading);
+    let later = client.get(LATER).send().await.unwrap();
+    assert_eq!(later.text().await.unwrap(), "later");
+    assert!(!asked.is_finished() && !image.is_finished());
+    // The page closed after its read: none of what it asked while it was read was answered.
+    drop(relay);
+    assert_eq!(asked.await.unwrap().unwrap().status(), 502);
+    assert_eq!(image.await.unwrap().unwrap().status(), 502, "not refused: held");
+    let sent: Vec<_> = session.sent().into_iter().map(|r| r.url).collect();
+    assert_eq!(sent, [LATER]);
+}
+
+/// What the page asked while it was read goes once the page goes on after the read (it is acted on,
+/// or watched again), told let go, then sent as a request asked then.
+#[tokio::test]
+async fn what_the_page_asked_while_it_was_read_goes_once_it_goes_on() {
+    use crate::engine::live::PageEvent;
+    const ASKED: &str = "https://a.test/asked";
+    let session = Session::default().reply(ASKED, text("asked"));
+    let f = fixture();
+    let mut relay = f.open(&session, document(DOC, "doc")).await;
+    let mut events = relay.events();
+    let client = f.client(&relay);
+
+    let reading = relay.cut();
+    let asked = tokio::spawn(client.get(ASKED).header("sec-fetch-dest", "empty").send());
+    let Some(PageEvent::RequestHeld { id }) = events.next().await else {
+        panic!("told held")
+    };
+    drop(reading);
+    assert!(session.sent().is_empty(), "held past its read, until the page goes on");
+    relay.go_on();
+    let resp = asked.await.unwrap().unwrap();
+    assert_eq!(resp.text().await.unwrap(), "asked");
+    let sent: Vec<_> = session.sent().into_iter().map(|r| r.url).collect();
+    assert_eq!(sent, [ASKED]);
+    assert!(matches!(
+        events.next().await,
+        Some(PageEvent::RequestReleased { id: released }) if released == id
+    ));
+    assert!(matches!(
+        events.next().await,
+        Some(PageEvent::RequestSent { id: told, url, .. }) if told == id && url == ASKED
+    ));
 }
 
 /// A request the renderer gave up while it was on its way is told ended, failed.
@@ -722,7 +961,7 @@ async fn a_request_the_renderer_gave_up_is_told_ended_and_held_no_more() {
         url,
         kind,
         document,
-        named,
+        listing,
         ..
     }) = events.next().await
     else {
@@ -732,15 +971,11 @@ async fn a_request_the_renderer_gave_up_is_told_ended_and_held_no_more() {
         url: &url,
         kind,
         document: document.as_deref(),
-        named,
+        listing,
     };
     activity.sent(id.clone(), sent, Instant::now());
     let open = activity.counted(Instant::now());
-    assert_eq!(
-        (open.requests_open, open.own_scripts_open),
-        (1, 1),
-        "an own script on its way holds the page"
-    );
+    assert_eq!(open.requests_open, 1, "a script on its way holds the page");
 
     given_up.abort();
     let Some(PageEvent::RequestEnded {
@@ -753,8 +988,134 @@ async fn a_request_the_renderer_gave_up_is_told_ended_and_held_no_more() {
     assert_eq!(ended_id, id);
     assert_eq!((ended.status, ended.reset), (None, false), "failed");
     activity.ended(&id, ended, Instant::now());
-    let open = activity.counted(Instant::now());
-    assert_eq!((open.requests_open, open.own_scripts_open), (0, 0));
+    assert_eq!(activity.counted(Instant::now()).requests_open, 0);
+}
+
+/// A data request the page asks of its own site, as the relay reads its reply from the site: a
+/// stream (bloomberg's market stream; 2026-12-08: logic fix; the owner picked recognition by the
+/// request header, and is asked) holds the page until its first bytes came, then is a live
+/// channel, none of its activity, though the renderer gets nothing of it;
+/// one that sends nothing holds it as a data request that never answers; a reply of JSON to an
+/// Accept that names event-stream is waited for until it ends.
+#[tokio::test]
+async fn a_stream_holds_the_page_until_the_relay_reads_its_first_bytes() {
+    use crate::engine::live::PageEvent;
+    use crate::judge::Runs;
+    const STREAM: &str = "https://a.test/live/stream";
+    const SILENT: &str = "https://a.test/live/quiet";
+    const QUOTE: &str = "https://a.test/api/quote";
+    let mut json = HeaderMap::new();
+    json.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let session = Session::default()
+        .reply(STREAM, Reply::Stream(vec!["data: {\"px\":1}\n\n"]))
+        .reply(SILENT, Reply::Stream(vec![]))
+        .reply(
+            QUOTE,
+            Reply::Ok {
+                status: 200,
+                headers: json,
+                chunks: vec!["{\"px\":", "1}"],
+            },
+        );
+    let f = fixture();
+    let mut relay = f.open(&session, document(DOC, "doc")).await;
+    let mut events = relay.events();
+    let client = f.client(&relay);
+    let mut activity = crate::judge::judges::base().activity(Runs::Renderer);
+    let ask = |url: &'static str| {
+        client
+            .get(url)
+            .header("sec-fetch-dest", "empty")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .send()
+    };
+    // Each request's events, fed to the page's activity; what each was open as, counted, before the
+    // next event is read.
+    let mut next = async |activity: &mut crate::judge::Activity| {
+        let event = events.next().await.expect("an event");
+        let now = Instant::now();
+        let work = match &event {
+            PageEvent::RequestSent {
+                id,
+                url,
+                kind,
+                document,
+                listing,
+                ..
+            } => {
+                let sent = crate::judge::Sent {
+                    url,
+                    kind: *kind,
+                    document: document.as_deref(),
+                    listing: *listing,
+                };
+                activity.sent(id.clone(), sent, now);
+                false
+            }
+            PageEvent::ReplyBegan {
+                id,
+                status,
+                headers,
+            } => activity.began(id, *status, headers, now),
+            PageEvent::RequestEnded { id, ended } => activity.ended(id, ended.clone(), now),
+            other => panic!("{other:?}"),
+        };
+        let counted = activity.counted(now);
+        (event, work, (counted.requests_open, counted.own_data_open))
+    };
+
+    // The stream: held once sent, freed by its first bytes, the page's work; its end nothing.
+    let stream = tokio::spawn(ask(STREAM));
+    let (sent, _, open) = next(&mut activity).await;
+    assert!(matches!(
+        sent,
+        PageEvent::RequestSent {
+            kind: RequestKind::Data,
+            ..
+        }
+    ));
+    assert_eq!(open, (1, 1), "sent, its first bytes not come");
+    let (began, work, open) = next(&mut activity).await;
+    assert!(
+        matches!(
+            began,
+            PageEvent::ReplyBegan {
+                status: Some(200),
+                ..
+            }
+        ),
+        "{began:?}"
+    );
+    assert!(work, "its first bytes are the page's work");
+    assert_eq!(open, (0, 0), "a live channel");
+    stream.abort();
+    let (ended, work, open) = next(&mut activity).await;
+    assert!(matches!(ended, PageEvent::RequestEnded { .. }), "{ended:?}");
+    assert_eq!((work, open), (false, (0, 0)), "its end ends nothing");
+
+    // A stream that sends nothing: held until it ends, as any data request.
+    let silent = tokio::spawn(ask(SILENT));
+    let (_, _, open) = next(&mut activity).await;
+    assert_eq!(open, (1, 1));
+    silent.abort();
+    let (ended, work, open) = next(&mut activity).await;
+    assert!(
+        matches!(ended, PageEvent::RequestEnded { .. }),
+        "{ended:?}: no first bytes"
+    );
+    assert_eq!((work, open), (true, (0, 0)));
+
+    // JSON asked with an Accept that names event-stream: its first bytes free nothing, its end does.
+    let quote = ask(QUOTE).await.unwrap();
+    assert_eq!(quote.text().await.unwrap(), "{\"px\":1}");
+    let (_, _, open) = next(&mut activity).await;
+    assert_eq!(open, (1, 1));
+    let (began, work, open) = next(&mut activity).await;
+    assert!(matches!(began, PageEvent::ReplyBegan { .. }), "{began:?}");
+    assert_eq!((work, open), (false, (1, 1)), "no stream: waited for");
+    let (ended, work, open) = next(&mut activity).await;
+    assert!(matches!(ended, PageEvent::RequestEnded { .. }), "{ended:?}");
+    assert_eq!((work, open), (true, (0, 0)));
 }
 
 /// A page's own data request the site reset reaches the facts of its own requests as a reset.
@@ -793,14 +1154,14 @@ async fn an_own_data_request_the_site_reset_is_refused_and_one_the_exit_failed_i
                 url,
                 kind,
                 document,
-                named,
+                listing,
                 ..
             } => {
                 let sent = crate::judge::Sent {
                     url: &url,
                     kind,
                     document: document.as_deref(),
-                    named,
+                    listing,
                 };
                 activity.sent(id, sent, Instant::now());
             }
@@ -846,6 +1207,76 @@ async fn an_anti_bot_vendors_request_and_script_are_kept_out() {
     assert_eq!(sent, [BY_TEXT, OWN]);
     let counts = relay.policy.requests();
     assert_eq!((counts.vendor_requests, counts.vendor_scripts), (1, 1));
+}
+
+/// A vendor's script a site serves from a scrambled path of its own (Akamai's sensor) is sent, as a
+/// browser sends it, and kept out of the renderer by its first bytes (2026-12-08: logic fix, one
+/// recognition, by the text); the page's own data request to a path of that shape is sent.
+#[tokio::test]
+async fn a_vendors_script_from_a_scrambled_path_is_kept_out_by_its_text_and_data_there_is_sent() {
+    const SENSOR: &str =
+        "https://a.test/6Cjy-7/rn8JCt/DAuHiu/xIsgNAw-/A/cp9wmXaz3rYr/cFZrcFIKBg?v=ed4d05ba";
+    const REVIEWS: &str = "https://a.test/api/v2/shops/12/items/34/reviews/56";
+    let judge = crate::judge::judges::layered(&[(
+        "vendors.yaml",
+        "- id: guard\n  scripts: ['\\bbmak\\b']\n",
+    )]);
+    let session = Session::default()
+        .reply(SENSOR, text("var bmak;"))
+        .reply(REVIEWS, text("{}"));
+    let f = fixture();
+    let relay = f.open_judged(&session, document(DOC, "doc"), &judge).await;
+    let client = f.client(&relay);
+    let asked = |url: &'static str, mode: &'static str, dest: &'static str| {
+        client
+            .get(url)
+            .header(ACCEPT, "*/*")
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", mode)
+            .header("sec-fetch-dest", dest)
+            .send()
+    };
+
+    assert_eq!(
+        asked(SENSOR, "no-cors", "script").await.unwrap().status(),
+        403
+    );
+    assert_eq!(asked(REVIEWS, "cors", "empty").await.unwrap().status(), 200);
+    let sent: Vec<_> = session.sent().into_iter().map(|r| r.url).collect();
+    assert_eq!(sent, [SENSOR, REVIEWS]);
+    let counts = relay.policy.requests();
+    assert_eq!((counts.vendor_requests, counts.vendor_scripts), (0, 1));
+}
+
+/// A script whose first bytes carry an anti-bot vendor's mark is kept out as soon as they came,
+/// though the rest of it never comes; a mark cut between two chunks is found too.
+#[tokio::test]
+async fn a_vendors_script_is_kept_out_once_its_first_bytes_say_so() {
+    use crate::engine::live::PageEvent;
+    const TAG: &str = "https://a.test/include/tags.js";
+    let judge = crate::judge::judges::layered(&[(
+        "vendors.yaml",
+        "- id: guard\n  scripts: ['\\bGuardTag\\b']\n",
+    )]);
+    let session = Session::default().reply(TAG, Reply::Opening(vec!["var Gua", "rdTag = {};"]));
+    let f = fixture();
+    let mut relay = f.open_judged(&session, document(DOC, "doc"), &judge).await;
+    let mut events = relay.events();
+    let client = f.client(&relay);
+
+    let kept_out = client.get(TAG).header("sec-fetch-dest", "script").send();
+    assert_eq!(kept_out.await.unwrap().status(), 403);
+    assert_eq!(relay.policy.requests().vendor_scripts, 1);
+    // The page is told it ended with the site's answer, as far as it was read.
+    let ended = loop {
+        match events.next().await {
+            Some(PageEvent::RequestEnded { ended, .. }) => break ended,
+            Some(_) => {}
+            None => panic!("told ended"),
+        }
+    };
+    assert_eq!(ended.status, Some(200));
+    assert_eq!(ended.body.as_deref(), Some(&b"var GuardTag = {};"[..]));
 }
 
 #[tokio::test]
@@ -963,7 +1394,7 @@ async fn a_script_two_renders_brought_is_given_to_a_third_from_the_store() {
                 &session,
                 document(DOC, "doc"),
                 &judge,
-                Some(store.clone()),
+                store.clone(),
                 context,
             )
             .await;
@@ -988,7 +1419,7 @@ async fn a_script_two_renders_brought_is_given_to_a_third_from_the_store() {
     assert_eq!(head.brought_by, ["a", "b"]);
 
     let mut relay = f
-        .open_with(&session, document(DOC, "doc"), &judge, Some(store), "c")
+        .open_with(&session, document(DOC, "doc"), &judge, store, "c")
         .await;
     let mut events = relay.events();
     let resp = f
@@ -1009,6 +1440,59 @@ async fn a_script_two_renders_brought_is_given_to_a_third_from_the_store() {
     );
     let counts = relay.policy.requests();
     assert_eq!((counts.sent, counts.from_store, counts.offered), (0, 1, 0));
+}
+
+/// A renderer asks for a style sheet once more for every link to it (every shadow root that links
+/// it, say): what its document's load of it brought is given again, nothing sent.
+#[tokio::test]
+async fn a_sheet_the_document_loaded_is_given_again_and_not_sent() {
+    const SHEET: &str = "https://a.test/shadow.css";
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/css"));
+    headers.insert(SET_COOKIE, HeaderValue::from_static("exp=1; Path=/"));
+    let session = Session::default().reply(
+        SHEET,
+        Reply::Ok {
+            status: 200,
+            headers,
+            chunks: vec!["p{", "color:red}"],
+        },
+    );
+    let f = fixture();
+    let mut relay = f.open(&session, document(DOC, "doc")).await;
+    let mut events = relay.events();
+    let client = f.client(&relay);
+    let ask = || client.get(SHEET).header("sec-fetch-dest", "style").send();
+    let first = ask().await.unwrap();
+    assert!(first.headers().contains_key(SET_COOKIE));
+    assert_eq!(first.text().await.unwrap(), "p{color:red}");
+    assert_eq!(
+        told(&mut events).await,
+        [format!("sent {SHEET}"), "ended 200".into()]
+    );
+
+    let again = ask().await.unwrap();
+    assert_eq!(again.status(), 200);
+    assert_eq!(again.headers()[CONTENT_TYPE], "text/css");
+    // Its cookies were set by the load that brought it, as a browser's memory cache gives it.
+    assert!(!again.headers().contains_key(SET_COOKIE));
+    assert_eq!(again.text().await.unwrap(), "p{color:red}");
+    assert_eq!(session.sent().len(), 1, "nothing sent");
+    // Told as sent and ended at once, as one the store gives.
+    assert_eq!(
+        told(&mut events).await,
+        [format!("sent {SHEET}"), "ended 200".into()]
+    );
+    let counts = relay.policy.requests();
+    assert_eq!(
+        (
+            counts.sent,
+            counts.from_store,
+            counts.from_memory,
+            counts.from_memory_bytes
+        ),
+        (1, 0, 1, 12)
+    );
 }
 
 /// Whether the site answered a document of the main frame's on its way.
@@ -1049,7 +1533,7 @@ async fn a_document_the_relay_answered_itself_is_none_the_site_answered() {
         events.next().await,
         Some(crate::engine::live::PageEvent::RequestSent { url, .. }) if url == SLOW
     ) {}
-    relay.cut();
+    drop(relay.cut());
     assert_eq!(slow.await.unwrap().unwrap().status(), 502);
     assert!(!relay.site_answered(SLOW));
 }

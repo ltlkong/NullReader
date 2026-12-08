@@ -2,10 +2,7 @@ use super::*;
 
 #[test]
 fn chromey_handles_no_request_and_leaves_the_cache_on() {
-    let handler = handler_config(&Settings {
-        command_timeout: Duration::from_secs(7),
-        ..Settings::default()
-    });
+    let handler = handler_config(&Settings::default());
     assert!(!handler.ignore_https_errors);
     assert!(handler.cache_enabled && handler.service_worker_enabled);
     assert!(!handler.request_intercept);
@@ -27,7 +24,7 @@ fn chromey_handles_no_request_and_leaves_the_cache_on() {
     assert!(handler.extra_headers.is_none() && handler.max_bytes_allowed.is_none());
     assert!(handler.max_redirects.is_none() && handler.max_main_frame_navigations.is_none());
     assert!(handler.viewport.is_none());
-    assert_eq!(handler.request_timeout, Duration::from_secs(7));
+    assert_eq!(handler.request_timeout, COMMAND_TIMEOUT);
 }
 
 #[test]
@@ -37,5 +34,4 @@ fn certificate_errors_are_ignored_only_when_asked() {
         ..Settings::default()
     };
     assert!(handler_config(&asked).ignore_https_errors);
-    assert_eq!(Settings::default().command_timeout, COMMAND_TIMEOUT);
 }

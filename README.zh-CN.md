@@ -29,6 +29,7 @@
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
+  <a href="#studio">Studio</a> ·
   <a href="#mcp-接入">MCP</a> ·
   <a href="#面向-ai-的-markdown">Markdown</a> ·
   <a href="#api">API</a> ·
@@ -47,42 +48,50 @@
 | **分布式 Worker 池** | 任务调度、网页抓取及内容解析作为独立服务运行。抓取器和解析器通过共享任务队列获取任务，支持各阶段独立水平扩展。 |
 | **基于页面就绪状态的渲染机制** | 页面判定模块综合 HTTP 响应、DOM 及浏览器活动信号判断页面是否就绪。当当前抓取路径无法交付所需内容时，调度器可以选择其他路径。 |
 | **可观测的任务执行过程** | 任务详情包含抓取路径决策、执行结果及各阶段耗时。所有产物均可通过统一 API 独立访问。 |
+| **Web 控制台** | Studio 在浏览器中运行任意请求，并以 Markdown、渲染后的网页或结构化数据展示结果。它还列出任务及其规划和耗时，并管理代理与种子集。 |
 
 ## 快速开始
 
 请在项目根目录下使用 Docker 和 Docker Compose 执行以下命令。
 
-合并模式在一个 `nullreader` 容器里运行全部 7 个内部进程，由这个容器发布 Gateway API 端口。任务协调器、SQL 数据库、对象存储和两个渲染器独立运行。分布式模式为每个角色启动独立容器，由 `gateway` 发布 API 端口。
+合并模式在一个 `nullreader` 容器里运行全部 7 个内部进程，由这个容器发布 Gateway API 端口。任务协调器、SQL 数据库、对象存储和两个渲染器独立运行。分布式模式为每个角色启动独立容器，由 `gateway` 发布 API 端口。两种模式都在独立的 `studio` 容器中运行 Web 控制台 Studio，由该容器发布控制台端口。
 
 ### 使用已发布的镜像
 
-`latest` 标签支持 Linux x86-64 和 ARM64 架构。如需可复现的部署环境，建议固定使用 `v0.1.3` 版本。
+每个版本发布两个镜像：服务镜像 `nullreader/nullreader` 和控制台镜像 `nullreader/studio`。`latest` 标签支持 Linux x86-64 和 ARM64 架构。如需可复现的部署环境，建议为两个镜像固定使用同一个版本标签，例如 `v0.1.4`。从 `v0.1.3` 升级需要先做一步：[升级说明](deploy/README.md#use-a-published-image)。
 
-[Docker Hub](https://hub.docker.com/r/nullreader/nullreader/tags)
+Docker Hub：[nullreader/nullreader](https://hub.docker.com/r/nullreader/nullreader/tags) · [nullreader/studio](https://hub.docker.com/r/nullreader/studio/tags)
 
 ```sh
 NULLREADER_IMAGE=nullreader/nullreader:latest \
+NULLREADER_STUDIO_IMAGE=nullreader/studio:latest \
   docker compose -f deploy/compose.bundled.yml up -d --no-build --pull always --wait
 ```
 
-在 `.env` 文件中设置 `NULLREADER_IMAGE`，即可在后续 Docker Compose 命令中使用相同的镜像标签。
+在 `.env` 文件中设置 `NULLREADER_IMAGE` 和 `NULLREADER_STUDIO_IMAGE`，即可在后续 Docker Compose 命令中使用相同的镜像标签。
 
-部署指南包含网关地址绑定、日志及自定义 YAML 配置等说明。
+部署指南包含网关与控制台地址绑定、日志及自定义 YAML 配置等说明。
 
 [部署指南](deploy/README.md#use-a-published-image)
 
 ### 从源码构建
 
-使用本地镜像标签进行源码构建。即使 `.env` 文件已经指定了已发布的镜像，也可以使用以下命令。
+使用本地镜像标签进行源码构建，以下命令会同时构建两个镜像。即使 `.env` 文件已经指定了已发布的镜像，也可以使用以下命令。
 
 ```sh
-NULLREADER_IMAGE=nullreader:dev docker compose -f deploy/compose.bundled.yml build nullreader
-NULLREADER_IMAGE=nullreader:dev docker compose -f deploy/compose.bundled.yml up -d --no-build --wait
+NULLREADER_IMAGE=nullreader:dev NULLREADER_STUDIO_IMAGE=nullreader-studio:dev \
+  docker compose -f deploy/compose.bundled.yml build nullreader studio
+NULLREADER_IMAGE=nullreader:dev NULLREADER_STUDIO_IMAGE=nullreader-studio:dev \
+  docker compose -f deploy/compose.bundled.yml up -d --no-build --wait
 ```
 
 ### 分布式部署
 
 需要独立扩容 Scraper 或 Parser 时，使用分布式部署。 [部署指南](deploy/README.md#distributed-deployment)
+
+### 打开控制台
+
+在浏览器中打开 [http://127.0.0.1:3000](http://127.0.0.1:3000)，即可使用 Studio 运行请求并查看结果。 [Studio](#studio)
 
 ### 体验 REST API
 
@@ -111,6 +120,25 @@ curl -fsS "$api/v1/blobs/$key"
 
 如果任务尚未完成，可以使用返回的 `task_id` 调用 `GET /v1/tasks/{id}` 查询任务状态，并在产物就绪后获取结果。
 
+## Studio
+
+Studio 是 API 的 Web 控制台，提供英文和中文界面，以及浅色和深色主题。
+
+| 页面 | 内容 |
+| --- | --- |
+| 概览（Overview） | 控制台的起始页：输入请求、可直达对应页面的统计卡片、最新任务，以及将 AI Agent 连接到 MCP 服务器的配置方法。 |
+| 试验场（Playground） | 运行 scrape、crawl、map、search、batch scrape（网址来自 CSV、TSV、Excel 或文本文件）或 parse（上传文件），并查看结果：Markdown 阅读视图、在沙箱框架中渲染的网页，以及结构化输出。 |
+| 任务（Tasks） | 按时间倒序列出任务，可查看每个任务的结果和详情：规划、执行步骤及各步骤耗时。 |
+| 系统（System） | 正在运行的抓取器和解析器、支持的输出格式及各项限制。 |
+| 代理（Proxies） | 代理种子及其健康状态，可添加或删除种子。 |
+| 种子（Seeds） | 编辑种子集：`judge`、`actions`、`planner`、`parser` 和 `url-clean`。 |
+
+Studio 运行于独立的 `studio` 容器中。容器内的 nginx 提供控制台的静态文件，并将 `/v1`、`/docs` 和 `/mcp` 转发至 Gateway，因此控制台、API 文档与 MCP 服务器共享同一个源，默认为 `http://127.0.0.1:3000`。
+
+通过 `NULLREADER_STUDIO_PORT` 可修改控制台的地址绑定，与 `NULLREADER_PORT` 设置 Gateway 地址的方式相同。
+
+[部署配置](deploy/README.md#configure-the-stack)
+
 ## MCP 接入
 
 启动 NullReader 后，即可使用 **Streamable HTTP** 协议，将 AI Agent 连接至：
@@ -136,7 +164,7 @@ codex mcp add nullreader --url http://127.0.0.1:8088/mcp
 
 ## 面向 AI 的 Markdown
 
-NullReader 的 [HTML-to-Markdown 引擎](packages/html-markdown/src/lib.rs) 基于网页文档结构进行解析，并在能够识别的情况下清理导航栏及无关界面元素。
+NullReader 的 [HTML-to-Markdown 引擎](packages/doc-markdown/src/lib.rs) 基于网页文档结构进行解析，并在能够识别的情况下清理导航栏及无关界面元素。
 
 生成的 Markdown 保留原始文档的上下文和结构关系，使 AI Agent 或检索系统能够按照章节进行文本分块和内容理解。
 
@@ -153,10 +181,12 @@ NullReader 的 [HTML-to-Markdown 引擎](packages/html-markdown/src/lib.rs) 基�
 
 | API 接口 | 功能 |
 | --- | --- |
-| `POST /v1/scrape` | 抓取单个网页，支持 Markdown、纯文本、HTML、链接、表格、结构化记录、截图等格式。 |
+| `POST /v1/scrape` | 抓取单个网页，支持 Markdown、HTML、链接、表格、结构化记录、截图等格式。 |
+| `POST /v1/batch/scrape` | 在一个任务中批量抓取一组网页。 |
 | `POST /v1/crawl` | 根据站点内部链接和 Sitemap 进行整站爬取，并收集网页产物。 |
 | `POST /v1/map` | 发现并列出站点 URL。 |
 | `POST /v1/search` | 从支持的搜索引擎中采集搜索结果。 |
+| `POST /v1/parse` | 上传文件（网页、PDF、Office 文档、CSV 或 JSON），转换为所需格式。 |
 | `GET /v1/tasks/{id}` | 查询任务进度或获取任务结果。 |
 | `GET /v1/tasks/{id}/detail` | 查看任务规划、执行尝试及终止原因。 |
 | `GET /v1/blobs/{storage_key}` | 下载任务产物。 |
@@ -174,9 +204,11 @@ Crawl 和 Search 支持返回任务截止时间或上游服务故障之前已收
 
 ## 系统架构
 
-![NullReader 分布式服务架构，展示 HTTP、任务协调、SQL 数据库及对象存储之间的连接关系](assets/architecture.svg)
+![NullReader 分布式服务架构，展示 Studio 以及 HTTP、任务协调、SQL 数据库及对象存储之间的连接关系](assets/architecture.svg)
 
 ### 服务协调机制
+
+API 客户端和 AI Agent 直接调用 Gateway，控制台发出的请求则经由 Studio 容器到达 Gateway。
 
 Gateway 通过 HTTP 将任务创建请求转发至 Planner。
 
@@ -244,9 +276,9 @@ Advanced Stealth 通过 `nr-engine` 提供。
 
 ## 自托管
 
-默认情况下，只有 Gateway 的本地回环地址端口对外映射。
+默认情况下，只有两个本地回环地址端口对外映射：Gateway 的端口和 Studio 的端口。
 
-NullReader 目前不包含内置身份认证机制。如需在多人共享的环境中部署，请在入口层配置身份认证及 TLS，并限制管理接口的访问权限。
+二者均不包含内置身份认证机制，且 Studio 的源会转发完整的 `/v1` API，包括管理接口。如需在多人共享的环境中部署，请在二者之前的入口层配置身份认证及 TLS，并限制管理接口的访问权限。
 
 更多信息请参考：
 

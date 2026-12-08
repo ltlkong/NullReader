@@ -20,7 +20,7 @@ use chromey_cdp::cdp::browser_protocol::network::{
 use chromey_cdp::cdp::browser_protocol::page::*;
 use chromey_cdp::cdp::browser_protocol::performance::{GetMetricsParams, Metric};
 use chromey_cdp::cdp::browser_protocol::storage::ClearCookiesParams;
-use chromey_cdp::cdp::browser_protocol::target::{SessionId, TargetId};
+use chromey_cdp::cdp::browser_protocol::target::{EventAttachedToTarget, SessionId, TargetId};
 use chromey_cdp::cdp::browser_protocol::{dom::*, emulation};
 use chromey_cdp::cdp::js_protocol;
 use chromey_cdp::cdp::js_protocol::debugger::GetScriptSourceParams;
@@ -453,6 +453,17 @@ impl Page {
     /// Execute a command and return the `Command::Response`
     pub async fn execute<T: Command>(&self, cmd: T) -> Result<CommandResponse<T::Response>> {
         self.command_future(cmd)?.await
+    }
+
+    /// Execute a command on `session`, the session of a target attached to
+    /// this page (a cross-site frame [`Page::take_cross_site_frames`] hands
+    /// over), and return the `Command::Response`
+    pub async fn execute_on<T: Command>(
+        &self,
+        session: SessionId,
+        cmd: T,
+    ) -> Result<CommandResponse<T::Response>> {
+        self.inner.execute_on(session, cmd).await
     }
 
     /// Execute a command without waiting for a response.
@@ -1302,6 +1313,28 @@ impl Page {
             .await?;
 
         Ok(())
+    }
+
+    /// Run the page's cross-site frames yourself from now on.
+    ///
+    /// Each cross-site frame (an `iframe` target) attached to the page is
+    /// handed to the returned receiver, as its `Target.attachedToTarget`
+    /// event, and one attached waiting for the debugger is left waiting: send
+    /// it what it must have before its first script on its session
+    /// ([`Page::execute_on`]; a page's emulation, such as its time zone, is not
+    /// a frame's of another process), then run it there
+    /// (`Runtime.runIfWaitingForDebugger`). Once the receiver is closed or
+    /// dropped, the handler runs the frames that attach after it itself, as
+    /// it runs every other target. Asked again, the earlier receiver ends.
+    pub async fn take_cross_site_frames(
+        &self,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<EventAttachedToTarget>> {
+        let (tx, rx) = unbounded_channel();
+        self.inner
+            .send_msg(TargetMessage::CrossSiteFrames(tx))
+            .await?;
+
+        Ok(rx)
     }
 
     /// Returns the current url of the page

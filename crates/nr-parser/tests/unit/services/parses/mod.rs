@@ -36,26 +36,30 @@ struct Rig {
 /// asked of it.
 fn step_record(spec: &TaskSpec) -> StepRecord {
     StepRecord {
+        notes: Vec::new(),
         task_id: spec.id,
         step_id: STEP,
         scraper: light_a(),
         instance: "light-a-1".into(),
         claimed_at_ms: NOW,
-        url: spec.url.clone(),
+        url: spec.url.clone().unwrap(),
         site: plan(&spec.formats).site,
         proxy_id: None,
-        sticky_session: false,
+        site_token: None,
         state: nr_shared::model::RouteState::New,
         identity: None,
         http_status: Some(200),
         verdict: Some(Verdict::whole()),
         page_opened: true,
+        passed_check: None,
+        stopped_on: None,
         failure: None,
         timings: Timings::default(),
         bytes: PAGE.len() as u64,
         traffic_bytes: 0,
         artifacts: Vec::new(),
         document: Some(StoredDocument {
+            sheets: Vec::new(),
             content: nr_testing::formats::PAGE,
             storage_key: document_key(spec.id),
             size: PAGE.len() as u64,
@@ -67,6 +71,9 @@ fn step_record(spec: &TaskSpec) -> StepRecord {
         answer: None,
         requests: None,
         not_made: Vec::new(),
+        loops: Vec::new(),
+        late: None,
+        served_from: None,
     }
 }
 
@@ -74,7 +81,7 @@ fn step_record(spec: &TaskSpec) -> StepRecord {
 /// parser's parse.
 async fn won(parser: Arc<dyn Parser>, formats: Vec<Format>, lost: bool) -> Rig {
     let tasks = Tasks::new(Arc::new(MemoryTaskStore::default()), Clock::simulated(NOW));
-    let spec = spec(uuid::Uuid::now_v7(), formats);
+    let spec = spec(Clock::simulated(NOW).new_id(), formats);
     let plan = plan(&spec.formats);
     tasks.create(&spec, NOW).await.unwrap();
     let planned = tasks
@@ -169,10 +176,9 @@ async fn a_parse_picked_from_its_pool_is_made_stored_and_recorded() {
     let made: Vec<Format> = record.artifacts.iter().map(|a| a.format.clone()).collect();
     assert_eq!(made, vec![TEXT_A.format, TEXT_B.format]);
     assert_eq!(
-        (record.parser.as_str(), record.instance.as_deref()),
-        ("echo", Some("parser-echo-1"))
+        (record.parser.as_str(), record.instance.as_str()),
+        ("echo", "parser-echo-1")
     );
-    assert!(record.duration_ms.is_some());
     // Its formats are stored before its record is written, by the keys the record names.
     let echo = |format: &str| format!("{format}:{CHARSET}:<p>x</p>").into_bytes();
     assert_eq!(rig.blobs.ending("/3/text-a.txt").unwrap(), echo("text-a"));

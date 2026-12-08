@@ -9,7 +9,7 @@ use nr_testing::formats::{DOC, TEXT_A, TEXT_B};
 use super::*;
 use crate::Parser;
 use crate::services::parses::sample::{
-    CHARSET, Echo, GoesOn, NOW, PAGE, context, parse, pipeline, spec,
+    CHARSET, Echo, Floods, GoesOn, NOW, PAGE, context, parse, pipeline, spec,
 };
 use nr_shared::model::{ContentKind, Format};
 
@@ -24,7 +24,7 @@ async fn stored(
     crate::services::parses::worker::Blobs,
     uuid::Uuid,
 ) {
-    let task = uuid::Uuid::now_v7();
+    let task = Clock::simulated(NOW).new_id();
     let context = context(&spec(task, formats));
     let (pipeline, blobs) = pipeline(parser).await;
     blobs.place(&crate::services::parses::sample::document_key(task), PAGE);
@@ -89,7 +89,7 @@ async fn a_parse_that_does_not_fit_the_parser_is_refused() {
 
 #[tokio::test]
 async fn a_document_the_worker_does_not_hold_fails_the_parse() {
-    let task = uuid::Uuid::now_v7();
+    let task = Clock::simulated(NOW).new_id();
     let context = context(&spec(task, vec![TEXT_A.format]));
     let (pipeline, blobs) = pipeline(Arc::new(Echo)).await;
     let err = pipeline
@@ -185,7 +185,7 @@ async fn a_run_dropped_while_its_document_converts_stops_the_conversion() {
 /// A parse reads, with its document, the snapshots its task's selectors name, and no other.
 #[tokio::test]
 async fn reads_the_snapshots_its_tasks_selectors_name_alone() {
-    let task = uuid::Uuid::now_v7();
+    let task = Clock::simulated(NOW).new_id();
     let (pipeline, blobs) = pipeline(Arc::new(Echo)).await;
     let key = |index: usize| format!("a/20231114/{task}/3/snapshots/{index}.html");
     blobs.place(&key(0), b"<p>one</p>");
@@ -207,4 +207,98 @@ async fn reads_the_snapshots_its_tasks_selectors_name_alone() {
     assert_eq!(read.len(), 1);
     assert_eq!(read[0].name, "page1");
     assert_eq!(&read[0].body[..], b"<p>one</p>");
+}
+
+/// A parse reads, with its document, the style sheets its page links to only for a format made by
+/// reading how the page looks.
+#[tokio::test]
+async fn reads_the_sheets_only_for_a_format_that_reads_the_looks() {
+    let task = Clock::simulated(NOW).new_id();
+    let (pipeline, blobs) = pipeline(Arc::new(Echo)).await;
+    let key = format!("a/20231114/{task}/3/sheets/0.css");
+    blobs.place(&key, b"p { color: red }");
+    let mut named = parse(task, vec![TEXT_A.format]);
+    named.sheets = vec![
+        nr_shared::model::StoredSheet {
+            url: "https://a.example/site.css".into(),
+            storage_key: key,
+            size: 16,
+        },
+        // Not in the worker: read, it would fail the parse.
+        nr_shared::model::StoredSheet {
+            url: "https://a.example/gone.css".into(),
+            storage_key: format!("a/20231114/{task}/3/sheets/1.css"),
+            size: 16,
+        },
+    ];
+    assert!(pipeline.sheets(&named, false).await.unwrap().is_empty());
+    assert!(pipeline.sheets(&named, true).await.is_err());
+    named.sheets.pop();
+    let read = pipeline.sheets(&named, true).await.unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].url, "https://a.example/site.css");
+    assert_eq!(&read[0].body[..], b"p { color: red }");
+}
+
+/// A worker that reads every output as it comes but the one whose storage key ends in `refused`,
+/// whose connection it closes as soon as that request's head came.
+async fn refusing(refused: &'static str) -> WorkerClient {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut read = [0u8; 4096];
+                loop {
+                    if socket.readable().await.is_err() {
+                        return;
+                    }
+                    match socket.try_read(&mut read) {
+                        Ok(0) => return,
+                        Ok(n) if head.len() < 8192 => {
+                            head.extend_from_slice(&read[..n]);
+                            let line = String::from_utf8_lossy(&head);
+                            if line
+                                .split_once("\r\n")
+                                .is_some_and(|(first, _)| first.contains(refused))
+                            {
+                                // Dropped: its connection closes under its body.
+                                return;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
+    });
+    WorkerClient::new(
+        nr_shared::http::internal_client().unwrap(),
+        &format!("http://{addr}"),
+    )
+}
+
+#[tokio::test]
+async fn a_store_that_fails_is_reported_not_the_others_it_aborts() {
+    let (mut pipeline, context, _blobs, task) =
+        stored(Arc::new(Floods), vec![TEXT_A.format, TEXT_B.format]).await;
+    // `text-a` is held open, its store waiting; `text-b`'s store fails under the conversion.
+    pipeline.output = OutputStore::new(refusing("text-b.json").await);
+    let err = pipeline
+        .run(
+            &parse(task, vec![TEXT_A.format, TEXT_B.format]),
+            &context,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, PipelineError::Storage(why) if !why.contains("aborted")),
+        "{err}"
+    );
 }

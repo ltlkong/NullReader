@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use futures::FutureExt;
 use http::HeaderMap;
 use nr_shared::resources::{ResourceHeadStore, entry_key};
@@ -8,6 +9,7 @@ use nr_testing::resources::MemoryResourceHeadStore;
 
 use super::resources::MemoryBodies;
 use super::*;
+use crate::actions::Acts;
 
 #[expect(
     clippy::unnecessary_wraps,
@@ -51,19 +53,8 @@ fn sent(id: &str, url: &str) -> PageEvent {
         kind: RequestKind::Script,
         headers: HeaderMap::new(),
         document: None,
-        named: false,
+        listing: crate::judge::Listing::Clear,
     }
-}
-
-#[test]
-fn a_page_laid_out_holds_next_parts_unless_its_request_scrolls() {
-    let scrolls = [Action::Wait { ms: 100 }, Action::Scroll { screens: None }];
-    assert!(holds_next_parts(true, &[]));
-    assert!(holds_next_parts(true, &[Action::Wait { ms: 100 }]));
-    assert!(!holds_next_parts(true, &scrolls));
-    // A page that lays nothing out holds them whatever the actions.
-    assert!(holds_next_parts(false, &[]));
-    assert!(holds_next_parts(false, &scrolls));
 }
 
 /// The page's events, as a test tells them, through `policy`.
@@ -78,7 +69,7 @@ fn told_through(policy: &Arc<PagePolicy>) -> (mpsc::UnboundedSender<PageEvent>, 
 /// Whether the request told sent next among `events` is told named.
 async fn named(events: &mut PageEvents) -> bool {
     match events.next().await {
-        Some(PageEvent::RequestSent { named, .. }) => named,
+        Some(PageEvent::RequestSent { listing, .. }) => !listing.is_clear(),
         other => panic!("not a request sent: {other:?}"),
     }
 }
@@ -87,16 +78,17 @@ async fn named(events: &mut PageEvents) -> bool {
 async fn a_request_sent_is_told_named_as_it_is_decided() {
     // A list's rules block only another site's requests, but name the page's own too.
     let judge = crate::judge::judges::base();
-    judge.replace_block_lists(crate::judge::BlockLists::compile(&[(
-        "https://lists.example/privacy.txt".to_string(),
-        "||w3-reporting.example.com^\n/svc/app/perfMetrics\n".to_string(),
-    )]));
+    judge.replace_block_lists(crate::judge::BlockLists::of(vec![
+        crate::judge::BlockList::compile("||w3-reporting.example.com^\n/svc/app/perfMetrics\n")
+            .unwrap(),
+    ]));
     let policy = Arc::new(PagePolicy::browser(
         &judge,
         "https://www.example.com/r/a/comments/1",
-        &[],
         Vec::new(),
-        None,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
     ));
     let (tell, mut events) = told_through(&policy);
     for (url, is_named) in [
@@ -110,7 +102,7 @@ async fn a_request_sent_is_told_named_as_it_is_decided() {
             kind: RequestKind::Data,
             headers: HeaderMap::new(),
             document: None,
-            named: false,
+            listing: crate::judge::Listing::Clear,
         })
         .unwrap();
         assert_eq!(named(&mut events).await, is_named, "{url}");
@@ -122,16 +114,16 @@ async fn a_request_with_no_referer_is_asked_by_the_document_committed_last() {
     const SCRIPT: &str = "https://ads.example.net/a.js";
     // A list's rule names a host's requests only from another site.
     let judge = crate::judge::judges::base();
-    judge.replace_block_lists(crate::judge::BlockLists::compile(&[(
-        "https://lists.example/ads.txt".to_string(),
-        "||ads.example.net^$third-party\n".to_string(),
-    )]));
+    judge.replace_block_lists(crate::judge::BlockLists::of(vec![
+        crate::judge::BlockList::compile("||ads.example.net^$third-party\n").unwrap(),
+    ]));
     let policy = Arc::new(PagePolicy::browser(
         &judge,
         "https://ads.example.net/",
-        &[],
         Vec::new(),
-        None,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
     ));
     let (tell, mut events) = told_through(&policy);
     tell.send(sent("1", SCRIPT)).unwrap();
@@ -166,9 +158,10 @@ async fn a_request_failed_as_its_body_was_not_read_is_counted_and_not_sent() {
     let policy = Arc::new(PagePolicy::browser(
         &crate::judge::judges::base(),
         "https://a.example/",
-        &[],
         Vec::new(),
-        None,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
     ));
     let (tell, mut events) = told_through(&policy);
     // A browser tells a request it paused as sent first.
@@ -179,6 +172,34 @@ async fn a_request_failed_as_its_body_was_not_read_is_counted_and_not_sent() {
     assert_eq!((requests.sent, requests.body_unread), (0, 1));
 }
 
+/// A browser tells every request it paused as sent: what the policy refused, for any reason, is
+/// failed and not counted sent.
+#[tokio::test]
+async fn a_request_a_browser_fails_as_unread_or_unparsable_is_not_counted_sent() {
+    let policy = Arc::new(PagePolicy::browser(
+        &crate::judge::judges::base(),
+        "https://a.example/",
+        vec![RequestKind::Image],
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
+    ));
+    let (tell, mut events) = told_through(&policy);
+    let image = asked("1", "https://a.example/i.png", RequestKind::Image);
+    let unparsable = asked("2", "http://[::1", RequestKind::Script);
+    let script = asked("3", "https://a.example/app.js", RequestKind::Script);
+    for (asked, decided) in [
+        (image, Decision::Refuse(Refused::Unread)),
+        (unparsable, Decision::Refuse(Refused::Unparsable)),
+        (script, Decision::Send),
+    ] {
+        tell.send(sent(asked.id.unwrap(), asked.url)).unwrap();
+        events.next().await;
+        assert_eq!(policy.decide(asked, None, None).await, decided);
+    }
+    assert_eq!(policy.requests().sent, 1);
+}
+
 #[tokio::test]
 async fn a_next_part_is_held_and_told_until_a_new_document() {
     const FIRST: &str = "https://a.example/svc/more/?after=t3_first0001";
@@ -187,9 +208,10 @@ async fn a_next_part_is_held_and_told_until_a_new_document() {
     let policy = Arc::new(PagePolicy::browser(
         &judge,
         "https://a.example/",
-        &[],
         Vec::new(),
-        None,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
     ));
     assert!(policy.asks().contains(&RequestKind::Data));
     let (tell, page) = mpsc::unbounded_channel();
@@ -209,12 +231,12 @@ async fn a_next_part_is_held_and_told_until_a_new_document() {
             .await,
         Decision::Send
     );
-    assert_eq!(
+    assert!(matches!(
         policy
             .decide(asked("2", NEXT, data), body("{}"), None)
             .await,
-        Decision::Hold
-    );
+        Decision::Hold(_)
+    ));
     assert!(matches!(
         events.next().await,
         Some(PageEvent::RequestHeld { id }) if id == "2"
@@ -249,9 +271,10 @@ async fn a_next_part_a_body_asks_for_is_held() {
     let policy = PagePolicy::browser(
         &judge,
         "https://www.youtube.example/",
-        &[],
         Vec::new(),
-        None,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
     );
     let post = |id: &'static str, sent: &'static str| Asked {
         method: "POST",
@@ -268,7 +291,7 @@ async fn a_next_part_a_body_asks_for_is_held() {
             .await,
         Decision::Send
     );
-    assert_eq!(
+    assert!(matches!(
         policy
             .decide(
                 post("2", "{\"continuation\":\"from-the-first-part-2\"}"),
@@ -276,8 +299,8 @@ async fn a_next_part_a_body_asks_for_is_held() {
                 None
             )
             .await,
-        Decision::Hold
-    );
+        Decision::Hold(_)
+    ));
 }
 
 /// `body` sent with `Content-Encoding: coding` (`gzip`, `br`, `zstd`).
@@ -333,9 +356,10 @@ async fn a_next_part_an_encoded_body_asks_for_is_held() {
         let browser = PagePolicy::browser(
             &judge,
             "https://www.youtube.example/",
-            &[],
             Vec::new(),
-            None,
+            false,
+            crate::engine::equipped::store(),
+            Arc::default(),
         );
         assert_eq!(
             browser
@@ -348,35 +372,39 @@ async fn a_next_part_an_encoded_body_asks_for_is_held() {
             Decision::Send,
             "{coding}"
         );
-        assert_eq!(
-            browser
-                .decide(posted("2", NEXT, &headers, &next), body("{}"), None)
-                .await,
-            Decision::Hold,
+        assert!(
+            matches!(
+                browser
+                    .decide(posted("2", NEXT, &headers, &next), body("{}"), None)
+                    .await,
+                Decision::Hold(_)
+            ),
             "{coding}"
         );
 
-        let relay = PagePolicy::relay(&judge, "https://www.youtube.example/", &[], false, None);
+        let relay = PagePolicy::relay(
+            &judge,
+            "https://www.youtube.example/",
+            crate::engine::equipped::store(),
+        );
         assert_eq!(
             relay
-                .decide(posted("1", NEXT, &headers, &first), None, None)
+                .decide(
+                    posted("1", NEXT, &headers, &first),
+                    body("{\"token\":\"from-the-first-part-2\"}"),
+                    None
+                )
                 .await,
             Decision::Send,
             "{coding}"
         );
-        relay.served(
-            "POST",
-            &Url::parse(NEXT).unwrap(),
-            RequestKind::Data,
-            &headers,
-            Some(&first),
-            &Bytes::from_static(b"{\"token\":\"from-the-first-part-2\"}"),
-        );
-        assert_eq!(
-            relay
-                .decide(posted("2", NEXT, &headers, &next), None, None)
-                .await,
-            Decision::Hold,
+        assert!(
+            matches!(
+                relay
+                    .decide(posted("2", NEXT, &headers, &next), body("{}"), None)
+                    .await,
+                Decision::Hold(_)
+            ),
             "{coding}"
         );
     }
@@ -390,9 +418,10 @@ async fn a_body_that_does_not_decode_carries_no_values() {
     let policy = PagePolicy::browser(
         &judge,
         "https://www.youtube.example/",
-        &[],
         Vec::new(),
-        None,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
     );
     let (gzipped, _) = encoded("gzip", b"");
     assert_eq!(
@@ -427,72 +456,114 @@ async fn a_body_that_does_not_decode_carries_no_values() {
     );
 }
 
-/// A renderer that lays nothing out holds a list's next part though the step's actions scroll.
-#[tokio::test]
-async fn a_light_page_holds_a_next_part_though_its_actions_scroll() {
-    const FIRST: &str = "https://a.example/svc/more/?after=t3_first0001";
-    const NEXT: &str = "https://a.example/svc/more/?after=t3_second002";
-    let judge = crate::judge::judges::base();
-    let policy = PagePolicy::relay(
-        &judge,
-        "https://a.example/",
-        &[Action::Scroll { screens: None }],
-        false,
-        None,
-    );
-    assert!(policy.asks().contains(&RequestKind::Data));
-    policy.served(
-        "GET",
-        &Url::parse(FIRST).unwrap(),
-        RequestKind::Data,
-        &NONE,
-        None,
-        &Bytes::from_static(b"{\"after\":\"t3_second002\"}"),
-    );
-    assert_eq!(
-        policy
-            .decide(asked("2", NEXT, RequestKind::Data), None, None)
-            .await,
-        Decision::Hold
-    );
+const FIRST: &str = "https://a.example/svc/more/?after=t3_first0001";
+const NEXT: &str = "https://a.example/svc/more/?after=t3_second002";
+const THIRD: &str = "https://a.example/svc/more/?after=t3_third0003";
+
+/// Both engines' policies of a page at `a.example`.
+fn both(judge: &Judge) -> [Arc<PagePolicy>; 2] {
+    [
+        Arc::new(PagePolicy::browser(
+            judge,
+            "https://a.example/",
+            Vec::new(),
+            false,
+            crate::engine::equipped::store(),
+            Arc::default(),
+        )),
+        Arc::new(PagePolicy::relay(
+            judge,
+            "https://a.example/",
+            crate::engine::equipped::store(),
+        )),
+    ]
 }
 
-/// A browser's page whose step's actions scroll holds no list's next part.
-#[tokio::test]
-async fn a_browser_page_whose_actions_scroll_holds_nothing() {
-    const FIRST: &str = "https://a.example/svc/more/?after=t3_first0001";
-    const NEXT: &str = "https://a.example/svc/more/?after=t3_second002";
+/// What `policy` decides of the list's part `url` (request `id`), its reply giving `gives`.
+async fn part(policy: &PagePolicy, id: &str, url: &str, gives: &'static str) -> Decision {
+    policy
+        .decide(asked(id, url, RequestKind::Data), body(gives), None)
+        .await
+}
+
+/// A next part asked in an act with a cursor a reply to a request sent before it gave is sent at
+/// once: the act asked for it.
+#[tokio::test(start_paused = true)]
+async fn a_next_part_asked_in_an_act_after_its_cursor_came_is_sent() {
     let judge = crate::judge::judges::base();
-    let policy = PagePolicy::browser(
-        &judge,
-        "https://a.example/",
-        &[Action::Scroll { screens: None }],
-        Vec::new(),
-        None,
-    );
-    let data = RequestKind::Data;
-    assert_eq!(
-        policy
-            .decide(
-                asked("1", FIRST, data),
-                body("{\"after\":\"t3_second002\"}"),
-                None
-            )
-            .await,
-        Decision::Send
-    );
-    assert_eq!(
-        policy
-            .decide(asked("2", NEXT, data), body("{}"), None)
-            .await,
-        Decision::Send
-    );
+    for policy in both(&judge) {
+        let first = part(&policy, "1", FIRST, "{\"after\":\"t3_second002\"}").await;
+        assert_eq!(first, Decision::Send, "{policy:?}");
+        policy.begin();
+        let next = part(&policy, "2", NEXT, "{}").await;
+        assert_eq!(next, Decision::Send, "{policy:?}");
+    }
+}
+
+/// A next part whose cursor came of a request sent in the act in force is the page asking on by
+/// itself: held, and let go (sent) as the next act begins, told so, and kept as sent in that act.
+#[tokio::test(start_paused = true)]
+async fn a_next_part_whose_cursor_came_in_the_act_is_held_until_the_next() {
+    let judge = crate::judge::judges::base();
+    for policy in both(&judge) {
+        let (_tell, mut events) = told_through(&policy);
+        policy.begin();
+        // Each act is told among the page's events as it begins.
+        assert!(matches!(events.next().await, Some(PageEvent::Acted)));
+        let first = part(&policy, "1", FIRST, "{\"after\":\"t3_second002\"}").await;
+        assert_eq!(first, Decision::Send, "{policy:?}");
+        let Decision::Hold(held) = part(&policy, "2", NEXT, "{\"after\":\"t3_third0003\"}").await
+        else {
+            panic!("not held: {policy:?}");
+        };
+        assert!(matches!(
+            events.next().await,
+            Some(PageEvent::RequestHeld { id }) if id == "2"
+        ));
+        let mut released = tokio::spawn(held.released());
+        tokio::task::yield_now().await;
+        assert!((&mut released).now_or_never().is_none(), "no act yet");
+        policy.begin();
+        assert!(released.await.unwrap(), "let go by the act");
+        assert!(matches!(events.next().await, Some(PageEvent::Acted)));
+        assert!(matches!(
+            events.next().await,
+            Some(PageEvent::RequestReleased { id }) if id == "2"
+        ));
+        // Kept as sent in the act that let it go: its reply's cursor, asked for in that act, is
+        // held in turn.
+        let third = part(&policy, "3", THIRD, "{}").await;
+        assert!(matches!(third, Decision::Hold(_)), "{policy:?}");
+    }
+}
+
+/// With no act (the page loading, the default walk, a request without actions) every next part
+/// is held, and held for good once the page's policy is gone.
+#[tokio::test(start_paused = true)]
+async fn with_no_act_every_next_part_is_held_for_good() {
+    let judge = crate::judge::judges::base();
+    for policy in both(&judge) {
+        let first = part(&policy, "1", FIRST, "{\"after\":\"t3_second002\"}").await;
+        assert_eq!(first, Decision::Send, "{policy:?}");
+        let Decision::Hold(held) = part(&policy, "2", NEXT, "{}").await else {
+            panic!("not held: {policy:?}");
+        };
+        drop(policy);
+        assert!(!held.released().await, "no act can come");
+    }
 }
 
 #[tokio::test]
 async fn an_address_that_does_not_parse_is_refused() {
     let judge = tracker_judge();
-    let policy = PagePolicy::browser(&judge, "https://shop.example/p", &[], Vec::new(), None);
+    let policy = PagePolicy::browser(
+        &judge,
+        "https://shop.example/p",
+        Vec::new(),
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
+    );
     assert_eq!(
         policy
             .decide(asked("1", "http://[::1", RequestKind::Script), None, None)
@@ -508,9 +579,10 @@ async fn the_interception_blocks_what_it_names_but_the_document_data_and_images(
     let policy = Arc::new(PagePolicy::browser(
         &judge,
         "https://shop.example/p",
-        &[Action::Scroll { screens: None }],
         Vec::new(),
-        None,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
     ));
     let to = "https://tracker.example/t";
     assert_eq!(
@@ -580,11 +652,12 @@ async fn a_data_request_a_media_item_names_fails_as_media_on_both_engines() {
     let browser = PagePolicy::browser(
         &judge,
         page,
-        &[Action::Scroll { screens: None }],
         Vec::new(),
-        None,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
     );
-    let relay = PagePolicy::relay(&judge, page, &[], false, None);
+    let relay = PagePolicy::relay(&judge, page, crate::engine::equipped::store());
     for policy in [&browser, &relay] {
         assert!(policy.asks().contains(&RequestKind::Data), "{policy:?}");
         for kind in [RequestKind::Data, RequestKind::Media] {
@@ -636,9 +709,10 @@ async fn what_a_request_refused_leaves_is_told_among_the_pages_events() {
     let policy = Arc::new(PagePolicy::browser(
         &judge,
         "https://video.example/watch",
-        &[],
         Vec::new(),
-        None,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
     ));
     let (tell, page) = mpsc::unbounded_channel();
     let mut page = Some(page);
@@ -689,7 +763,11 @@ async fn a_renderer_gets_no_media_and_no_vendors_request() {
         "vendors.yaml",
         "- id: v\n  hosts: ['vendor.example']\n",
     )]);
-    let relay = PagePolicy::relay(&judge, "https://shop.example/p", &[], false, None);
+    let relay = PagePolicy::relay(
+        &judge,
+        "https://shop.example/p",
+        crate::engine::equipped::store(),
+    );
     for kind in [RequestKind::Image, RequestKind::Font, RequestKind::Socket] {
         assert_eq!(
             relay
@@ -713,7 +791,14 @@ async fn a_renderer_gets_no_media_and_no_vendors_request() {
         nr_shared::model::Loads::Whole,
     )
     .left_out(false);
-    let browser = PagePolicy::browser(&judge, "https://shop.example/p", &[], unpictured, None);
+    let browser = PagePolicy::browser(
+        &judge,
+        "https://shop.example/p",
+        unpictured,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
+    );
     assert_eq!(
         browser
             .decide(asked("3", vendors, RequestKind::Script), None, None)
@@ -723,12 +808,24 @@ async fn a_renderer_gets_no_media_and_no_vendors_request() {
     assert_eq!(
         browser
             .decide(
-                asked("4", "https://shop.example/a", RequestKind::Font),
+                asked("4", "https://shop.example/a.png", RequestKind::Image),
                 None,
                 None
             )
             .await,
         Decision::Refuse(Refused::Unread)
+    );
+    // A font goes to a browser's page whether a picture is wanted or not
+    // (2026-12-07: the page sees a font left out fail).
+    assert_eq!(
+        browser
+            .decide(
+                asked("6", "https://shop.example/a.woff2", RequestKind::Font),
+                None,
+                None
+            )
+            .await,
+        Decision::Send
     );
     assert_eq!(
         browser
@@ -745,7 +842,11 @@ async fn a_renderer_gets_no_media_and_no_vendors_request() {
 #[tokio::test]
 async fn a_renderer_sends_no_prefetch_but_a_document() {
     let judge = crate::judge::judges::base();
-    let relay = PagePolicy::relay(&judge, "https://shop.example/p", &[], false, None);
+    let relay = PagePolicy::relay(
+        &judge,
+        "https://shop.example/p",
+        crate::engine::equipped::store(),
+    );
     let mut prefetch = HeaderMap::new();
     prefetch.insert("sec-purpose", "prefetch".parse().unwrap());
     let next = "https://shop.example/next";
@@ -769,13 +870,57 @@ async fn a_renderer_sends_no_prefetch_but_a_document() {
         Decision::Send
     );
     // A browser's prefetch goes on.
-    let browser = PagePolicy::browser(&judge, "https://shop.example/p", &[], Vec::new(), None);
+    let browser = PagePolicy::browser(
+        &judge,
+        "https://shop.example/p",
+        Vec::new(),
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
+    );
     assert_eq!(
         browser
             .decide(asked("4", next, RequestKind::Prefetch), None, None)
             .await,
         Decision::Send
     );
+}
+
+/// What a request asks for tells no stream: one whose Accept names event-stream is a data request,
+/// sent as any other, on both engines; its reply tells whether it is a stream (2026-12-08: logic
+/// fix; the owner picked recognition by the request header, and is asked).
+#[tokio::test]
+async fn a_request_asking_for_an_event_stream_is_a_data_request() {
+    let judge = crate::judge::judges::base();
+    let mut accept = HeaderMap::new();
+    accept.insert(
+        "accept",
+        "application/json, text/event-stream".parse().unwrap(),
+    );
+    let live = "https://shop.example/live/stream";
+    for policy in [
+        PagePolicy::relay(
+            &judge,
+            "https://shop.example/p",
+            crate::engine::equipped::store(),
+        ),
+        PagePolicy::browser(
+            &judge,
+            "https://shop.example/p",
+            Vec::new(),
+            false,
+            crate::engine::equipped::store(),
+            Arc::default(),
+        ),
+    ] {
+        let kind = policy.kind(RequestKind::Data, &accept);
+        assert_eq!(kind, RequestKind::Data);
+        let stream = Asked {
+            headers: &accept,
+            ..asked("1", live, kind)
+        };
+        assert_eq!(policy.decide(stream, None, None).await, Decision::Send);
+    }
 }
 
 #[tokio::test]
@@ -785,7 +930,14 @@ async fn a_browser_never_leaves_out_a_vendors_request() {
         "- id: v\n  hosts: ['vendor.example']\n",
     )]);
     let unread = vec![RequestKind::Image, RequestKind::Font, RequestKind::Media];
-    let browser = PagePolicy::browser(&judge, "https://shop.example/p", &[], unread, None);
+    let browser = PagePolicy::browser(
+        &judge,
+        "https://shop.example/p",
+        unread,
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
+    );
     for kind in [RequestKind::Image, RequestKind::Font] {
         assert_eq!(
             browser
@@ -803,6 +955,311 @@ async fn a_browser_never_leaves_out_a_vendors_request() {
         );
     }
     assert_eq!(browser.requests().vendor_requests, 0);
+}
+
+/// A browser's page sends a vendor's script's posts back to the place it came from, a scrambled
+/// path of the site's own, as the vendor's: named, so no activity, and sent as they are. A renderer
+/// never runs a vendor's script, and learns no place.
+#[tokio::test]
+async fn what_a_vendors_script_sends_back_to_its_own_place_is_the_vendors() {
+    let judge = crate::judge::judges::layered(&[(
+        "vendors.yaml",
+        "- id: v\n  scripts: ['\\bsensorMark\\b']\n",
+    )]);
+    let place = "https://shop.example/v8PzNv/Ctl1/aQ9Ghy";
+    let script = || body("(function () { var sensorMark = {}; })()");
+    let data = |id: &str, url: &str| PageEvent::RequestSent {
+        id: id.into(),
+        url: url.into(),
+        kind: RequestKind::Data,
+        headers: HeaderMap::new(),
+        document: None,
+        listing: crate::judge::Listing::Clear,
+    };
+    let browser = Arc::new(PagePolicy::browser(
+        &judge,
+        "https://shop.example/p",
+        Vec::new(),
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
+    ));
+    let (tell, mut events) = told_through(&browser);
+    tell.send(data("1", place)).unwrap();
+    assert!(!named(&mut events).await, "no script came from it yet");
+    assert_eq!(
+        browser
+            .decide(asked("2", place, RequestKind::Script), script(), None)
+            .await,
+        Decision::Send
+    );
+    tell.send(data("3", place)).unwrap();
+    assert!(!named(&mut events).await, "the script on its way sent nothing");
+    // Its load ended: its text is read then, and its posts are the vendor's.
+    tell.send(PageEvent::RequestEnded {
+        id: "2".into(),
+        ended: Ended::answered(200),
+    })
+    .unwrap();
+    assert!(matches!(
+        events.next().await,
+        Some(PageEvent::RequestEnded { .. })
+    ));
+    tell.send(data("4", place)).unwrap();
+    assert!(named(&mut events).await);
+    let sensor = posted("4", place, &NONE, b"sensor_data=1");
+    assert_eq!(
+        browser.decide(sensor, body("{}"), None).await,
+        Decision::Send
+    );
+    tell.send(data("5", "https://shop.example/api/cart"))
+        .unwrap();
+    assert!(!named(&mut events).await, "the site's own");
+
+    let relay = Arc::new(PagePolicy::relay(
+        &judge,
+        "https://shop.example/p",
+        crate::engine::equipped::store(),
+    ));
+    let (tell, mut events) = told_through(&relay);
+    assert_eq!(
+        relay
+            .decide(asked("2", place, RequestKind::Script), script(), None)
+            .await,
+        Decision::Send
+    );
+    tell.send(data("3", place)).unwrap();
+    assert!(!named(&mut events).await);
+}
+
+/// The policy hears a page's events as its tool tells them, whatever the page's driver does: a
+/// script's text is read as its load ends though no one reads the events yet, while the browser
+/// still holds it, and its posts are the vendor's once the browser no longer does (2026-12-08:
+/// logic fix; the page committed another document meanwhile).
+#[tokio::test]
+async fn a_scripts_text_is_read_as_its_load_ends_though_the_driver_reads_nothing() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let judge = crate::judge::judges::layered(&[(
+        "vendors.yaml",
+        "- id: v\n  scripts: ['\\bsensorMark\\b']\n",
+    )]);
+    let place = "https://shop.example/v8PzNv/Ctl1/aQ9Ghy";
+    // The browser holds the script's body until the page commits another document.
+    let held = Arc::new(AtomicBool::new(true));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let script: Option<ReadBody> = {
+        let (held, reads) = (held.clone(), reads.clone());
+        Some(Box::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let held = held.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if held {
+                    Ok(Bytes::from_static(b"var sensorMark = {};"))
+                } else {
+                    Err("No resource with given identifier found".to_string())
+                }
+            })
+        }))
+    };
+    let browser = Arc::new(PagePolicy::browser(
+        &judge,
+        "https://shop.example/p",
+        Vec::new(),
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
+    ));
+    let (tell, mut events) = told_through(&browser);
+    assert_eq!(
+        browser
+            .decide(asked("2", place, RequestKind::Script), script, None)
+            .await,
+        Decision::Send
+    );
+    tell.send(PageEvent::RequestEnded {
+        id: "2".into(),
+        ended: Ended::answered(200),
+    })
+    .unwrap();
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "read as its load ended");
+    // The page commits another document: the body is gone, and its posts are the vendor's.
+    held.store(false, Ordering::SeqCst);
+    tell.send(PageEvent::RequestSent {
+        id: "3".into(),
+        url: place.into(),
+        kind: RequestKind::Data,
+        headers: HeaderMap::new(),
+        document: None,
+        listing: crate::judge::Listing::Clear,
+    })
+    .unwrap();
+    assert!(matches!(
+        events.next().await,
+        Some(PageEvent::RequestEnded { .. })
+    ));
+    assert!(named(&mut events).await, "its post");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "read once");
+}
+
+/// A page that loads the least (an earn) sends nothing to another site than the document asking
+/// for it, but an anti-bot vendor's: its own site's and a sister site's go, and its main document;
+/// what it withholds is counted.
+#[tokio::test]
+async fn a_page_sending_only_its_own_site_refuses_and_counts_another_sites_requests() {
+    let judge = crate::judge::judges::layered(&[(
+        "vendors.yaml",
+        "- id: v\n  hosts: ['vendor.example']\n",
+    )]);
+    let page = "https://www.amazon.com/dp/1";
+    let policy = |own_site_only| {
+        PagePolicy::browser(
+            &judge,
+            page,
+            Vec::new(),
+            own_site_only,
+            crate::engine::equipped::store(),
+            Arc::default(),
+        )
+    };
+    let (own_only, every_site) = (policy(true), policy(false));
+    // It asks about every kind, any of which may go to another site.
+    for kind in RequestKind::VARIANTS {
+        assert!(own_only.asks().contains(kind), "{kind:?}");
+    }
+    let frame = |id, url| Asked {
+        main_frame: false,
+        ..asked(id, url, RequestKind::Document)
+    };
+    let other = [
+        asked(
+            "1",
+            "https://www.googletagmanager.com/gtm.js",
+            RequestKind::Script,
+        ),
+        asked("2", "https://fonts.example/f.css", RequestKind::Style),
+        asked(
+            "3",
+            "https://api.tracker.example/collect",
+            RequestKind::Data,
+        ),
+        asked("4", "https://px.tracker.example/p", RequestKind::Ping),
+        frame("5", "https://widgets.example/w.html"),
+    ];
+    for asked in other {
+        assert_eq!(
+            own_only.decide(asked, None, None).await,
+            Decision::Refuse(Refused::OtherSite),
+            "{}",
+            asked.url
+        );
+        assert_eq!(
+            every_site.decide(asked, None, None).await,
+            Decision::Send,
+            "{}",
+            asked.url
+        );
+    }
+    let sent = [
+        // Its anti-bot vendor's, a frame of its own too.
+        asked("6", "https://vendor.example/s.js", RequestKind::Script),
+        frame("7", "https://captcha.vendor.example/c.html"),
+        // Its own site's, and a sister site's by brand.
+        asked("8", "https://images.amazon.com/a.css", RequestKind::Style),
+        asked("9", "https://m.media-amazon.com/x.js", RequestKind::Script),
+        asked("10", "https://www.amazon.com/api", RequestKind::Data),
+        // Its main document, wherever it goes.
+        asked("11", "https://www.other.example/", RequestKind::Document),
+    ];
+    for asked in sent {
+        assert_eq!(
+            own_only.decide(asked, None, None).await,
+            Decision::Send,
+            "{}",
+            asked.url
+        );
+    }
+    // A request a frame's document asks for is judged against that document, by its `Referer`.
+    let mut by_frame = HeaderMap::new();
+    by_frame.insert(REFERER, "https://widgets.example/w.html".parse().unwrap());
+    let from_frame = |url| Asked {
+        headers: &by_frame,
+        main_frame: false,
+        ..asked("12", url, RequestKind::Script)
+    };
+    assert_eq!(
+        own_only
+            .decide(from_frame("https://widgets.example/w.js"), None, None)
+            .await,
+        Decision::Send
+    );
+    assert_eq!(
+        own_only
+            .decide(from_frame("https://www.amazon.com/a.js"), None, None)
+            .await,
+        Decision::Refuse(Refused::OtherSite)
+    );
+    let counted = own_only.requests();
+    assert_eq!((counted.other_site, counted.blocked), (6, 0));
+    assert_eq!(every_site.requests().other_site, 0);
+    assert!(every_site.requests().other_site_hosts.is_empty());
+}
+
+/// A page that loads the least sends a request to a shared hosting domain's host (the base seed's
+/// `cloudfront.net`) as its own site's, and notes the hosts of another site's requests it
+/// withheld, each once.
+#[tokio::test]
+async fn a_page_sending_only_its_own_site_sends_shared_hosting_and_notes_the_hosts_it_withheld() {
+    let judge = crate::judge::judges::layered(&[]);
+    let own_only = PagePolicy::browser(
+        &judge,
+        "https://www.shop.example/p/1",
+        Vec::new(),
+        true,
+        crate::engine::equipped::store(),
+        Arc::default(),
+    );
+    for asked in [
+        asked(
+            "1",
+            "https://d1234.cloudfront.net/app.js",
+            RequestKind::Script,
+        ),
+        asked("2", "https://cloudfront.net/app.css", RequestKind::Style),
+    ] {
+        assert_eq!(
+            own_only.decide(asked, None, None).await,
+            Decision::Send,
+            "{}",
+            asked.url
+        );
+    }
+    for (id, url) in [
+        ("3", "https://px.tracker.example/p.js"),
+        ("4", "https://cdn.tracker.example/t.js"),
+        ("5", "https://px.tracker.example/q.js"),
+        ("6", "https://evilcloudfront.net/a.js"),
+    ] {
+        assert_eq!(
+            own_only
+                .decide(asked(id, url, RequestKind::Script), None, None)
+                .await,
+            Decision::Refuse(Refused::OtherSite),
+            "{url}"
+        );
+    }
+    let counted = own_only.requests();
+    assert_eq!(counted.other_site, 4);
+    assert_eq!(
+        counted.other_site_hosts,
+        [
+            "cdn.tracker.example",
+            "evilcloudfront.net",
+            "px.tracker.example"
+        ]
+    );
 }
 
 // The resource store's row.
@@ -876,9 +1333,7 @@ async fn relay_asks(
     let policy = Arc::new(PagePolicy::relay(
         judge,
         "https://shop.example/p",
-        &[],
-        false,
-        Some(store.clone()),
+        store.clone(),
     ));
     let decision = policy
         .decide(
@@ -901,19 +1356,14 @@ fn app_ended() -> PageEvent {
 async fn the_relay_asks_the_store_of_scripts_and_styles_a_browser_of_fonts_too() {
     let judge = crate::judge::judges::base();
     let (_, store) = shared_store();
-    let relay = PagePolicy::relay(
-        &judge,
-        "https://shop.example/p",
-        &[],
-        false,
-        Some(store.clone()),
-    );
+    let relay = PagePolicy::relay(&judge, "https://shop.example/p", store.clone());
     let browser = PagePolicy::browser(
         &judge,
         "https://shop.example/p",
-        &[],
         Vec::new(),
-        Some(store),
+        false,
+        store,
+        Arc::default(),
     );
     for kind in [RequestKind::Script, RequestKind::Style] {
         assert!(relay.asks().contains(&kind));
@@ -977,7 +1427,7 @@ async fn a_context_that_brought_it_already_only_sends() {
     assert_eq!(decision, Decision::Send);
     assert!(again.records().sent.is_empty());
     // A tool that cannot tell the cookies is not asked of the store.
-    let other = PagePolicy::relay(&judge, "https://shop.example/p", &[], false, Some(store));
+    let other = PagePolicy::relay(&judge, "https://shop.example/p", store);
     assert_eq!(
         other
             .decide(asked_in("1", APP, RequestKind::Script, "b"), None, None)
@@ -985,6 +1435,164 @@ async fn a_context_that_brought_it_already_only_sends() {
         Decision::Send
     );
     assert!(other.records().sent.is_empty());
+}
+
+// A style sheet the page's current document already loaded.
+
+const SHEET: &str = "https://shop.example/shadow.css";
+
+fn sheet_sent(id: &str) -> PageEvent {
+    PageEvent::RequestSent {
+        id: id.into(),
+        url: SHEET.into(),
+        kind: RequestKind::Style,
+        headers: HeaderMap::new(),
+        document: None,
+        listing: crate::judge::Listing::Clear,
+    }
+}
+
+fn sheet_ended(id: &str, ended: Ended) -> PageEvent {
+    PageEvent::RequestEnded {
+        id: id.into(),
+        ended,
+    }
+}
+
+/// How the relay tells a load of [`SHEET`] ended: its reply as it came, a cookie set, its body
+/// decoded in hand.
+fn sheet_came() -> Ended {
+    let mut ended = Ended::answered(200);
+    ended
+        .headers
+        .insert("content-type", "text/css".parse().unwrap());
+    ended
+        .headers
+        .insert("content-encoding", "br".parse().unwrap());
+    ended
+        .headers
+        .insert("set-cookie", "exp=1; Path=/".parse().unwrap());
+    ended.body = Some(Bytes::from_static(b"p{}"));
+    ended
+}
+
+/// What `policy` decides of the page's request `id` for [`SHEET`], `method` asked of `kind`, the
+/// store not asked (no cookies told).
+async fn sheet_asked(policy: &PagePolicy, id: &str, method: &str, kind: RequestKind) -> Decision {
+    let asked = Asked {
+        method,
+        ..asked(id, SHEET, kind)
+    };
+    policy.decide(asked, None, None).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sheet_the_document_loaded_is_given_again_until_another_commits() {
+    let judge = crate::judge::judges::base();
+    let (_, store) = shared_store();
+    let policy = Arc::new(PagePolicy::relay(&judge, "https://shop.example/p", store));
+    assert_eq!(
+        sheet_asked(&policy, "1", "GET", RequestKind::Style).await,
+        Decision::Send
+    );
+    tell(
+        &policy,
+        vec![sheet_sent("1"), sheet_ended("1", sheet_came())],
+    )
+    .await;
+
+    let Decision::Serve(served) = sheet_asked(&policy, "2", "GET", RequestKind::Style).await else {
+        panic!("given again");
+    };
+    assert_eq!(&served.body[..], b"p{}");
+    assert_eq!(served.headers["content-type"], "text/css");
+    // The load that brought it set its cookies, and its body is decoded.
+    assert!(!served.headers.contains_key("set-cookie"));
+    assert!(!served.headers.contains_key("content-encoding"));
+    // Given, and told as sent and ended at once, it is counted as the store's are, not as sent.
+    policy.given(&served);
+    let given = Ended {
+        headers: served.headers.clone(),
+        body: Some(served.body.clone()),
+        ..Ended::answered(200)
+    };
+    tell(&policy, vec![sheet_sent("2"), sheet_ended("2", given)]).await;
+    let counts = policy.requests();
+    assert_eq!(
+        (
+            counts.sent,
+            counts.from_store,
+            counts.from_memory,
+            counts.from_memory_bytes
+        ),
+        (1, 0, 1, 3),
+        "counted as given from memory, not the store's"
+    );
+    // A style sheet's GET alone.
+    assert_eq!(
+        sheet_asked(&policy, "3", "POST", RequestKind::Style).await,
+        Decision::Send
+    );
+    assert_eq!(
+        sheet_asked(&policy, "4", "GET", RequestKind::Script).await,
+        Decision::Send
+    );
+    assert!(matches!(
+        sheet_asked(&policy, "5", "GET", RequestKind::Style).await,
+        Decision::Serve(_)
+    ));
+
+    // Another document begins anew: its load of the sheet is sent.
+    tell(
+        &policy,
+        vec![PageEvent::Committed {
+            url: "https://shop.example/q".into(),
+            error_page: false,
+        }],
+    )
+    .await;
+    assert_eq!(
+        sheet_asked(&policy, "6", "GET", RequestKind::Style).await,
+        Decision::Send
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sheet_whose_load_failed_or_whose_body_a_browser_holds_is_sent_again() {
+    let judge = crate::judge::judges::base();
+    let not_found = Ended {
+        body: Some(Bytes::from_static(b"not found")),
+        ..Ended::answered(404)
+    };
+    for ended in [not_found, Ended::failed(false)] {
+        let (_, store) = shared_store();
+        let policy = Arc::new(PagePolicy::relay(&judge, "https://shop.example/p", store));
+        tell(&policy, vec![sheet_sent("1"), sheet_ended("1", ended)]).await;
+        assert_eq!(
+            sheet_asked(&policy, "2", "GET", RequestKind::Style).await,
+            Decision::Send
+        );
+    }
+    // A browser tells no body as a request ends: it holds it, and gives a sheet its page asks for
+    // again from its memory cache.
+    let (_, store) = shared_store();
+    let policy = Arc::new(PagePolicy::browser(
+        &judge,
+        "https://shop.example/p",
+        Vec::new(),
+        false,
+        store,
+        Arc::default(),
+    ));
+    let held = Ended {
+        body: None,
+        ..sheet_came()
+    };
+    tell(&policy, vec![sheet_sent("1"), sheet_ended("1", held)]).await;
+    assert_eq!(
+        sheet_asked(&policy, "2", "GET", RequestKind::Style).await,
+        Decision::Send
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -997,19 +1605,14 @@ async fn a_vendors_unread_or_blocked_request_never_reaches_the_store() {
         ("vendors.yaml", "- id: v\n  hosts: ['vendor.example']\n"),
     ]);
     let (_, store) = shared_store();
-    let relay = PagePolicy::relay(
-        &judge,
-        "https://shop.example/p",
-        &[],
-        false,
-        Some(store.clone()),
-    );
+    let relay = PagePolicy::relay(&judge, "https://shop.example/p", store.clone());
     let browser = PagePolicy::browser(
         &judge,
         "https://shop.example/p",
-        &[],
         vec![RequestKind::Style],
-        Some(store),
+        false,
+        store,
+        Arc::default(),
     );
     let script = RequestKind::Script;
     let vendors = "https://vendor.example/v.js";
@@ -1053,7 +1656,7 @@ async fn a_vendors_unread_or_blocked_request_never_reaches_the_store() {
 async fn a_request_a_page_script_added_a_header_to_is_not_shared() {
     let judge = crate::judge::judges::base();
     let (_, store) = shared_store();
-    let relay = PagePolicy::relay(&judge, "https://shop.example/p", &[], false, Some(store));
+    let relay = PagePolicy::relay(&judge, "https://shop.example/p", store);
     let mut headers = HeaderMap::new();
     headers.insert("x-requested-with", "XMLHttpRequest".parse().unwrap());
     let asked = Asked {
@@ -1078,9 +1681,10 @@ async fn browser_keeps(
     let policy = Arc::new(PagePolicy::browser(
         judge,
         "https://shop.example/p",
-        &[],
         Vec::new(),
-        Some(store),
+        false,
+        store,
+        Arc::default(),
     ));
     let read: Option<ReadBody> = Some(Box::new(move || {
         Box::pin(async move { body.map(Bytes::from_static).map_err(str::to_string) })
@@ -1148,9 +1752,10 @@ async fn a_redirect_told_before_its_next_hop_is_asked_keeps_nothing_either() {
     let policy = Arc::new(PagePolicy::browser(
         &judge,
         "https://shop.example/p",
-        &[],
         Vec::new(),
-        Some(store),
+        false,
+        store,
+        Arc::default(),
     ));
     tell(
         &policy,

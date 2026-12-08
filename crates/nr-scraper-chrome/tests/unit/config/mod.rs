@@ -2,8 +2,8 @@ use nr_shared::config::ConfigFile;
 
 use super::*;
 
-fn load(text: &str) -> Result<Config, String> {
-    Config::load(&ConfigFile::from_text("config.yaml", text)).map_err(|err| err.to_string())
+fn load(text: &str) -> Result<Chrome, String> {
+    super::load(&ConfigFile::from_text("config.yaml", text)).map_err(|err| err.to_string())
 }
 
 #[test]
@@ -12,7 +12,7 @@ fn example_file_parses() {
         "config.example.yaml",
         include_str!("../../../../../config.example.yaml"),
     );
-    Config::load(&file).unwrap();
+    super::load(&file).unwrap();
 }
 
 #[tokio::test]
@@ -30,7 +30,7 @@ async fn source_is_required_and_defaults_apply() {
         PathBuf::from("/opt/google/chrome/chrome")
     );
     assert_eq!(cfg.browser.launch.launcher, None);
-    assert_eq!(cfg.browser.launch.window, (1366, 768));
+    assert_eq!(cfg.window, Window::sized(1366, 768));
     assert!(cfg.browser.launch.headless);
 
     let err = load("heavy: {}\n").unwrap_err();
@@ -108,6 +108,8 @@ fn debugger_address_requires_a_host_and_port() {
     assert!(err.contains("only one"), "{err}");
 }
 
+/// The window is every page's, whichever way the browser is reached: one
+/// reached at its address too.
 #[test]
 fn written_values_are_taken() {
     let cfg = load(
@@ -117,5 +119,5 @@ fn written_values_are_taken() {
     .unwrap();
     assert!(matches!(cfg.browser.source, Source::Connect(ref url) if url == "http://b:9222"));
     assert!(!cfg.browser.launch.headless);
-    assert_eq!(cfg.browser.launch.window, (1280, 800));
+    assert_eq!(cfg.window, Window::sized(1280, 800));
 }

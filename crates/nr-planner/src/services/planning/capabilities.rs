@@ -24,11 +24,23 @@ impl<'a> Rungs<'a> {
         }
     }
 
-    /// The configuration key that names the kinds.
-    pub(crate) fn key(self) -> &'static str {
+    /// Why no kind of them serves `what` (a request, a task and what it asks), with the kinds live
+    /// and those the configuration names: one wording, at the request and at the plan.
+    pub(crate) fn none_serves(self, snap: &Snapshot, what: &str) -> String {
+        let running: Vec<&str> = snap.scrapers.keys().map(ScraperKind::as_str).collect();
+        let listed: Vec<&str> = self.ladder().0.iter().map(ScraperKind::as_str).collect();
         match self {
-            Rungs::Ladder(_) => "planner.ladder",
-            Rungs::FileKind(_) => "planner.files_kind",
+            Rungs::Ladder(_) => format!(
+                "no live scraper planner.ladder lists can serve {what}; live scrapers: [{}]; \
+                 planner.ladder: [{}]",
+                running.join(", "),
+                listed.join(", ")
+            ),
+            Rungs::FileKind(_) => format!(
+                "planner.files_kind, {}, is not live or cannot serve {what}; live scrapers: [{}]",
+                listed.join(", "),
+                running.join(", ")
+            ),
         }
     }
 }
@@ -72,12 +84,6 @@ pub(super) fn candidates(
     let able = serving(&[]);
     // The request was accepted against the same registry.
     if able.is_empty() {
-        let running: Vec<&str> = snap
-            .scrapers
-            .keys()
-            .map(nr_shared::model::ScraperKind::as_str)
-            .collect();
-        let listed: Vec<&str> = ladder.0.iter().map(ScraperKind::as_str).collect();
         let asked = format!(
             "formats: {}{}",
             Format::join(formats),
@@ -88,20 +94,7 @@ pub(super) fn candidates(
                 format!("; actions: {}", names.join(", "))
             }
         );
-        let message = match rungs {
-            Rungs::Ladder(_) => format!(
-                "no live scraper planner.ladder lists can serve this task ({asked}); \
-                 live scrapers: [{}]; planner.ladder: [{}]",
-                running.join(", "),
-                listed.join(", ")
-            ),
-            Rungs::FileKind(_) => format!(
-                "planner.files_kind, {}, is not live or cannot serve this task ({asked}); \
-                 live scrapers: [{}]",
-                listed.join(", "),
-                running.join(", ")
-            ),
-        };
+        let message = rungs.none_serves(snap, &format!("this task ({asked})"));
         return Err(Failure::new(FailureReason::Unavailable, message));
     }
     if exits != Exits::Proxies {
@@ -110,7 +103,7 @@ pub(super) fn candidates(
     let through = serving(&[Feature::Proxy]);
     if through.is_empty() {
         return Err(Failure::new(
-            FailureReason::Engine,
+            FailureReason::Unavailable,
             "proxies.use_local is false, so this task must go through a proxy seed, \
              and no live scraper able to serve it can route through a proxy",
         ));

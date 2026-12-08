@@ -13,11 +13,11 @@ use super::scenarios::{
 use super::*;
 use crate::model::made_up_kinds::{heavy_a, light_a};
 use crate::model::{
-    Answer, Ended, FailureReason, GroupKey, Means, ProxyKind, ProxyRef, ScraperKind, SessionRef,
-    Timings, Verdict,
+    Answer, Ended, Failure, FailureReason, GroupKey, Means, ProxyKind, ProxyRef, ScraperKind,
+    SessionRef, StepId, StepRecord, TaskEnd, Timings, Verdict, WaitedOn,
 };
-use crate::pool::{self, Claimed, MemoryPoolStore, PoolStore};
-use crate::proxy_pool::StepMark;
+use crate::pool::{self, Claimed, Handled, ItemState, MemoryPoolStore, PoolStore};
+use crate::proxy_pool::{ExitAddress, StepMark, TokenDrop};
 
 const DEADLINE: u64 = scenarios::DEADLINE;
 
@@ -144,6 +144,7 @@ async fn world() -> World {
         place: None,
         group: None,
         exit_ip: None,
+        token: None,
     });
     assert_eq!(
         tasks
@@ -307,6 +308,7 @@ async fn a_win_hands_the_task_back_with_the_write_that_records_it() {
                 id: &item,
             },
             parses: &[],
+            dead_session: None,
             now_ms: 3_000,
         })
         .await
@@ -387,6 +389,39 @@ async fn a_session_that_got_a_whole_page_is_proven() {
     );
 }
 
+/// Owner, 2026-12-08: a session whose page met a check before it, which the step got past, was
+/// refused at its age: it leaves the pool with the win's record, unproven, and the page is
+/// delivered.
+#[tokio::test]
+async fn a_session_whose_page_met_a_check_first_leaves_the_pool_with_the_win() {
+    let w = world().await;
+    pick(&w, light_a()).await;
+    let mut past = record(&w, 0, None);
+    past.passed_check = Some(crate::model::CheckId::from_static("passes-by-itself"));
+    w.report(&past, 2_000).await;
+    w.report(&past, 2_050).await;
+    w.store.inspect(|s| {
+        assert_eq!(s.discarded_sessions, vec!["k".to_string()]);
+        assert!(s.proven_sessions.is_empty(), "no proof of the session");
+    });
+    assert_eq!(task(&w).winner, Some(0), "the step won all the same");
+}
+
+/// Owner, 2026-12-08: a session whose page met a check first is dead whatever
+/// its step ended with: a failure whose row kills no session leaves it out of the pool too.
+#[tokio::test]
+async fn a_session_whose_page_met_a_check_first_leaves_the_pool_with_any_failure() {
+    let w = world().await;
+    pick(&w, light_a()).await;
+    let mut past = record(&w, 0, failed(FailureReason::Timeout));
+    past.passed_check = Some(crate::model::CheckId::from_static("passes-by-itself"));
+    w.report(&past, 2_000).await;
+    w.store.inspect(|s| {
+        assert_eq!(s.discarded_sessions, vec!["k".to_string()]);
+        assert!(s.proven_sessions.is_empty(), "no proof of the session");
+    });
+}
+
 #[tokio::test]
 async fn the_sites_own_404_is_the_tasks_result_and_teaches_nothing() {
     let w = world().await;
@@ -464,13 +499,18 @@ async fn a_wiped_task_only_learns() {
     canceled.verdict = Some(Verdict::whole());
     canceled.page_opened = true;
     w.report(&canceled, 1).await;
-    // Cancelled before its page was judged: nothing.
-    w.report(&record(&w, 2, failed(FailureReason::Canceled)), 1)
-        .await;
+    // Cancelled before its document came: nothing (one whose document came counts its kind's time
+    // to it, owner, 2026-12-08).
+    let mut early = record(&w, 2, failed(FailureReason::Canceled));
+    early.timings = Timings {
+        total_ms: 500,
+        ..Timings::default()
+    };
+    w.report(&early, 1).await;
     assert_eq!(
         store.inspect(|s| s.learned.len()),
         2,
-        "a cancelled step judged counts how long it ran, one not judged nothing"
+        "a cancelled step judged counts how long it ran, one with nothing come nothing"
     );
     assert!(store.inspect(|s| s.tasks.is_empty()), "nothing recreated");
 }
@@ -510,7 +550,7 @@ async fn a_rate_limit_slows_the_seed_is_not_learned_and_the_task_moves_on() {
                 StepMark::Refused
             ),
         ],
-        "a block blamed on the exit marks its seed refused"
+        "an address denied marks its seed refused"
     );
     let seeds: Vec<_> = w.store.inspect(|s| {
         s.learned
@@ -541,6 +581,76 @@ async fn a_rate_limit_slows_the_seed_is_not_learned_and_the_task_moves_on() {
         take_tasks(&w).await,
         1,
         "handed back to the planners as for any failure"
+    );
+}
+
+/// The site refusing a visitor through a seed, new or carrying a session, marks the seed nothing
+/// but the site's reply: the refusal is its kind's or its session's (owner, 2026-12-08).
+#[tokio::test]
+async fn a_refused_visitor_marks_its_seed_nothing_but_a_reply() {
+    let w = world().await;
+    pick(&w, light_a()).await;
+    pick(&w, heavy_a()).await;
+    let mut carrying = through(record(&w, 0, failed(FailureReason::Blocked)), "local");
+    carrying.state = crate::model::RouteState::Session;
+    w.report(&carrying, 2_000).await;
+    let mut new = through(record(&w, 1, failed(FailureReason::Blocked)), "isp");
+    new.state = crate::model::RouteState::New;
+    w.report(&new, 2_100).await;
+    assert_eq!(
+        w.store.inspect(|s| s.marks.clone()),
+        vec![
+            (
+                "local".to_string(),
+                None,
+                "https://a.example".to_string(),
+                StepMark::Replied
+            ),
+            (
+                "isp".to_string(),
+                Some(GroupKey::from_written("s:isp".into())),
+                "https://a.example".to_string(),
+                StepMark::Replied
+            ),
+        ]
+    );
+}
+
+/// A step's end that drops the site's token drops it in the write that records the end, the token
+/// its step went out with; another end leaves it, and a replay drops nothing more (routes.md, **A
+/// site's token on a rotating seed**).
+#[tokio::test]
+async fn a_refusal_through_a_rotating_seed_drops_the_sites_token_with_the_end() {
+    let w = world().await;
+    pick(&w, light_a()).await;
+    pick(&w, heavy_a()).await;
+    let with_token = |mut o: StepRecord, token: &str| {
+        o.site_token = Some(token.into());
+        o
+    };
+    let timed_out = with_token(
+        through(record(&w, 0, failed(FailureReason::Timeout)), "rot"),
+        "t0",
+    );
+    w.report(&timed_out, 2_000).await;
+    assert!(
+        w.store.inspect(|s| s.dropped_tokens.clone()).is_empty(),
+        "a timeout leaves the token"
+    );
+    let refused = with_token(
+        through(record(&w, 1, failed(FailureReason::ExitRefused)), "rot"),
+        "t1",
+    );
+    for _ in 0..2 {
+        w.report(&refused, 2_100).await;
+    }
+    assert_eq!(
+        w.store.inspect(|s| s.dropped_tokens.clone()),
+        [TokenDrop {
+            origin: "https://a.example".into(),
+            address: ExitAddress::through("rot", "t1"),
+        }],
+        "dropped once, with the end"
     );
 }
 
@@ -583,15 +693,37 @@ async fn proxy_failures_and_successes_mark_the_seed_once() {
     );
 }
 
+/// A step cancelled at its exit marks it held up once it went late there (2026-12-07: steps
+/// cancelled at 3 s on a proxy's `CONNECT` left no mark); one cancelled there before marks nothing.
 #[tokio::test]
-async fn cancelled_steps_mark_nothing_and_wiped_tasks_still_mark() {
+async fn cancelled_steps_mark_their_exit_held_up_once_late_there_and_wiped_tasks_still_mark() {
     let w = world().await;
-    w.report(
-        &through(record(&w, 0, failed(FailureReason::Canceled)), "isp"),
-        2_000,
-    )
-    .await;
-    assert!(w.store.inspect(|s| s.marks.is_empty()));
+    let at_exit = |step| {
+        let canceled = Failure::new(FailureReason::Canceled, "step canceled");
+        let mut o = through(
+            record(&w, step, Some(canceled.waiting_on(WaitedOn::Exit))),
+            "isp",
+        );
+        o.http_status = None;
+        o
+    };
+    w.report(&at_exit(0), 2_000).await;
+    assert!(
+        w.store.inspect(|s| s.marks.is_empty()),
+        "cancelled at its exit before it went late"
+    );
+    let mut held_up = at_exit(1);
+    held_up.late = Some(WaitedOn::Exit);
+    w.report(&held_up, 2_000).await;
+    assert_eq!(
+        w.store.inspect(|s| s.marks.clone()),
+        vec![(
+            "isp".to_string(),
+            Some(GroupKey::from_written("s:isp".into())),
+            "https://a.example".to_string(),
+            StepMark::HeldUp
+        )]
+    );
 
     let store = Arc::new(MemoryTaskStore::default());
     let gone = World {

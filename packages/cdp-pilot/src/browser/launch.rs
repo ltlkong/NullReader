@@ -112,7 +112,6 @@ impl Process {
     ///     launcher: None,
     ///     headless: true,
     ///     no_sandbox: false,
-    ///     window: (1280, 839),
     /// };
     /// let launch = settings.launch(
     ///     &Build::with_switches(Vec::new()),

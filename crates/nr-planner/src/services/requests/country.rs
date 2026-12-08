@@ -2,21 +2,22 @@
 
 use std::net::Ipv4Addr;
 
-use nr_shared::model::{CountryChoice, UrlPlace};
-use nr_shared::site::{NormalizedUrl, site};
+use nr_shared::model::{Country, CountryChoice, UrlPlace};
+use nr_shared::site::site;
 
-/// The country of a task for `url` whose request named `named` (none: it named none), and how it
-/// was chosen.
-pub(super) fn choose(
-    url: &NormalizedUrl,
-    named: Option<String>,
-    serves: impl Fn(&str) -> bool,
-    default: &str,
-) -> (String, CountryChoice) {
+/// The country of a task for the address of `host` and `path` whose request named `named` (none:
+/// it named none), and how it was chosen.
+pub(crate) fn choose(
+    host: &str,
+    path: &str,
+    named: Option<Country>,
+    serves: impl Fn(Country) -> bool,
+    default: Country,
+) -> (Country, CountryChoice) {
     if let Some(named) = named {
         return (named, CountryChoice::Named);
     }
-    match signs(&url.host, &url.path).find(|sign| serves(&sign.country)) {
+    match signs(host, path).find(|sign| serves(sign.country)) {
         Some(Sign {
             country,
             place,
@@ -28,13 +29,13 @@ pub(super) fn choose(
                 written: written.to_string(),
             },
         ),
-        None => (default.to_string(), CountryChoice::Default),
+        None => (default, CountryChoice::Default),
     }
 }
 
 /// A country a URL shows: its code, where, and what is written there.
 struct Sign<'a> {
-    country: String,
+    country: Country,
     place: UrlPlace,
     written: &'a str,
 }
@@ -69,8 +70,8 @@ fn signs<'a>(host: &'a str, path: &'a str) -> impl Iterator<Item = Sign<'a>> {
     })
 }
 
-/// The country a label or a path segment names, its code upper case.
-fn country_of(written: &str) -> Option<String> {
+/// The country a label or a path segment names.
+fn country_of(written: &str) -> Option<Country> {
     let mut parts = written.trim().split(['-', '_']);
     let first = parts.next()?;
     let region = match (parts.next(), parts.next(), parts.next()) {
@@ -79,13 +80,10 @@ fn country_of(written: &str) -> Option<String> {
         (Some(script), Some(region), None) if is_language(first) && letters(script, 4) => region,
         _ => return None,
     };
-    if !letters(region, 2) {
-        return None;
-    }
-    let region = region.to_ascii_uppercase();
+    let region = Country::parse(region).ok()?;
     // The United Kingdom's code is GB; `uk` is its country-code domain's.
     Some(if region == "UK" {
-        "GB".to_string()
+        Country::from_static("GB")
     } else {
         region
     })

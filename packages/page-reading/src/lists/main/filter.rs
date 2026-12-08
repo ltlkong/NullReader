@@ -1,6 +1,6 @@
 //! Repetition that is not data.
 
-use html_markdown::{Element, Reason};
+use doc_markdown::{Element, Reason};
 
 use super::PageSide;
 use crate::dom::Dom;
@@ -78,7 +78,7 @@ impl Context {
 
 /// Sequences of paragraphs, headings and inline elements (an article body), or bullet points that
 /// are plain text.
-pub fn is_running_text(dom: &Dom<'_>, items: &[Item]) -> bool {
+pub(crate) fn is_running_text(dom: &Dom<'_>, items: &[Item]) -> bool {
     // Link roots are excluded: siblings that are each one `<a>` are a link list, not prose.
     let roots_are = |tags: &[&str]| {
         items.iter().flatten().all(|&ix| {
@@ -99,7 +99,7 @@ pub fn is_running_text(dom: &Dom<'_>, items: &[Item]) -> bool {
 }
 
 /// Page numbers and next/previous links.
-pub fn is_pagination(dom: &Dom<'_>, items: &[Item], side: &dyn PageSide) -> bool {
+pub(crate) fn is_pagination(dom: &Dom<'_>, items: &[Item], side: &dyn PageSide) -> bool {
     let pager_like = items
         .iter()
         .filter(|item| {
@@ -120,7 +120,7 @@ pub fn is_pagination(dom: &Dom<'_>, items: &[Item], side: &dyn PageSide) -> bool
 }
 
 /// Items without any text or image: spacers, icons, decoration.
-pub fn is_empty(dom: &Dom<'_>, items: &[Item]) -> bool {
+pub(crate) fn is_empty(dom: &Dom<'_>, items: &[Item]) -> bool {
     items.iter().flatten().all(|&ix| {
         dom.node(ix).text_len == 0 && !(ix..dom.node(ix).end).any(|d| dom.node(d).tag == "img")
     })

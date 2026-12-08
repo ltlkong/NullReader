@@ -1,5 +1,6 @@
 use super::*;
 use crate::judge::judges::judgement;
+use strum::VariantArray as _;
 
 #[test]
 fn only_a_challenge_nobody_has_to_answer_is_waited_out() {
@@ -14,7 +15,7 @@ fn only_a_challenge_nobody_has_to_answer_is_waited_out() {
         assert!(j.is_challenge() && !j.is_incomplete());
         assert_eq!(j.clears_unattended(), clears, "{check}");
     }
-    for means in Means::ALL {
+    for &means in Means::VARIANTS {
         let j = judgement(means, None, None);
         assert_eq!(j.is_incomplete(), means == Means::Incomplete, "{means:?}");
         assert_eq!(j.is_challenge(), means == Means::Challenged, "{means:?}");
@@ -25,7 +26,7 @@ fn only_a_challenge_nobody_has_to_answer_is_waited_out() {
 #[test]
 fn a_page_opened_when_it_let_the_visitor_in_or_its_own_requests_decided() {
     assert!(Judgement::opens_page(None), "whole");
-    for means in Means::ALL {
+    for &means in Means::VARIANTS {
         let j = judgement(means, None, None);
         assert_eq!(
             Judgement::opens_page(Some(&j)),

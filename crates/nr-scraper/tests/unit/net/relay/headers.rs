@@ -52,7 +52,7 @@ fn cookie_pairs() {
 }
 
 #[test]
-fn responses_lose_wire_hop_and_cookie_headers() {
+fn responses_lose_wire_and_hop_headers_and_keep_their_cookies() {
     let out = response_headers(&map(&[
         ("content-type", "text/javascript"),
         ("content-encoding", "br"),
@@ -63,5 +63,5 @@ fn responses_lose_wire_hop_and_cookie_headers() {
         ("set-cookie", "a=1"),
         ("cache-control", "no-store"),
     ]));
-    assert_eq!(names(&out), vec!["cache-control", "content-type"]);
+    assert_eq!(names(&out), vec!["cache-control", "content-type", "set-cookie"]);
 }

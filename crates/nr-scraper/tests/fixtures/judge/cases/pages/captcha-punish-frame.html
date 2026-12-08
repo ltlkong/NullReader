@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shop - online shopping for the things you love</title>
+<!-- Modelled on aliexpress.us's home page as a light scraper's renderer drew it at rest
+     (2026-12-07): the call for its feed was answered with a punish page's address
+     (`/_____tmd_____/punish` under the call's own path, `action=captcharecaptcha`), which the
+     page drew in a frame over itself, at the end of its body; the feed's one loader stands where
+     its items go. -->
+</head>
+<body>
+<header>
+<a href="/">Shop</a>
+<form action="/search"><input name="q" placeholder="Search"><button>Search</button></form>
+<a href="/cart">Cart</a>
+</header>
+<main id="main">
+<nav class="category-nav">
+<a href="/category/home">Home and garden</a>
+<a href="/category/kitchen">Kitchen</a>
+<a href="/category/toys">Toys</a>
+<a href="/category/tools">Tools</a>
+<a href="/category/sports">Sports</a>
+</nav>
+<section class="deals">
+<h2>Today's deals</h2>
+<ul>
+<li><a href="/item/1001.html"><img src="/i/1001.jpg" alt="">Blue stoneware mug, 350 ml</a> <span>$4.20</span></li>
+<li><a href="/item/1002.html"><img src="/i/1002.jpg" alt="">Steel water bottle, 750 ml</a> <span>$7.90</span></li>
+<li><a href="/item/1003.html"><img src="/i/1003.jpg" alt="">Cotton tea towels, set of four</a> <span>$6.10</span></li>
+<li><a href="/item/1004.html"><img src="/i/1004.jpg" alt="">Bamboo cutting board</a> <span>$9.30</span></li>
+<li><a href="/item/1005.html"><img src="/i/1005.jpg" alt="">Glass storage jars, set of three</a> <span>$11.50</span></li>
+<li><a href="/item/1006.html"><img src="/i/1006.jpg" alt="">Wooden spoon set</a> <span>$5.40</span></li>
+</ul>
+</section>
+<section class="more-to-love">
+<h2>More to love</h2>
+<div class="rcmd-loading"></div>
+</section>
+</main>
+<footer><a href="/help">Help</a> <a href="/privacy">Privacy</a></footer>
+<div class="J_MIDDLEWARE_FRAME_WIDGET" style="position: fixed; inset: 0; z-index: 2147483647; background: rgba(0, 0, 0, 0.5);">
+<iframe style="width: 340px; height: 420px; border: 0; overflow: hidden;" src="https://acs.shop.example:443//h5/mtop.shop.recommend.feed/1.0/_____tmd_____/punish?x5secdata=xh0a1b2c3d4e5f60718293a4b5c6d7e8f9&amp;x5step=2&amp;action=captcharecaptcha&amp;pureCaptcha="></iframe>
+</div>
+</body>
+</html>

@@ -19,7 +19,7 @@ fn a_first_page_is_asked_with_nothing() {
 
 #[test]
 fn a_next_page_begins_after_the_task_the_page_before_named() {
-    let id = TaskId::now_v7();
+    let id = nr_shared::time::Clock::Wall.new_id();
     assert_eq!(
         page_asked(&query(Some(5), Some(&id.to_string()))).unwrap(),
         (Some(id), 5)

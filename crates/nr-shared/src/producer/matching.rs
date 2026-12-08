@@ -46,6 +46,23 @@ impl Assignment {
     }
 }
 
+/// Whether a step whose formats `work` divides reads how its page looks: a format a parser of
+/// `parsers` makes of it is one that parser declares it makes by reading the looks
+/// ([`crate::model::FormatSpec::looks`]).
+pub fn reads_looks(work: &Assignment, parsers: &[(&str, &Declaration)]) -> bool {
+    work.conversions.iter().any(|conversion| {
+        parsers
+            .iter()
+            .filter(|(name, _)| *name == conversion.parser)
+            .any(|(_, parser)| {
+                conversion
+                    .formats
+                    .iter()
+                    .any(|format| parser.output(format).is_some_and(|spec| spec.looks))
+            })
+    })
+}
+
 /// Whether `parser`'s output `format` can be made on a step of `scraper`.
 pub(crate) fn made_on(scraper: &Declaration, parser: &Declaration, format: &Format) -> bool {
     scraper
@@ -112,6 +129,40 @@ pub fn assign(
         }
     }
     Ok(work)
+}
+
+/// Divide the requested formats of a file of kind `kind` (an uploaded file's) between the
+/// registered `parsers`: each format made by the first parser that makes it of that kind, a
+/// parser's share once.
+///
+/// # Errors
+/// The requested formats no parser makes of `kind`, in their order.
+pub fn assign_file(
+    requested: &[Format],
+    kind: &ContentKind,
+    parsers: &[(&str, &Declaration)],
+) -> Result<Vec<Conversion>, Vec<Format>> {
+    let mut conversions: Vec<Conversion> = Vec::new();
+    let mut unmade = Vec::new();
+    for format in requested {
+        let Some((name, _)) = parsers.iter().find(|(_, p)| p.makes(kind, format)) else {
+            unmade.push(format.clone());
+            continue;
+        };
+        match conversions.iter_mut().find(|c| c.parser == *name) {
+            Some(conversion) => conversion.formats.push(format.clone()),
+            None => conversions.push(Conversion {
+                parser: (*name).to_string(),
+                content: kind.clone(),
+                formats: vec![format.clone()],
+            }),
+        }
+    }
+    if unmade.is_empty() {
+        Ok(conversions)
+    } else {
+        Err(unmade)
+    }
 }
 
 #[cfg(test)]

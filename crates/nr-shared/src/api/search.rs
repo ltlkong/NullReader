@@ -53,7 +53,7 @@ impl SearchRequest {
     /// # Errors
     /// [`super::Refused`], the first field out of its bounds.
     pub fn check(&self) -> Result<(), super::Refused> {
-        super::crawl::limit(self.limit, SEARCH_LIMIT_MOST)?;
+        super::refused::limit(self.limit, SEARCH_LIMIT_MOST)?;
         let got = self.query.trim().chars().count();
         if (1..=QUERY_MOST_CHARS).contains(&got) {
             Ok(())

@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 # The parsed page `of_page` is given.
-html-markdown.workspace = true
+doc-markdown.workspace = true
 page-reading.workspace = true
 percent-encoding.workspace = true
 url.workspace = true

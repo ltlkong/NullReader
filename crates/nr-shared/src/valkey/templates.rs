@@ -12,7 +12,7 @@ use super::conn::Kv;
 use super::keys;
 use super::lua;
 use super::signals::{self, fields};
-use crate::bus::{BusError, Hear};
+use crate::stores::{BusError, Hear};
 use crate::templates::{
     OriginTemplates, StoredTemplate, TemplateChange, TemplateStore, VERSION_FIELD,
 };

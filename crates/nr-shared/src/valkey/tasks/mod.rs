@@ -16,22 +16,20 @@ use super::lua;
 use super::pool::{ValkeyPoolStore, claim_call};
 use super::proxy_pool::{USAGE_KEPT_MS, ValkeyProxyStore, usage_counters};
 use super::signals;
-use crate::bus::{self, BusError, Changes};
 use crate::cancel::CancelSignal;
 use crate::model::{
     Failure, LiveState, Plan, ScrapeJob, StepId, StepRecord, TaskEnded, TaskId, TaskResult,
     TaskSpec,
 };
 use crate::pool::{self, Claimed, ItemState, PoolStore, Work};
+use crate::proxy_pool::{ExitAddress, TokenDrop};
+use crate::stores::{self, BusError, Changes};
 use crate::tasks::{
-    ByPlace, End, Ending, GiveUp, GiveUpParse, LiveTask, Once, ParseEnd, PickedParse, PickedStep,
-    PickedTask, PlanWrite, STORE_WITHIN_MS, StepItem, StepStart, Stored, TaskDue, TaskSnapshot,
-    TaskStore, Traces, Turn, Win, WinDone, fields, follow_key, json, lease_end, picked_parse,
-    picked_step, snapshot_of,
+    ByPlace, Counters, End, Ending, GiveUp, KEPT_PAST_DEADLINE_MS, LiveTask, Once, ParseEnd,
+    ParseOffer, PickedParse, PickedStep, PickedTask, PlanWrite, STORE_WITHIN_MS, StepItem,
+    StepStart, Stored, TaskDue, TaskSnapshot, TaskStore, Traces, Turn, Win, WinDone, fields, json,
+    lease_end, picked_parse, picked_step, snapshot_of, status_of,
 };
-
-/// How long a task's live data outlives its deadline, for every task type.
-const KEPT_PAST_DEADLINE_MS: u64 = 3_600_000;
 /// How long (ms) a cancel marker is kept once a step in it was cancelled.
 const MARKER_KEPT_MS: u64 = 900_000;
 /// A background step's job is kept this long (ms) for its claim, and its result, collected when it
@@ -43,7 +41,22 @@ fn task_script(own: &str) -> Script {
     lua::script(&[
         lua::POOL_ITEMS,
         lua::SCHED_ADD,
-        lua::SEED_RUNNING,
+        lua::EXIT_ADDRESS,
+        lua::ADDRESS_RUNNING,
+        lua::TASK_COMMON,
+        own,
+    ])
+}
+
+/// A step's report's script: a task's, with the session pool's Lua, since the report's write drops
+/// the session the step left dead.
+fn report_script(own: &str) -> Script {
+    lua::script(&[
+        lua::POOL_ITEMS,
+        lua::SCHED_ADD,
+        lua::EXIT_ADDRESS,
+        lua::ADDRESS_RUNNING,
+        lua::SESSION_COMMON,
         lua::TASK_COMMON,
         own,
     ])
@@ -54,9 +67,14 @@ fn claim_script(read: &str) -> Script {
     lua::script(&[lua::POOL_ITEMS, read, lua::POOL_CLAIM])
 }
 
-/// A background step's script: the pool's Lua and the seeds', then `own`.
+/// A background step's script: the pool's Lua and the addresses', then `own`.
 fn background_script(own: &str) -> Script {
-    lua::script(&[lua::POOL_ITEMS, lua::SEED_RUNNING, own])
+    lua::script(&[
+        lua::POOL_ITEMS,
+        lua::EXIT_ADDRESS,
+        lua::ADDRESS_RUNNING,
+        own,
+    ])
 }
 
 static CREATE: LazyLock<Script> =
@@ -71,28 +89,20 @@ static CLAIM_PARSES: LazyLock<Script> =
     LazyLock::new(|| claim_script(include_str!("../scripts/parse_claim.lua")));
 static PLANNED_SCRIPT: LazyLock<Script> =
     LazyLock::new(|| task_script(include_str!("../scripts/task_planned.lua")));
+static RELEASE: LazyLock<Script> =
+    LazyLock::new(|| task_script(include_str!("../scripts/task_release.lua")));
 static END: LazyLock<Script> =
     LazyLock::new(|| task_script(include_str!("../scripts/task_end.lua")));
 static LATE: LazyLock<Script> =
     LazyLock::new(|| task_script(include_str!("../scripts/task_late.lua")));
 static WIN: LazyLock<Script> =
-    LazyLock::new(|| task_script(include_str!("../scripts/task_win.lua")));
-static FAIL: LazyLock<Script> = LazyLock::new(|| {
-    lua::script(&[
-        lua::POOL_ITEMS,
-        lua::SCHED_ADD,
-        lua::SEED_RUNNING,
-        lua::SESSION_COMMON,
-        lua::TASK_COMMON,
-        include_str!("../scripts/task_fail.lua"),
-    ])
-});
+    LazyLock::new(|| report_script(include_str!("../scripts/task_win.lua")));
+static FAIL: LazyLock<Script> =
+    LazyLock::new(|| report_script(include_str!("../scripts/task_fail.lua")));
 static GIVE_UP_SCRIPT: LazyLock<Script> =
     LazyLock::new(|| task_script(include_str!("../scripts/task_give_up.lua")));
 static PARSED: LazyLock<Script> =
     LazyLock::new(|| task_script(include_str!("../scripts/task_parsed.lua")));
-static GIVE_UP_PARSE: LazyLock<Script> =
-    LazyLock::new(|| task_script(include_str!("../scripts/task_parse_give_up.lua")));
 static DEADLINE: LazyLock<Script> =
     LazyLock::new(|| task_script(include_str!("../scripts/task_deadline.lua")));
 static STORE_DUE: LazyLock<Script> =
@@ -103,8 +113,15 @@ static STORED: LazyLock<Script> =
     LazyLock::new(|| task_script(include_str!("../scripts/task_stored.lua")));
 static BACKGROUND_OFFER: LazyLock<Script> =
     LazyLock::new(|| background_script(include_str!("../scripts/background_offer.lua")));
-static BACKGROUND_REPORT: LazyLock<Script> =
-    LazyLock::new(|| background_script(include_str!("../scripts/background_report.lua")));
+static BACKGROUND_REPORT: LazyLock<Script> = LazyLock::new(|| {
+    lua::script(&[
+        lua::POOL_ITEMS,
+        lua::EXIT_ADDRESS,
+        lua::ADDRESS_RUNNING,
+        lua::SITE_TOKEN,
+        include_str!("../scripts/background_report.lua"),
+    ])
+});
 static BACKGROUND_REMOVE: LazyLock<Script> =
     LazyLock::new(|| background_script(include_str!("../scripts/background_remove.lua")));
 
@@ -171,19 +188,29 @@ fn kept_ms(spec: &TaskSpec, now_ms: u64) -> u64 {
 
 /// Task `spec` made live at `at_ms`, as `make_task` takes it.
 fn make_lua(spec: &TaskSpec, at_ms: u64) -> serde_json::Value {
-    let mut make = json!({
+    json!({
         "pool": pool::TASKS,
         "id": spec.id.to_string(),
         "at": at_ms.to_string(),
         "deadline": spec.deadline_at_ms.to_string(),
         "entry": TaskDue::Deadline { task: spec.id }.member(),
-        "created": spec.created_at_ms.to_string(),
-    });
-    // Left out, not null, for a crawl or a map: Lua reads a JSON null as a value that holds.
-    if let Some(key) = follow_key(spec) {
-        make["follow"] = keys::follow(&key).into();
+    })
+}
+
+/// The parses of task `id` to set (a win's, a parse task's as it is made), as `set_parse` takes
+/// each: its parser, its spec, its pool and item, and its step.
+fn parses_lua(parses: &[ParseOffer]) -> Result<Vec<serde_json::Value>, BusError> {
+    let mut out = Vec::with_capacity(parses.len());
+    for p in parses {
+        out.push(json!({
+            "parser": p.spec.parser,
+            "spec": serde_json::to_string(&p.spec)?,
+            "pool": p.pool,
+            "id": p.item.id,
+            "step": p.spec.step_id,
+        }));
     }
-    make
+    Ok(out)
 }
 
 /// A crawl's or a map's turn, as `scripts/task_turn.lua` takes it.
@@ -201,6 +228,7 @@ fn turn_lua(id: TaskId, t: &Turn<'_>) -> Result<serde_json::Value, BusError> {
         "pool": pool::TASKS,
         "id": id.to_string(),
         "read": {"planned": t.read.planned, "ends": t.read.ends},
+        "heard": t.heard,
         "at": t.at_ms.to_string(),
         "children": children,
     });
@@ -252,7 +280,7 @@ fn plan_write_lua(id: TaskId, w: &PlanWrite<'_>) -> serde_json::Value {
     let mut counters = Vec::new();
     for proxy in &w.proxies {
         counters.extend(usage_counters(
-            &proxy.id,
+            &ExitAddress::of(proxy),
             &proxy.group_key(),
             &w.plan.site.origin,
             w.at_ms,
@@ -273,7 +301,7 @@ fn plan_write_lua(id: TaskId, w: &PlanWrite<'_>) -> serde_json::Value {
                 "tag": it.item.tag.as_deref().unwrap_or(""),
                 "lease_end": it.lease_end_ms.to_string(),
                 "entry": due.member(),
-                "seed": it.seed.as_deref().unwrap_or(""),
+                "address": it.address.as_ref().map_or_default(ToString::to_string),
             })
         })
         .collect();
@@ -295,11 +323,17 @@ impl TaskStore for ValkeyTaskStore {
         Arc::new(self.pools.clone())
     }
 
-    async fn create(&self, spec: &TaskSpec, now_ms: u64) -> Result<(), BusError> {
+    async fn create(
+        &self,
+        spec: &TaskSpec,
+        parses: &[ParseOffer],
+        now_ms: u64,
+    ) -> Result<(), BusError> {
         let cfg = json!({
             "spec": serde_json::to_string(spec)?,
             "kept_ms": kept_ms(spec, now_ms).to_string(),
             "make": make_lua(spec, now_ms),
+            "parses": parses_lua(parses)?,
         });
         let _: i64 = lua::call(&CREATE, &[keys::task(spec.id)], &cfg)
             .invoke_async(&mut self.kv.conn())
@@ -316,10 +350,19 @@ impl TaskStore for ValkeyTaskStore {
             pipe.hget(keys::task(*id), fields::STATUS);
         }
         let raw: Vec<Option<String>> = pipe.query_async(&mut self.kv.conn()).await?;
-        Ok(raw
-            .iter()
-            .map(|raw| raw.as_deref().and_then(LiveState::parse))
-            .collect())
+        ids.iter()
+            .zip(raw)
+            .map(|(id, raw)| {
+                raw.as_deref()
+                    .map(status_of)
+                    .transpose()
+                    .map_err(|err| BusError::Decode {
+                        key: keys::task(*id),
+                        what: "a field does not read".into(),
+                        source: Some(err.into()),
+                    })
+            })
+            .collect()
     }
 
     async fn snapshot(&self, id: TaskId) -> Result<Option<TaskSnapshot>, BusError> {
@@ -336,7 +379,7 @@ impl TaskStore for ValkeyTaskStore {
     }
 
     fn answers(&self, instance: &str, shutdown: CancellationToken) -> Changes<TaskResult> {
-        let (hear, answers) = bus::changes();
+        let (hear, answers) = stores::changes();
         // One that does not read is missed.
         let read = |payload: &str| {
             serde_json::from_str(payload)
@@ -485,6 +528,19 @@ impl TaskStore for ValkeyTaskStore {
         Ok(once(set))
     }
 
+    async fn release(&self, id: TaskId, read: Counters, at_ms: u64) -> Result<Once, BusError> {
+        let cfg = json!({
+            "pool": pool::TASKS,
+            "id": id.to_string(),
+            "read": {"planned": read.planned, "ends": read.ends},
+            "at": at_ms.to_string(),
+        });
+        let released: i64 = lua::call(&RELEASE, &[keys::task(id)], &cfg)
+            .invoke_async(&mut self.kv.conn())
+            .await?;
+        Ok(once(released))
+    }
+
     async fn end(&self, end: &End<'_>) -> Result<Ending, BusError> {
         let result = end.result;
         let id = result.task_id();
@@ -497,12 +553,12 @@ impl TaskStore for ValkeyTaskStore {
             "store": store_lua(id, end.now_ms),
         });
         // Left out, not null, for a write made whatever was read: Lua reads a JSON null as a value
-        // that holds.
+        // that holds. A parent's close heeds only its plan's writes, as its turn does: no `ends`.
         if let Some(read) = end.read {
-            cfg["read"] = json!({"planned": read.planned, "ends": read.ends});
-        }
-        if let Some(key) = end.follow {
-            cfg["follow"] = keys::follow(key).into();
+            cfg["read"] = match end.plan {
+                Some(_) => json!({"planned": read.planned}),
+                None => json!({"planned": read.planned, "ends": read.ends}),
+            };
         }
         if let Some(plan) = end.plan {
             cfg["plan"] = serde_json::to_string(plan)?.into();
@@ -538,23 +594,7 @@ impl TaskStore for ValkeyTaskStore {
 
     async fn won(&self, w: &Win<'_>) -> Result<Option<WinDone>, BusError> {
         let o = w.record;
-        let mut parses = Vec::with_capacity(w.parses.len());
-        for p in w.parses {
-            let entry = TaskDue::ParseLease {
-                task: o.task_id,
-                step: p.spec.step_id,
-                parser: p.spec.parser.clone(),
-            };
-            parses.push(json!({
-                "parser": p.spec.parser,
-                "spec": serde_json::to_string(&p.spec)?,
-                "pool": p.pool,
-                "id": p.item.id,
-                "step": p.spec.step_id,
-                "lease_end": p.lease_end_ms.to_string(),
-                "entry": entry.member(),
-            }));
-        }
+        let parses = parses_lua(w.parses)?;
         let item = item_lua(w.item);
         let cfg = json!({
             "step": o.step_id.to_string(),
@@ -568,8 +608,12 @@ impl TaskStore for ValkeyTaskStore {
             "traffic": o.traffic_bytes,
             "hand": hand_lua(o.task_id, w.now_ms),
             "parses": parses,
+            "dead": w.dead_session.unwrap_or(""),
         });
-        let task_keys = [keys::task(o.task_id), keys::task_cancel(o.task_id)];
+        let mut task_keys = vec![keys::task(o.task_id), keys::task_cancel(o.task_id)];
+        if w.dead_session.is_some() {
+            task_keys.push(keys::sessions(&o.site.origin));
+        }
         let reply: Option<(u8, u8)> = lua::call(&WIN, &task_keys, &cfg)
             .invoke_async(&mut self.kv.conn())
             .await?;
@@ -622,17 +666,11 @@ impl TaskStore for ValkeyTaskStore {
 
     async fn parsed(&self, end: &ParseEnd<'_>) -> Result<Once, BusError> {
         let spec = end.spec;
-        let entry = TaskDue::ParseLease {
-            task: spec.task_id,
-            step: spec.step_id,
-            parser: spec.parser.clone(),
-        };
         let item = item_lua(end.item);
         let cfg = json!({
             "record": serde_json::to_string(end.record)?,
             "pool": item["pool"],
             "item": item["item"],
-            "entry": entry.member(),
             "spec_field": fields::parse(&spec.parser),
             "record_field": fields::parsed(&spec.parser),
             "hand": hand_lua(spec.task_id, end.now_ms),
@@ -641,26 +679,6 @@ impl TaskStore for ValkeyTaskStore {
             .invoke_async(&mut self.kv.conn())
             .await?;
         Ok(once(kept))
-    }
-
-    async fn give_up_parse(&self, g: &GiveUpParse<'_>) -> Result<Option<ItemState>, BusError> {
-        let mut cfg = give_up_lua(
-            g.task,
-            g.step,
-            g.item,
-            &fields::parsed(g.parser),
-            &g.kept,
-            g.now_ms,
-        )?;
-        cfg["spec"] = fields::parse(g.parser).into();
-        let state: String = lua::call(
-            &GIVE_UP_PARSE,
-            &[keys::task(g.task), keys::task_cancel(g.task)],
-            &cfg,
-        )
-        .invoke_async(&mut self.kv.conn())
-        .await?;
-        Ok(item_state(&state))
     }
 
     async fn deadline(&self, id: TaskId, now_ms: u64) -> Result<Once, BusError> {
@@ -695,7 +713,7 @@ impl TaskStore for ValkeyTaskStore {
     }
 
     fn cancels(&self, shutdown: CancellationToken) -> Changes<CancelSignal> {
-        let (hear, cancels) = bus::changes();
+        let (hear, cancels) = stores::changes();
         let read = |payload: &str| {
             serde_json::from_str(payload)
                 .map(|signal| vec![signal])
@@ -730,14 +748,6 @@ impl TaskStore for ValkeyTaskStore {
 
     async fn stored(&self, s: &Stored<'_>) -> Result<(), BusError> {
         let id = s.task;
-        let mut followers = Vec::with_capacity(s.followers.len());
-        for result in s.followers {
-            followers.push(json!({
-                "id": result.task_id().to_string(),
-                "result": serde_json::to_string(result)?,
-                "store": store_lua(result.task_id(), s.at_ms),
-            }));
-        }
         let mut it = json!({
             "pool": pool::TASKS,
             "id": id.to_string(),
@@ -747,7 +757,6 @@ impl TaskStore for ValkeyTaskStore {
                 "due": s.at_ms.to_string(),
                 "entry": s.sync.member(),
             },
-            "followers": followers,
             "dues": s.dues.iter().map(TaskDue::member).collect::<Vec<_>>(),
         });
         // Each left out, not null, for a task that is none of them.
@@ -764,9 +773,6 @@ impl TaskStore for ValkeyTaskStore {
                 "traffic": end.traffic_bytes.to_string(),
             });
         }
-        if let Some(replied) = s.replied {
-            it["replied"] = json!(replied);
-        }
         let mut task_keys = vec![keys::task(id), keys::task_cancel(id)];
         if let Some((parent, _)) = s.child_end {
             task_keys.push(keys::task(parent));
@@ -778,7 +784,7 @@ impl TaskStore for ValkeyTaskStore {
     }
 
     fn ended(&self, shutdown: CancellationToken) -> Changes<TaskEnded> {
-        let (hear, ended) = bus::changes();
+        let (hear, ended) = stores::changes();
         let read = |payload: &str| {
             serde_json::from_str(payload)
                 .map(|ended| vec![ended])
@@ -797,7 +803,11 @@ impl TaskStore for ValkeyTaskStore {
     ) -> Result<bool, BusError> {
         let mut cfg = item_lua(item);
         cfg["at"] = at_ms.to_string().into();
-        cfg["seed"] = job.proxy.as_ref().map_or("", |p| p.id.as_str()).into();
+        cfg["address"] = job
+            .proxy
+            .as_ref()
+            .map_or_default(|p| ExitAddress::of(p).to_string())
+            .into();
         cfg["lease_end"] = lease_end(job.deadline_at_ms).to_string().into();
         cfg["now"] = now_ms.to_string().into();
         cfg["job"] = serde_json::to_string(job)?.into();
@@ -816,15 +826,20 @@ impl TaskStore for ValkeyTaskStore {
         &self,
         record: &StepRecord,
         item: StepItem<'_>,
+        drop: Option<&TokenDrop>,
     ) -> Result<(), BusError> {
         let mut cfg = item_lua(item);
         cfg["record"] = serde_json::to_string(record)?.into();
         cfg["kept_ms"] = BACKGROUND_KEPT_MS.into();
         cfg["job_id"] = record.task_id.to_string().into();
-        let job_keys = [
+        let mut job_keys = vec![
             keys::background_result(record.task_id),
             keys::background_job(record.task_id),
         ];
+        if let Some(drop) = drop {
+            job_keys.push(keys::site_tokens(&drop.origin));
+            cfg["drop"] = drop.address.to_string().into();
+        }
         let _: i64 = lua::call(&BACKGROUND_REPORT, &job_keys, &cfg)
             .invoke_async(&mut self.kv.conn())
             .await?;
@@ -844,7 +859,7 @@ impl TaskStore for ValkeyTaskStore {
     }
 
     fn background_results(&self, shutdown: CancellationToken) -> Changes<TaskId> {
-        let (hear, results) = bus::changes();
+        let (hear, results) = stores::changes();
         let read = |payload: &str| {
             payload
                 .parse::<TaskId>()

@@ -2,9 +2,12 @@
 //! [`Db`]).
 
 use async_trait::async_trait;
+use futures::StreamExt as _;
+use futures::stream::BoxStream;
 use nr_shared::model::{TaskId, TaskResult, TaskSpec};
 use nr_shared::records::{self, Db, Error, Finish, Stored};
 use nr_shared::tasks::TaskSnapshot;
+use nr_shared::tasks::cache::StoredPage;
 
 /// What the planner writes and reads of the tasks' records.
 #[async_trait]
@@ -30,6 +33,14 @@ pub(crate) trait Records: Send + Sync {
 
     /// Task `id` as its row holds it, none without a row ([`records::find`]).
     async fn find(&self, id: TaskId) -> Result<Option<Stored>, Error>;
+
+    /// The pages stored under cache key `key` fetched at `since_ms` or after, newest first, read as
+    /// they are taken ([`records::stored_pages`]).
+    fn stored_pages<'a>(
+        &'a self,
+        key: &'a str,
+        since_ms: u64,
+    ) -> BoxStream<'a, Result<StoredPage, Error>>;
 }
 
 #[async_trait]
@@ -57,6 +68,14 @@ impl Records for Db {
 
     async fn find(&self, id: TaskId) -> Result<Option<Stored>, Error> {
         records::find(self, id).await
+    }
+
+    fn stored_pages<'a>(
+        &'a self,
+        key: &'a str,
+        since_ms: u64,
+    ) -> BoxStream<'a, Result<StoredPage, Error>> {
+        records::stored_pages(self, key, since_ms).boxed()
     }
 }
 

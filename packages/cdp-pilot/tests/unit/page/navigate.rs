@@ -139,6 +139,28 @@ fn only_the_main_frame_commits_and_its_error_page_is_told_apart() {
     assert_eq!(commit_of(&navigated(Some("MAIN"), None)), None);
 }
 
+/// A navigation that ended before its commit was read: one that loaded committed what its main
+/// frame told; one that failed committed the browser's error page when that was told before its
+/// end (an error status with no body), else it failed before it committed.
+#[test]
+fn a_navigation_that_ended_first_committed_what_was_told_before_its_end() {
+    fn failed<T>() -> Result<T> {
+        Err(Error::Message("net::ERR_HTTP_RESPONSE_CODE_FAILURE".into()))
+    }
+    let untold = || Err(Error::Other("no commit".into()));
+    assert_eq!(
+        ended_first(Ok(()), Ok(Commit::Document)),
+        Ok(Commit::Document)
+    );
+    assert_eq!(ended_first(Ok(()), untold()), untold());
+    assert_eq!(
+        ended_first(failed(), Ok(Commit::ErrorPage)),
+        Ok(Commit::ErrorPage)
+    );
+    assert_eq!(ended_first(failed(), untold()), failed());
+    assert_eq!(ended_first(failed(), Ok(Commit::Document)), failed());
+}
+
 #[tokio::test]
 async fn a_load_read_twice_tells_the_same() {
     let mut navigation = Navigation {

@@ -4,8 +4,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::memory::MemoryTimetableStore;
-use super::{Failed, TimetableStore, repeat, run};
-use crate::bus::BusError;
+use super::{Failed, Taking, TimetableStore, run};
+use crate::stores::BusError;
 use crate::time::Clock;
 
 const BASE: u64 = 1_700_000_000_000;
@@ -31,6 +31,7 @@ fn runner(
     tokio::spawn(run(
         timetable,
         Clock::simulated(BASE),
+        Taking::Once,
         standing,
         shutdown.clone(),
         move |entry: u32, now: u64| {
@@ -122,6 +123,57 @@ async fn an_entry_failing_for_its_own_reason_is_an_error_and_ended() {
     );
 }
 
+/// A held entry stays in the timetable while it runs: done, it leaves; cut short (its runner
+/// stopped mid-run), it runs again in another runner when its hold ends.
+#[tokio::test(start_paused = true)]
+async fn a_held_entry_cut_short_runs_again_when_its_hold_ends() {
+    const LEASE: u64 = 60_000;
+    let timetable = Arc::new(MemoryTimetableStore::default());
+    let dyn_timetable: Arc<dyn TimetableStore> = timetable.clone();
+    dyn_timetable.schedule(&1u32, BASE).await.unwrap();
+    dyn_timetable.schedule(&2u32, BASE).await.unwrap();
+    let start = tokio::time::Instant::now();
+    // The two runners read one time, as two processes read the wall clock.
+    let clock = Clock::simulated(BASE);
+    let held = |hangs: bool, ran: Ran| {
+        let timetable: Arc<dyn TimetableStore> = timetable.clone();
+        tokio::spawn(run(
+            timetable,
+            clock,
+            Taking::Held { lease_ms: LEASE },
+            Vec::<u32>::new(),
+            CancellationToken::new(),
+            move |entry: u32, now: u64| {
+                ran.lock().unwrap().push((entry, now));
+                let hang = hangs && entry == 1;
+                async move {
+                    if hang {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                }
+            },
+        ))
+    };
+    let first: Ran = Arc::default();
+    let cut_short = held(true, first.clone());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(entries(&first), vec![1, 2]);
+    assert_eq!(
+        timetable.entries(),
+        [("1".to_string(), BASE + LEASE)],
+        "the one running held, the one done gone"
+    );
+    cut_short.abort();
+    let second: Ran = Arc::default();
+    let _again = held(false, second.clone());
+    at(start, LEASE - 1).await;
+    assert!(entries(&second).is_empty(), "held until its hold ends");
+    at(start, LEASE + 10).await;
+    assert_eq!(*second.lock().unwrap(), vec![(1, BASE + LEASE)]);
+    assert!(timetable.entries().is_empty(), "done, it left");
+}
+
 #[test]
 fn a_store_not_reached_is_told_apart_from_a_runs_own_fault() {
     let unreached = |err: anyhow::Error| matches!(Failed::of(err), Failed::Unreached(_));
@@ -191,55 +243,4 @@ async fn an_entry_that_does_not_read_is_an_error_and_ended() {
         "{:?}",
         errors.lines()
     );
-}
-
-/// A pass that fails runs again after a wait that grows while passes keep failing.
-#[tokio::test(start_paused = true)]
-async fn a_repeated_pass_backs_off_while_it_fails_and_sleeps_until_it_is_due() {
-    use crate::retry::Backoff;
-
-    let clock = Clock::simulated(BASE);
-    let shutdown = CancellationToken::new();
-    let ran = Arc::new(Mutex::new(Vec::new()));
-    // Fails three times, then succeeds once (next due ten minutes on), then fails once more.
-    let outcomes = Arc::new(Mutex::new(vec![false, false, false, true, false]));
-    let recorded = ran.clone();
-    let start = tokio::time::Instant::now();
-    tokio::spawn(repeat(
-        clock,
-        Backoff::new(Duration::from_secs(1), Duration::from_secs(60)),
-        shutdown.clone(),
-        "a test pass",
-        move || {
-            let now = clock.now_ms();
-            recorded.lock().unwrap().push(now - BASE);
-            let ok = {
-                let mut outcomes = outcomes.lock().unwrap();
-                if outcomes.is_empty() {
-                    true
-                } else {
-                    outcomes.remove(0)
-                }
-            };
-            std::future::ready(if ok {
-                Ok(now + 600_000)
-            } else {
-                Err::<u64, Box<dyn std::error::Error + Send + Sync>>(
-                    BusError::Unreached("connection refused".into()).into(),
-                )
-            })
-        },
-    ));
-    at(start, 700_000).await;
-    shutdown.cancel();
-    let ran = ran.lock().unwrap().clone();
-    assert_eq!(ran.len(), 6, "{ran:?}");
-    assert_eq!(ran[0], 0);
-    let waits: Vec<u64> = ran.windows(2).map(|w| w[1] - w[0]).collect();
-    assert!(
-        waits[0] <= 1_000 && waits[0] <= waits[1] && waits[1] <= waits[2],
-        "the waits grow while it fails: {waits:?}"
-    );
-    assert_eq!(waits[3], 600_000, "then it sleeps until it is due");
-    assert!(waits[4] <= 1_000, "a new failure starts over: {waits:?}");
 }

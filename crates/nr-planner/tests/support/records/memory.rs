@@ -6,9 +6,11 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use nr_shared::model::{TaskId, TaskResult, TaskSpec};
+use futures::stream::BoxStream;
+use nr_shared::model::{ServedFrom, TaskId, TaskResult, TaskSpec};
 use nr_shared::records::{Error, Finish, Stored};
 use nr_shared::tasks::TaskSnapshot;
+use nr_shared::tasks::cache::{self, StoredPage};
 
 use crate::records::Records;
 
@@ -119,6 +121,48 @@ impl Records for MemoryRecords {
     async fn finished(&self, ids: &[TaskId]) -> Result<Vec<TaskResult>, Error> {
         self.reached()?;
         Ok(ids.iter().filter_map(|id| self.held(*id)).collect())
+    }
+
+    fn stored_pages<'a>(
+        &'a self,
+        key: &'a str,
+        since_ms: u64,
+    ) -> BoxStream<'a, Result<StoredPage, Error>> {
+        if let Err(down) = self.reached() {
+            return Box::pin(futures::stream::iter([Err(down)]));
+        }
+        // What each finished row says of the page it fetched, as `records::finish` writes it.
+        let mut pages: Vec<StoredPage> = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, row)| {
+                let Row::Finished { written, held } = row else {
+                    return None;
+                };
+                let fetched = cache::fetched(written, held)?;
+                if fetched.key != key || fetched.fetched_at_ms < since_ms {
+                    return None;
+                }
+                let record = written
+                    .attempts
+                    .iter()
+                    .find(|a| a.step_id == fetched.step)?
+                    .clone();
+                Some(StoredPage {
+                    from: ServedFrom {
+                        task_id: *id,
+                        step_id: fetched.step,
+                        fetched_at_ms: fetched.fetched_at_ms,
+                    },
+                    holds: fetched.holds,
+                    record,
+                })
+            })
+            .collect();
+        pages.sort_by_key(|page| std::cmp::Reverse(page.from.fetched_at_ms));
+        Box::pin(futures::stream::iter(pages.into_iter().map(Ok)))
     }
 
     async fn find(&self, id: TaskId) -> Result<Option<Stored>, Error> {

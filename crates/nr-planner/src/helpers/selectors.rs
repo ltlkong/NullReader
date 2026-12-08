@@ -17,6 +17,7 @@ pub(crate) fn check(selectors: &Selectors, actions: &[Action]) -> Result<(), Str
             selectors.len()
         ));
     }
+    let captures = Action::captures(actions);
     for (name, selector) in selectors {
         let chars = name.chars().count();
         if chars == 0 || chars > MAX_NAME_CHARS {
@@ -26,9 +27,7 @@ pub(crate) fn check(selectors: &Selectors, actions: &[Action]) -> Result<(), Str
         }
         one(selector).map_err(|why| format!("selector {name:?}: {why}"))?;
         if let Some(capture) = &selector.capture {
-            let taken = actions
-                .iter()
-                .any(|action| matches!(action, Action::Capture { name } if name == capture));
+            let taken = captures.iter().any(|written| written.name == capture);
             if !taken {
                 return Err(format!(
                     "selector {name:?}: the request's actions take no capture {capture:?}"
@@ -36,14 +35,12 @@ pub(crate) fn check(selectors: &Selectors, actions: &[Action]) -> Result<(), Str
             }
         }
     }
-    for action in actions {
-        if let Action::Capture { name } = action {
-            let read = selectors
-                .values()
-                .any(|selector| selector.capture.as_ref() == Some(name));
-            if !read {
-                return Err(format!("no selector reads the capture {name:?}"));
-            }
+    for written in &captures {
+        let read = selectors
+            .values()
+            .any(|selector| selector.capture.as_deref() == Some(written.name));
+        if !read {
+            return Err(format!("no selector reads the capture {:?}", written.name));
         }
     }
     Ok(())

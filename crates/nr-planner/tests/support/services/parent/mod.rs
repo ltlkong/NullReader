@@ -1,14 +1,18 @@
 //! What the tests of every parent's module and the intake's share.
 
+use nr_shared::model::Country;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use nr_shared::model::{
-    Artifact, ChildEnd, CountryChoice, Ended, Failure, FailureReason, Format, LiveState, TaskId,
-    TaskSpec, TaskTypeSpec,
+    Artifact, ChildEnd, CountryChoice, Ended, Failure, FailureReason, Format, LiveState,
+    ScraperKind, TaskEnd, TaskId, TaskSpec, TaskTypeSpec,
 };
 use nr_shared::tasks::TaskSnapshot;
+use nr_shared::time::Clock;
+use nr_testing::site::PassThrough;
 
-use crate::services::parent::traffic_limit;
+use crate::services::parent::{Making, traffic_limit};
 
 /// The format a crawl's request asks of its pages in these tests.
 pub(crate) const TEXT: Format = Format::from_static("page-text");
@@ -22,11 +26,25 @@ pub(crate) const BUDGET: u64 = 600_000;
 /// The time a scrape is given in these tests, which each child is given from when it is made.
 pub(crate) const SCRAPE_MS: u64 = 30_000;
 
+/// What the children of these tests are made by: every address written as it is, each child given
+/// [`SCRAPE_MS`], the clock at [`T0`].
+pub(crate) fn making() -> Making {
+    Making::new(
+        Arc::new(PassThrough),
+        false,
+        SCRAPE_MS,
+        Clock::simulated(T0),
+    )
+}
+
 /// The parent of `kind` starting at `url`, made at [`T0`] with [`BUDGET`].
 pub(crate) fn parent(id: TaskId, url: &str, kind: TaskTypeSpec) -> TaskSpec {
     let formats = match kind {
-        TaskTypeSpec::Crawl(_) => vec![TEXT],
-        TaskTypeSpec::Map(_) | TaskTypeSpec::Scrape | TaskTypeSpec::Search(_) => Vec::new(),
+        TaskTypeSpec::Crawl(_) | TaskTypeSpec::Batch(_) => vec![TEXT],
+        TaskTypeSpec::Map(_)
+        | TaskTypeSpec::Scrape
+        | TaskTypeSpec::Search(_)
+        | TaskTypeSpec::Parse(_) => Vec::new(),
     };
     let origin = url::Url::parse(url).unwrap().origin().ascii_serialization();
     TaskSpec {
@@ -34,26 +52,24 @@ pub(crate) fn parent(id: TaskId, url: &str, kind: TaskTypeSpec) -> TaskSpec {
         traffic_limit_bytes: traffic_limit(&kind),
         type_spec: kind,
         parent: None,
-        url: url.to_owned(),
-        original_url: url.to_owned(),
-        origin,
+        url: Some(url.to_owned()),
+        original_url: Some(url.to_owned()),
+        origin: Some(origin),
         formats,
-        country: "US".to_owned(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions: Vec::new(),
         selectors: BTreeMap::new(),
         deadline_at_ms: T0 + BUDGET,
         created_at_ms: T0,
         reply_to: None,
+        max_age_ms: 0,
     }
 }
 
 /// Parent `spec` as a planner's first pick reads it: made, never turned.
 pub(crate) fn snapshot(spec: TaskSpec) -> TaskSnapshot {
     TaskSnapshot {
-        leader: None,
-        replied: None,
-        followers: Vec::new(),
         spec,
         status: Some(LiveState::Todo),
         plan: None,
@@ -105,6 +121,10 @@ pub(crate) fn collected(
             .collect(),
         error: None,
         traffic_bytes: 1_000,
+        scraper: Some(ScraperKind::from_static("light-a")),
+        total_ms: 500,
+        not_made: Vec::new(),
+        ended: None,
     }
 }
 
@@ -118,5 +138,9 @@ pub(crate) fn failed(task: TaskId, url: &str, why: &str) -> ChildEnd {
         artifacts: Vec::new(),
         error: Some(Failure::new(FailureReason::HttpStatus, why)),
         traffic_bytes: 1_000,
+        scraper: None,
+        total_ms: 700,
+        not_made: Vec::new(),
+        ended: Some(TaskEnd::NoRoute),
     }
 }

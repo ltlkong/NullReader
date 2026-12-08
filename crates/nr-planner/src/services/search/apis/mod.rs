@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use nr_shared::model::Country;
 use serde::{Deserialize, Serialize};
 
 /// A result a search lists: its address, its title and its snippet.
@@ -26,7 +27,7 @@ pub(crate) trait SearchApi: Send + Sync {
     async fn search(
         &self,
         query: &str,
-        country: &str,
+        country: Country,
         limit: u32,
     ) -> Result<Vec<Hit>, SearchApiError>;
 }

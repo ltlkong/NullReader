@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use html_markdown::{Links, Options, ParseOptions, ParsedPage, convert};
+use doc_markdown::{Links, Options, ParseOptions, ParsedPage, convert};
 use nr_parser::Pages;
 use serde::Deserialize;
 use url::Url;
@@ -51,19 +51,17 @@ pub fn converted(corpus: &Path, dirs: &[PathBuf]) -> Vec<Converted> {
 /// The page's Markdown, as the Markdown parser writes it.
 fn markdown_of(pages: &Pages, url: &Url, html: &[u8], charset: Option<&str>) -> String {
     let text = html_encoding::decode(html, charset);
-    let page = ParsedPage::parse(&text, url, &ParseOptions::default())
+    let page = ParsedPage::parse(&text, Some(url), &ParseOptions::default())
         .expect("a parse that runs to its end");
-    let leaving = pages.leaving_out(url);
-    let selectors = leaving.selectors();
+    let leaving = pages.leaving_out(Some(url));
     convert(
         &page,
         &Options {
-            leave_out: Some(&selectors),
             links: Links::Reference,
             glance: true,
-            stop: None,
+            ..Options::default()
         },
-        &mut leaving.caller(&page),
+        &mut leaving.page(&page),
     )
     .expect("a conversion that runs to its end")
 }

@@ -13,6 +13,7 @@ const SEED_ID: &str = "Seed id: 1-128 of letters, digits, `-`, `_`, `.`; not onl
 #[utoipa::path(
     get,
     path = paths::PROXIES,
+    operation_id = "list_proxies",
     tag = "Proxies",
     summary = "List proxy seeds",
     description = "Lists every proxy seed with its latest health check and the marks finished steps left on it \
@@ -36,6 +37,7 @@ pub(super) async fn list(State(state): State<AppState>, req: Request) -> Respons
 #[utoipa::path(
     get,
     path = paths::PROXY,
+    operation_id = "get_proxy",
     tag = "Proxies",
     summary = "Get a proxy seed",
     description = "Returns one proxy seed with its latest health check and the marks on it now (see the list). \
@@ -58,6 +60,7 @@ pub(super) async fn read(State(state): State<AppState>, req: Request) -> Respons
 #[utoipa::path(
     post,
     path = paths::PROXIES,
+    operation_id = "create_proxy",
     tag = "Proxies",
     summary = "Create a proxy seed",
     description = "Stores a proxy seed and returns it as stored. A worker checks it at once; its health \
@@ -86,6 +89,7 @@ pub(super) async fn create(State(state): State<AppState>, req: Request) -> Respo
 #[utoipa::path(
     delete,
     path = paths::PROXY,
+    operation_id = "delete_proxy",
     tag = "Proxies",
     summary = "Delete a proxy seed",
     description = "Deletes a proxy seed. The sessions captured through it leave the session pool.",

@@ -17,10 +17,15 @@ doc-valid-idents = [
 # a deadline only bounds it. A wait for anything else says why where it is,
 # with `#[expect(clippy::disallowed_methods, reason = "...")]`; tests run on
 # simulated time.
+
+# One clock: the time is the caller's, given in; durations and deadlines
+# are measured on tokio's `Instant`, which moves with a test's paused time.
 disallowed-methods = [
     { path = "tokio::time::sleep", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
     { path = "tokio::time::sleep_until", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
     { path = "tokio::time::interval", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
     { path = "tokio::time::interval_at", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
     { path = "std::thread::sleep", reason = "no fixed waits: wake on the event, with a deadline only as a bound" },
+    { path = "std::time::SystemTime::now", reason = "one clock: the time is the caller's, given in" },
+    { path = "std::time::Instant::now", reason = "tokio's Instant under paused time: use `tokio::time::Instant`" },
 ]

@@ -30,6 +30,7 @@ fn failed(id: TaskId) -> TaskResult {
         total_ms: 30_000,
         cause: timeout(),
         ended: TaskEnd::Deadline,
+        results: Vec::new(),
     }
 }
 
@@ -122,6 +123,7 @@ async fn a_finish_keeps_the_record_of_each_parse() {
     insert(&pg.db, &spec).await;
     let won = succeeded(id);
     let parse = |parser: &str| ParseSpec {
+        sheets: Vec::new(),
         task_id: id,
         step_id: 1,
         parser: parser.into(),
@@ -136,9 +138,9 @@ async fn a_finish_keeps_the_record_of_each_parse() {
     let record = ParseRecord {
         step_id: 1,
         parser: "parser-a".into(),
-        instance: Some("parser-1".into()),
+        instance: "parser-1".into(),
         artifacts: won.artifacts().to_vec(),
-        duration_ms: Some(40),
+        duration_ms: 40,
         failure: None,
     };
     let mut task = snapshot(&spec, &won);
@@ -160,9 +162,9 @@ async fn a_finish_keeps_the_record_of_each_parse() {
     let parses: Vec<_> = detail
         .parses
         .iter()
-        .map(|r| (r.parser.as_str(), r.instance.as_deref(), r.artifacts.len()))
+        .map(|r| (r.parser.as_str(), r.instance.as_str(), r.artifacts.len()))
         .collect();
-    assert_eq!(parses, [("parser-a", Some("parser-1"), 1)]);
+    assert_eq!(parses, [("parser-a", "parser-1", 1)]);
     pg.drop_now().await;
 }
 
@@ -567,12 +569,13 @@ async fn a_task_whose_page_founded_a_template_writes_postgres_twice() {
 
     // While it runs: its page is the second of its shape on the origin, and the scraper that files
     // it merges the origin's first template.
-    let key = nr_shared::valkey::keys::templates(&spec.origin);
+    let origin = spec.origin.clone().unwrap();
+    let key = nr_shared::valkey::keys::templates(&origin);
     kv.clear_keys(&[&key]).await;
     let templates = ValkeyTemplateStore::new(kv.clone());
     let now = nr_shared::time::Clock::Wall.now_ms();
     for page in ["p/1", "p/2"] {
-        let url = url::Url::parse(&spec.origin).unwrap().join(page).unwrap();
+        let url = url::Url::parse(&origin).unwrap().join(page).unwrap();
         let shape = url_templates::AddressShape::of(&url);
         let template = url_templates::Template {
             segments: shape.segments.into_iter().map(Some).collect(),
@@ -580,11 +583,11 @@ async fn a_task_whose_page_founded_a_template_writes_postgres_twice() {
             fingerprint: vec![1, 2, 3],
             pages: 1,
         };
-        site_templates::file(&templates, &spec.origin, &template, now)
+        site_templates::file(&templates, &origin, &template, now)
             .await
             .unwrap();
     }
-    let known = templates.read(&spec.origin).await.unwrap();
+    let known = templates.read(&origin).await.unwrap();
     assert_eq!(known.version, 2);
     assert_eq!(
         known
@@ -643,15 +646,15 @@ async fn tasks_are_listed_newest_first_a_page_at_a_time_by_the_primary_key() {
                 sitemap: SitemapUse::Skip,
             },
         }),
-        ..spec(TaskId::now_v7())
+        ..spec(crate::time::Clock::Wall.new_id())
     };
     insert(&pg.db, &map).await;
     let child = TaskSpec {
         parent: Some(map.id),
-        ..spec(TaskId::now_v7())
+        ..spec(crate::time::Clock::Wall.new_id())
     };
     insert(&pg.db, &child).await;
-    let done = spec(TaskId::now_v7());
+    let done = spec(crate::time::Clock::Wall.new_id());
     insert(&pg.db, &done).await;
     let lost = failed(done.id);
     tasks::finish(&pg.db, &snapshot(&done, &lost), &lost, FINISHED_MS)
@@ -698,4 +701,150 @@ async fn tasks_are_listed_newest_first_a_page_at_a_time_by_the_primary_key() {
             "{plan:?}"
         );
     }
+}
+
+/// The record of step 0 of task `id`, claimed at `claimed_at_ms`: a whole page and its text-a.
+fn fetching_record(id: TaskId, claimed_at_ms: u64) -> nr_shared::model::StepRecord {
+    let mut o: nr_shared::model::StepRecord = serde_json::from_value(serde_json::json!({
+        "task_id": id, "step_id": 0, "kind": "light-a",
+        "url": "http://nr-bench-origin/page.html",
+        "site": {"origin": "http://nr-bench-origin", "template": null},
+        "proxy_id": null, "state": "new", "http_status": 200, "failure": null,
+        "timings": {"ttfb_ms": 1, "fetch_ms": 2, "total_ms": 3}, "bytes": 42,
+        "claimed_at_ms": claimed_at_ms, "session_captured": null,
+    }))
+    .unwrap();
+    o.verdict = Some(nr_shared::model::Verdict::whole());
+    o.artifacts = succeeded(id).artifacts().to_vec();
+    o
+}
+
+/// A task that fetched its page by its step 0, claimed at `claimed_at_ms`, finished; its row says
+/// so.
+async fn finish_fetched(db: &nr_shared::records::Db, claimed_at_ms: u64) -> TaskId {
+    let id = TaskId::new_v4();
+    let spec = spec(id);
+    insert(db, &spec).await;
+    let won = succeeded(id);
+    let mut task = snapshot(&spec, &won);
+    task.attempts = vec![fetching_record(id, claimed_at_ms)];
+    task.winner = Some(0);
+    tasks::finish(db, &task, &won, FINISHED_MS).await.unwrap();
+    id
+}
+
+/// The stored pages under `key` fetched at `since_ms` or after, as the lookup reads them.
+async fn stored(
+    db: &nr_shared::records::Db,
+    key: &str,
+    since_ms: u64,
+) -> Vec<nr_shared::tasks::cache::StoredPage> {
+    use futures::TryStreamExt as _;
+    tasks::stored_pages(db, key, since_ms)
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+/// A task that fetched its page writes its cache key, its step, when it fetched it and what it
+/// holds; the lookup reads them newest first, no older than asked. A task served from it writes
+/// none of those, but the task it was served from, which keeps that task's files.
+#[tokio::test]
+#[ignore = "needs Postgres: set NR_REPO_SMOKE_POSTGRES"]
+async fn a_fetched_page_is_found_by_its_key_and_a_task_served_from_it_names_it() {
+    use nr_shared::model::ServedFrom;
+    use nr_shared::tasks::cache::{Holds, cache_key};
+
+    let pg = Scratch::new("cache_pages").await;
+    let key = cache_key(&spec(TaskId::nil())).unwrap();
+    let older = finish_fetched(&pg.db, 1_790_000_001_000).await;
+    let newer = finish_fetched(&pg.db, 1_790_000_002_000).await;
+
+    let pages = stored(&pg.db, &key, 0).await;
+    let found: Vec<(TaskId, u64)> = pages
+        .iter()
+        .map(|p| (p.from.task_id, p.from.fetched_at_ms))
+        .collect();
+    assert_eq!(
+        found,
+        [(newer, 1_790_000_002_000), (older, 1_790_000_001_000)],
+        "newest first"
+    );
+    assert_eq!(
+        pages[0].holds,
+        Holds::of(&fetching_record(newer, 0), false),
+        "what its step holds"
+    );
+    assert_eq!(pages[0].record.step_id, 0);
+    assert_eq!(pages[0].record.artifacts, succeeded(newer).artifacts());
+    let since: Vec<TaskId> = stored(&pg.db, &key, 1_790_000_001_500)
+        .await
+        .iter()
+        .map(|p| p.from.task_id)
+        .collect();
+    assert_eq!(since, [newer], "no older than asked");
+    assert!(stored(&pg.db, "another", 0).await.is_empty());
+
+    // A task served from the newer page: its row names it, and it is no stored page of its own.
+    let served_id = TaskId::new_v4();
+    let served_spec = spec(served_id);
+    insert(&pg.db, &served_spec).await;
+    let from = ServedFrom {
+        task_id: newer,
+        step_id: 0,
+        fetched_at_ms: 1_790_000_002_000,
+    };
+    let mut record = fetching_record(newer, 1_790_000_003_000);
+    record.task_id = served_id;
+    record.state = nr_shared::model::RouteState::Cached;
+    record.served_from = Some(from);
+    // Its page's files are the newer task's, referenced.
+    let result = TaskResult::Success {
+        task_id: served_id,
+        total_ms: 5,
+        artifacts: succeeded(newer).artifacts().to_vec(),
+        scraper: Some(ScraperKind::parse("light-a").unwrap()),
+        pages: Vec::new(),
+        not_made: Vec::new(),
+        results: Vec::new(),
+        served_from: Some(from),
+    };
+    let mut task = snapshot(&served_spec, &result);
+    task.attempts = vec![record];
+    task.winner = Some(0);
+    let Finish::Stored(held) = tasks::finish(&pg.db, &task, &result, FINISHED_MS)
+        .await
+        .unwrap()
+    else {
+        panic!("stored");
+    };
+    let TaskResult::Success { served_from, .. } = &held else {
+        panic!("a success");
+    };
+    assert_eq!(*served_from, Some(from), "the answer names it");
+    assert_eq!(
+        stored(&pg.db, &key, 0).await.len(),
+        2,
+        "not a page of its own"
+    );
+
+    assert_eq!(
+        tasks::served_from(&pg.db, &[served_id, newer, older])
+            .await
+            .unwrap(),
+        [(served_id, newer)]
+    );
+    assert_eq!(
+        tasks::served(&pg.db, &[newer, older], &[]).await.unwrap(),
+        [newer],
+        "a kept row names it"
+    );
+    assert!(
+        tasks::served(&pg.db, &[newer], &[served_id])
+            .await
+            .unwrap()
+            .is_empty(),
+        "but none besides the rows that end"
+    );
+    pg.drop_now().await;
 }

@@ -88,6 +88,13 @@ impl Weigh for String {
 }
 
 /// A seed group's key: its text.
+/// A country owns nothing.
+impl Weigh for crate::model::Country {
+    fn heap(&self) -> usize {
+        0
+    }
+}
+
 impl Weigh for crate::model::GroupKey {
     fn heap(&self) -> usize {
         allocated(self.as_str().len())

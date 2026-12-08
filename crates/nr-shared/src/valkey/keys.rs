@@ -2,6 +2,7 @@
 
 use crate::learning::Of;
 use crate::model::{GroupKey, ScraperKind, TaskId};
+use crate::proxy_pool::ExitAddress;
 
 /// The prefix of every key and channel, as the literal `concat!` takes.
 macro_rules! prefix {
@@ -46,7 +47,7 @@ pub fn pool(pool: &str, part: &str) -> String {
 /// What every [`pool`] key starts with.
 pub const POOL_PREFIX: &str = fixed!("pool:");
 
-// ---- leases (`crate::lease`) and hour counts (`crate::counts`) --------------
+// ---- leases and minute counts (`crate::stores`) -----------------------------
 
 /// A lease: its holder's token, expiring with the lease.
 pub fn lease(name: &str) -> String {
@@ -56,9 +57,9 @@ pub fn lease(name: &str) -> String {
 /// Set of every name a lease was ever asked for.
 pub const LEASES: &str = fixed!("leases");
 
-/// Hash of a name's counts: unix hour -> count.
-pub fn hour_counts(name: &str) -> String {
-    format!("{P}:counts:{name}")
+/// Hash of a name's counts: unix minute -> count.
+pub fn minute_counts(name: &str) -> String {
+    format!("{P}:minute-counts:{name}")
 }
 
 // ---- pub/sub ---------------------------------------------------------------
@@ -109,13 +110,6 @@ pub fn task_cancel(id: TaskId) -> String {
 
 /// What a [`task_cancel`] key adds to its task's key.
 pub const CANCEL_SUFFIX: &str = ":cancel";
-
-/// The key of a scrape's request, holding the id of the open task that leads it (value: the id),
-/// from the write that makes that task until the write that sets it to end, expiring with the
-/// task's live data.
-pub fn follow(request_key: &str) -> String {
-    format!("{P}:follow:{request_key}")
-}
 
 // ---- session pool (`crate::sessions`) ---------------------------------------
 
@@ -175,9 +169,15 @@ pub fn seed_version(kind: &str) -> String {
     format!("{P}:seed:{kind}:version")
 }
 
-/// Fixed-window counter of how often a seed was used against a site (its origin).
-pub fn proxy_usage(seed_id: &str, origin: &str, window: u64) -> String {
-    format!("{P}:proxy:use:{seed_id}:{origin}:{window}")
+/// Fixed-window counter of how often an exit's address was used against a site (its origin).
+pub fn proxy_usage(address: &ExitAddress, origin: &str, window: u64) -> String {
+    format!("{}{address}", proxy_usage_on(origin, window))
+}
+
+/// What the counter of every address's uses against a site in a window starts with
+/// ([`proxy_usage`]), for a script that names the address itself.
+pub fn proxy_usage_on(origin: &str, window: u64) -> String {
+    format!("{P}:proxy:use:{origin}:{window}:")
 }
 
 /// Fixed-window counter of how often the seeds of a named group were used against a site, like
@@ -189,13 +189,25 @@ pub fn proxy_group_usage(group: &GroupKey, origin: &str, window: u64) -> String 
 /// Hash: seed id -> unix ms it was last given a step, on any site.
 pub const PROXY_LAST_USED: &str = fixed!("proxy:last-used");
 
-/// Sorted set of the steps running through a seed, on any site, of any kind.
-pub fn proxy_running(seed_id: &str) -> String {
-    format!("{P}:proxy:running:{seed_id}")
+/// Sorted set of the steps running through an exit's address, on any site, of any kind.
+pub fn proxy_running(address: &ExitAddress) -> String {
+    format!("{PROXY_RUNNING}{address}")
 }
+
+/// What every address's set of the steps running through it starts with ([`proxy_running`]), for
+/// a script that names the address itself.
+pub const PROXY_RUNNING: &str = fixed!("proxy:running:");
 
 /// Hash: seed id -> unix ms until which the seed is down: its proxy failed by itself.
 pub const PROXY_DOWN: &str = fixed!("proxy:down");
+
+/// Hash: seed id -> unix ms until which the seed is held up: its proxy held a step up on the way to
+/// a site, any site.
+pub const PROXY_HELD_UP: &str = fixed!("proxy:held-up");
+
+/// Hash: seed id -> length in ms of the seed's last held-up mark, kept past the mark so the next
+/// doubles it.
+pub const PROXY_HELD_UP_WAIT: &str = fixed!("proxy:held-up-wait");
 
 /// Hash of a site (origin): seed id -> unix ms until which the seed is slowed there by the site's
 /// rate limit.
@@ -230,7 +242,15 @@ pub fn proxy_origin_left_out(origin: &str) -> String {
 /// ms).
 pub const PROXY_MARKED_ORIGINS: &str = fixed!("proxy:marked-sites");
 
-/// JSON `ExitBinding`: the exit a kind's recent success on an origin went through.
+/// Hash of a site (origin): the site's tokens of the rotating seeds
+/// ([`crate::proxy_pool::ProxyStore::take_token`]), each as its address (`ExitAddress`: the seed's
+/// id, `/` and the token) -> unix ms it was given, each field expiring with its window and the hash
+/// with its last token.
+pub fn site_tokens(origin: &str) -> String {
+    format!("{P}:site-tokens:{origin}")
+}
+
+/// JSON `model::ProxyRef`: the exit a kind's recent success on an origin went through.
 pub fn exit_of_origin(scraper: &ScraperKind, origin: &str) -> String {
     format!("{}{scraper}:{origin}", exit_of_origin_prefix())
 }

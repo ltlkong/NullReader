@@ -8,7 +8,6 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use nr_shared::model::FormatSpec;
-use nr_shared::storage_key;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -127,7 +126,7 @@ pub(crate) async fn holds(store: &Arc<dyn ObjectStore>, key: &str) -> bool {
 }
 
 pub(crate) fn artifact(task: Uuid, step: u16) -> String {
-    storage_key::artifact(
+    nr_shared::storage::key::artifact(
         task,
         step,
         &FormatSpec::new("text-a", "txt", "text/plain", true),

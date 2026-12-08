@@ -4,33 +4,31 @@
 use std::sync::Arc;
 
 use futures::TryStreamExt;
+use nr_shared::machine::Capacity;
 use nr_shared::sched::{self, Failed, TimetableStore};
-use nr_shared::storage_key;
 use nr_shared::tasks::SyncDue;
 use nr_shared::time::Clock;
 use object_store::path::Path;
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::StorageService;
 
-/// How many objects are moved at once, of every entry run together.
-const COPY_CONCURRENCY: usize = 8;
-
-/// Run the remote sync's timetable, `timetable`, until `shutdown`.
+/// Run the remote sync's timetable, `timetable`, until `shutdown`, moving at once as many objects,
+/// of every entry run together, as `moves` lets.
 pub(crate) fn spawn_sync(
     timetable: Arc<dyn TimetableStore>,
     storage: StorageService,
+    moves: Capacity,
     clock: Clock,
     shutdown: CancellationToken,
 ) {
     if storage.storages().remote_id().is_none() {
         tracing::info!("no remote store configured; objects stay in local staging");
     }
-    let moves = Arc::new(Semaphore::new(COPY_CONCURRENCY));
     tokio::spawn(sched::run(
         timetable,
         clock,
+        sched::Taking::Once,
         Vec::new(),
         shutdown,
         move |due: SyncDue, _now_ms| {
@@ -44,23 +42,25 @@ pub(crate) fn spawn_sync(
     ));
 }
 
-/// Move every object of the task `due` names from the local stores to the remote store, at most as
-/// many at once as `moves` lets.
+/// Move every object of the task `due` names from the local stores to the remote store, each in a
+/// place of `moves`.
 pub(super) async fn sync_task(
     storage: &StorageService,
-    moves: &Semaphore,
+    moves: &Capacity,
     due: &SyncDue,
 ) -> Result<usize, Failed> {
     let Some(remote) = storage.storages().remote_id() else {
         return Ok(0);
     };
-    let prefix = storage_key::task_prefix(due.task);
+    let prefix = nr_shared::storage::key::task_prefix(due.task);
     let moving = async {
         let mut moved = 0;
         for local in storage.storages().local_ids() {
             for key in staged_under(storage, local, &prefix).await? {
-                let _moving = moves.acquire().await?;
-                move_one(storage, local, remote, &key).await?;
+                let _moving = moves.place().await;
+                moves
+                    .instrument(move_one(storage, local, remote, &key))
+                    .await?;
                 moved += 1;
             }
         }

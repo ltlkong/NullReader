@@ -1,5 +1,6 @@
 //! Proxy routes against a proxy store in memory.
 
+use nr_shared::model::Country;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -21,9 +22,10 @@ const SECRET: &str = "s3cr3t-pw";
 fn checked(seed: ProxySeed) -> ProxyState {
     let probe = Probe {
         latency_ms: 120,
+        download: Ok(1_000),
         exit_ip: Some("203.0.113.7".into()),
         place: Some(ExitPlace {
-            country: Some("DE".into()),
+            country: Some(Country::from_static("DE")),
             timezone: Some("Europe/Berlin".into()),
             location: Some(GeoPoint {
                 latitude: 52.52,
@@ -48,6 +50,7 @@ fn isp(id: &str, url: &str) -> ProxySeed {
 fn slowed_on_a() -> SeedMarks {
     SeedMarks {
         down_ends_at_ms: None,
+        held_up_ends_at_ms: None,
         slowed: vec![SiteMark {
             origin: "https://a.example".into(),
             ends_at_ms: 1_764_417_602_000,
@@ -105,6 +108,7 @@ fn seed(id: &str, kind: &str, url: Option<&str>) -> Value {
 fn marks_json() -> Value {
     json!({
         "down_until_ms": null,
+        "held_up_until_ms": null,
         "slowed": [{"site": "https://a.example", "until_ms": 1_764_417_602_000u64}],
         "refused": [],
         "left_out": []
@@ -162,7 +166,7 @@ async fn list_and_read_show_each_seeds_group_and_marks() {
     assert_eq!(seeds[1]["group"], Value::Null);
     assert_eq!(
         seeds[1]["marks"],
-        json!({"down_until_ms": null, "slowed": [], "refused": [], "left_out": []})
+        json!({"down_until_ms": null, "held_up_until_ms": null, "slowed": [], "refused": [], "left_out": []})
     );
     let (_, body, _) = call(&app, "GET", "/v1/proxies/isp-1", None).await;
     assert_eq!(body["marks"], marks_json());

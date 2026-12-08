@@ -2,6 +2,7 @@ use super::*;
 use crate::judge::Judge;
 use http::HeaderValue;
 use nr_shared::model::Blame;
+use strum::VariantArray as _;
 
 /// `session`: a session that got whole pages before was applied.
 fn at(proxy: bool, session: bool) -> Attempt {
@@ -80,7 +81,7 @@ fn a_step_for_the_page_succeeds_only_with_the_page_judged_whole() {
         (Means::Error, Some(R::HttpStatus), false),
         (Means::Incomplete, Some(R::NotWhole), false),
     ];
-    assert_eq!(table.len(), Means::ALL.len(), "every judgement");
+    assert_eq!(table.len(), Means::VARIANTS.len(), "every judgement");
     for status in [200, 203, 299] {
         let whole = |a| outcome(status, &HeaderMap::new(), None, false, a);
         assert_eq!(whole(at(false, false)), Ok(Answer::Page), "whole");
@@ -291,6 +292,35 @@ fn refusals_and_not_found_keep_the_status_mapping() {
 }
 
 #[test]
+fn a_status_no_http_class_names_is_what_the_judge_made_of_it() {
+    // LinkedIn's `999`, which the base seed reads as refused: the visitor turned away, so the
+    // next route climbs, as for a `403`; the session it carried, proven, expired.
+    let refused = || Some(judged(Means::Refused, None, None));
+    assert_eq!(
+        classify(999, refused(), at(true, false)),
+        Some(FailureReason::Blocked)
+    );
+    assert_eq!(
+        classify(999, refused(), at(true, true)),
+        Some(FailureReason::SessionExpired)
+    );
+    let f = failure(
+        999,
+        &HeaderMap::new(),
+        refused().as_ref(),
+        false,
+        at(true, false),
+    );
+    assert_eq!(f.reason.blame(), Blame::Site);
+    // No rule naming it: still the site's answer, never the engine's.
+    assert_eq!(
+        classify(600, None, at(false, false)),
+        Some(FailureReason::HttpStatus)
+    );
+    // (The base seed reads it as refused: its case `status outside http`.)
+}
+
+#[test]
 fn the_sites_own_404_is_its_answer_to_a_step_for_the_page() {
     let not_found = || Some(judged(Means::NotFound, None, None));
     let page = |status, judgement: Option<Judgement>, blank, a| {
@@ -446,6 +476,7 @@ fn a_document_with_no_page_after_a_check_is_the_checks_refusal() {
     let went = WentTo {
         status: 405,
         proxy_wrote: false,
+        asked: false,
         before: Some(Before {
             status: 403,
             judgement: judged(Means::Challenged, Some("one-button"), Some("vendor-a")),
@@ -489,6 +520,7 @@ fn a_document_with_no_page_after_a_whole_page_is_its_status() {
             &WentTo {
                 status,
                 proxy_wrote: false,
+                asked: false,
                 before: before.map(|judgement| Before {
                     status: 200,
                     judgement,
@@ -520,12 +552,66 @@ fn a_document_with_no_page_after_a_whole_page_is_its_status() {
     );
 }
 
+/// The step's own document, its first, that the site answered with a status and nothing to show is
+/// that reply to the address the step asked for, read as a reply with that status and no body is
+/// read: a refusal, a rate limit, an address that does not exist the request's.
+#[test]
+fn the_steps_own_document_with_no_page_is_its_status_to_the_address_asked() {
+    let own = |status, proxy_wrote, at| {
+        went_to(
+            &WentTo {
+                status,
+                proxy_wrote,
+                asked: true,
+                before: None,
+            },
+            at,
+        )
+    };
+    let mut proxy_wrote = HeaderMap::new();
+    proxy_wrote.insert("proxy-status", HeaderValue::from_static("error"));
+    for (status, reason) in [
+        (403, FailureReason::Blocked),
+        (429, FailureReason::RateLimited),
+        (404, FailureReason::NoSuchPage),
+        (410, FailureReason::NoSuchPage),
+        (405, FailureReason::HttpStatus),
+        (500, FailureReason::HttpStatus),
+    ] {
+        let f = own(status, false, at(true, false));
+        let replied = failure(status, &HeaderMap::new(), None, true, at(true, false));
+        assert_eq!(
+            (f.reason, &f.message),
+            (reason, &replied.message),
+            "{status}"
+        );
+        assert_eq!(
+            replied.reason, reason,
+            "{status}: as the reply itself is read"
+        );
+    }
+    // A proven session refused expired; the proxy's own gateway error is the exit's.
+    assert_eq!(
+        own(403, false, at(true, true)).reason,
+        FailureReason::SessionExpired
+    );
+    let f = own(502, true, at(true, false));
+    assert_eq!(
+        (
+            f.reason,
+            failure(502, &proxy_wrote, None, true, at(true, false)).reason
+        ),
+        (FailureReason::Connect, FailureReason::Connect)
+    );
+}
+
 /// A reply the proxy wrote is none of the site's, whatever the page showed before.
 #[test]
 fn a_document_with_no_page_the_proxy_wrote_is_the_exits() {
     let went = |status, proxy_wrote| WentTo {
         status,
         proxy_wrote,
+        asked: false,
         before: Some(Before {
             status: 403,
             judgement: judged(Means::Challenged, Some("one-button"), Some("vendor-a")),
@@ -549,4 +635,64 @@ fn a_document_with_no_page_the_proxy_wrote_is_the_exits() {
         went_to(&went(407, false), at(true, false)).reason,
         FailureReason::ProxyUnavailable
     );
+}
+
+/// 2026-12-08, logic fix: the page a step was stopped on is read as a reply judged so is, one
+/// reading of a judged page's refusal: what the step carried and where it went out decide, as they
+/// do for a step that ended on the page.
+#[test]
+fn a_judged_pages_reason_is_the_one_its_reply_would_fail_with() {
+    use FailureReason as R;
+
+    let direct = Attempt {
+        exit_seed: false,
+        ..at(false, false)
+    };
+    let check = || judged(Means::Challenged, Some("one-button"), None);
+    let cases = [
+        (check(), at(true, false), Some(R::Blocked)),
+        (
+            judged(Means::Challenged, Some("captcha"), None),
+            at(true, false),
+            Some(R::Captcha),
+        ),
+        // A check met by a session that got whole pages before: the session expired.
+        (check(), at(true, true), Some(R::SessionExpired)),
+        (
+            judged(Means::AddressDenied, None, None),
+            at(true, false),
+            Some(R::ExitRefused),
+        ),
+        // Out directly, no exit a seed chose: the site's posture, blocked.
+        (
+            judged(Means::AddressDenied, None, None),
+            direct,
+            Some(R::Blocked),
+        ),
+        (
+            judged(Means::Blocked, None, None),
+            at(true, false),
+            Some(R::Blocked),
+        ),
+        (
+            judged(Means::RateLimited, None, None),
+            at(true, false),
+            Some(R::RateLimited),
+        ),
+        // A page withheld makes no failure by itself: its status decides.
+        (judged(Means::Refused, None, None), at(true, false), None),
+        (judged(Means::Incomplete, None, None), at(true, false), None),
+    ];
+    for (judgement, at, reason) in cases {
+        assert_eq!(
+            judged_reason(&judgement, at),
+            reason,
+            "{:?}",
+            judgement.means
+        );
+        // The same as a reply judged so fails with.
+        if reason.is_some() {
+            assert_eq!(classify(200, Some(judgement.clone()), at), reason);
+        }
+    }
 }

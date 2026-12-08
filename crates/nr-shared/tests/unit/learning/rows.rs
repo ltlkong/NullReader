@@ -69,7 +69,7 @@ fn counts_add_up_and_say_what_was_judged() {
         counted,
         [(Counter::WholeMs, 600.0), (Counter::Stopped, 0.5)]
     );
-    for counter in Counter::ALL {
-        assert_eq!(Counter::parse(counter.as_str()), Some(counter));
+    for &counter in Counter::VARIANTS {
+        assert_eq!(counter.as_str().parse::<Counter>().ok(), Some(counter));
     }
 }

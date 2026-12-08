@@ -1,8 +1,10 @@
+use std::time::Duration;
+
 use nr_shared::model::{TaskId, TaskResult};
+use nr_shared::time::Clock;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::*;
 use crate::services::requests::waiters::Waiters;
 
 fn result(id: TaskId) -> TaskResult {
@@ -13,21 +15,16 @@ fn result(id: TaskId) -> TaskResult {
         total_ms: 1,
         pages: Vec::new(),
         not_made: Vec::new(),
+        results: Vec::new(),
+        served_from: None,
     }
-}
-
-#[test]
-fn budget_is_remaining_time_plus_grace() {
-    let grace = Duration::from_secs(2);
-    assert_eq!(budget(10_000, 4_000, grace), Duration::from_millis(8_000));
-    // Deadline already passed: grace only.
-    assert_eq!(budget(4_000, 10_000, grace), grace);
 }
 
 #[tokio::test(start_paused = true)]
 async fn completion_message_answers_mid_wait() {
+    let clock = Clock::simulated(0);
     let waiters = Waiters::new();
-    let id = Uuid::now_v7();
+    let id = Uuid::from_u128(1);
     let waiter = waiters.register(id);
     let publisher = {
         let waiters = waiters.clone();
@@ -37,17 +34,18 @@ async fn completion_message_answers_mid_wait() {
         })
     };
     let start = Instant::now();
-    assert!(waiter.wait(Duration::from_secs(30)).await.is_some());
+    assert!(waiter.wait(&clock, 30_000).await.is_some());
     assert_eq!(start.elapsed(), Duration::from_millis(1_500));
     assert!(publisher.await.unwrap());
 }
 
 #[tokio::test(start_paused = true)]
-async fn wait_ends_exactly_at_the_budget() {
+async fn wait_ends_exactly_when_the_clock_reads_its_end() {
+    let clock = Clock::simulated(2_000);
     let waiters = Waiters::new();
-    let id = Uuid::now_v7();
+    let id = Uuid::from_u128(2);
     let waiter = waiters.register(id);
-    let task = tokio::spawn(waiter.wait(budget(10_000, 2_000, Duration::from_secs(2))));
+    let task = tokio::spawn(async move { waiter.wait(&clock, 12_000).await });
     // Let the task start (and arm its timer) before moving the clock.
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(9_999)).await;
@@ -58,4 +56,14 @@ async fn wait_ends_exactly_at_the_budget() {
         waiters.is_empty(),
         "the waiter was dropped with the finished wait"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_already_passed_does_not_wait() {
+    let clock = Clock::simulated(10_000);
+    let waiters = Waiters::new();
+    let waiter = waiters.register(Uuid::from_u128(3));
+    let start = Instant::now();
+    assert!(waiter.wait(&clock, 4_000).await.is_none());
+    assert_eq!(start.elapsed(), Duration::ZERO);
 }

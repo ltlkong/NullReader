@@ -4,10 +4,12 @@
 # dialogs open over it, the lines of short links at the ends of its Markdown, and its pager's
 # links to the next and previous page: the parsers leave out what is drawn otherwise, the
 # Markdown leaves the frame and the notices out, the links parser says where a link stands
-# and which leads to the next and previous page, and the records parser tells a pager by its
-# words. Each is read of what the page shows, the parse's one reading of it by its markup and
-# its own style (html_markdown::ParsedPage), which no seed names. In one set only. The rules but `drawn_otherwise` name
-# the frame, the notices, the frame lines and the pager's words.
+# and which leads to the next and previous page, the records parser tells a pager by its
+# words, and the branding parser finds the site's banner by the frame's. Besides, the records
+# and the branding parsers' own bounds and words (`records`, `branding`). Each is read of what
+# the page shows, the parse's one reading of it by its markup and its own style
+# (doc_markdown::ParsedPage), which no seed names. In one set only. The rules but
+# `drawn_otherwise` name the frame, the notices, the frame lines and the pager's words.
 #
 # A directory is the starting content of one named set of the kind: loaded, uploaded and
 # followed as every kind of seed data is (nr_shared::seed), stored as written and checked by
@@ -142,3 +144,128 @@ paging:
     ja: [前へ, 前のページ]
     ko: [이전, 이전 페이지]
     ru: [предыдущая, назад]
+
+# How the records parser reads a page's repeated items and data tables into lists of records: its
+# bounds, and the words and attributes it names a field by. Every word is written in lower case,
+# as the page's words are compared.
+records:
+  # The most records a list gives.
+  most_records: 500
+  # A field present in fewer of a list's records than this share is no field of it.
+  least_field_share: 0.1
+  # The most fields a list gives: a site's template rarely has more than a dozen.
+  most_fields: 40
+  # The fewest characters a main link's text holds, on average, to be the title too.
+  title_link_least_characters: 12
+  # The most values read of an item: one with more is a whole section of a page.
+  most_slots: 64
+  # The deepest below an item's root a value is read.
+  most_depth: 32
+  # The fewest letters and digits text between an item's elements holds to be a value.
+  loose_text_least_letters: 4
+  # The most characters taken of a link that wraps a whole card.
+  card_link_most_characters: 150
+  # The controls, by their tags: their labels ("Add to basket") repeat in every item and are no
+  # value.
+  control_tags: [button, input, textarea, option]
+  # An image declaring a width or height of at most this many pixels is a spacer or a tracker.
+  pixel_most_size: 2
+  # The most columns the items' values are aligned into; values beyond are dropped.
+  most_columns: 200
+  # The most characters of a field's name made of the page's text.
+  name_most_characters: 40
+  # The attributes that hold the value of an element that shows no text, in order.
+  value_attributes: [aria-label, datetime, data-rating, data-score, data-value]
+  # The class words of a rating whose value is another of its classes
+  # (`<p class="star-rating Three">`).
+  rating_words: [rating, stars, star]
+  # The attributes test suites address elements by, whose value names a field.
+  test_id_attributes: [data-testid, data-test, data-qa, data-test-id]
+  # The class and id words that name a field, each with its field, in the order they are tried.
+  field_words:
+    - [price, price]
+    - [cost, price]
+    - [amount, price]
+    - [subtitle, subtitle]
+    - [title, title]
+    - [headline, title]
+    - [heading, title]
+    - [rating, rating]
+    - [stars, rating]
+    - [author, author]
+    - [byline, author]
+    - [user, author]
+    - [username, author]
+    - [description, description]
+    - [desc, description]
+    - [summary, description]
+    - [excerpt, description]
+    - [snippet, description]
+    - [abstract, description]
+    - [date, date]
+    - [time, date]
+    - [published, date]
+    - [posted, date]
+    - [age, date]
+    - [brand, brand]
+    - [category, category]
+    - [tag, tags]
+    - [tags, tags]
+    - [comment, comments]
+    - [comments, comments]
+    - [review, reviews]
+    - [reviews, reviews]
+    - [score, score]
+    - [points, score]
+    - [votes, score]
+    - [location, location]
+    - [address, location]
+    - [city, location]
+    - [availability, availability]
+    - [stock, availability]
+    - [instock, availability]
+    - [discount, discount]
+    - [rank, rank]
+    - [duration, duration]
+    - [views, views]
+    - [name, title]
+  # The fewest characters of a field word that also names a field as a part of a longer word
+  # (`age` in `page` names no date).
+  part_word_least_characters: 4
+  # The share of an element's text a value carries for the element's marking to name it.
+  hint_text_share: 0.6
+  # The most characters of a label before a value (`Price:`).
+  label_most_characters: 24
+  # The words before a link that name its field the author (`by`).
+  author_labels: [by]
+  # What it asks of a data table to read it as a list.
+  tables:
+    # The fewest data rows: one row is a box of keys and values.
+    least_rows: 2
+    # The fewest columns: one column is a stack laid out.
+    least_columns: 2
+    # The share of its data rows of the table's usual width.
+    usual_width_share: 0.8
+    # With no header, the share of its rows of one structure.
+    alike_rows_share: 0.8
+    # The most columns a cell is counted spanning; more is a trick of layout.
+    most_colspan: 20
+    # What makes a cell a region laid out rather than a value, held anywhere in it, by its tag.
+    layout_tags: [table, ul, ol, dl, form, section, article, nav, aside, header, footer]
+    # The blocks a cell may hold, by their tags, up to `most_cell_blocks` of them.
+    cell_blocks: [div, p]
+    # The most blocks (`cell_blocks`) a cell holds and is still a value.
+    most_cell_blocks: 1
+    # The largest share of cells laid out in blocks.
+    most_block_cells_share: 0.2
+
+# How the branding parser reads a site's logo and its look. Every word is written in lower case.
+branding:
+  # The words that mark a picture or its link as the logo, or name it in its file's address.
+  logo_words: [logo]
+  # The attributes a picture or its link is marked as the logo in.
+  logo_marked_in: [alt, class, id, aria-label, title]
+  # The most bytes of an inline logo (svg markup, a `data:` image) kept as it is.
+  logo_markup_most_bytes: 32768
+  # How many colours and fonts of the page's look are listed: a page's palette is a handful.
+  most_listed: 8

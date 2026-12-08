@@ -10,23 +10,31 @@ use tokio_metrics::TaskMonitor;
 use crate::capacity::{self, Capacity};
 use crate::cpu::Cpu;
 use crate::curve::{Pace, Sample};
-use crate::machine::{Machine, Memory, ReadError};
+use crate::machine::{Machine, Memory, ReadError, Source};
 
 /// How often the process is measured.
 const EVERY: Duration = Duration::from_secs(1);
 
-/// What a process measures of its own.
-pub trait Reading: Send + Sync + 'static {
-    /// How late it answered since the last ask.
-    fn late(&self) -> Option<Duration>;
-}
-
-impl<F> Reading for F
-where
-    F: Fn() -> Option<Duration> + Send + Sync + 'static,
-{
-    fn late(&self) -> Option<Duration> {
-        self()
+impl Machine {
+    /// Start the process's sampler on this machine: once at start, inside the tokio runtime it
+    /// measures. On a machine given ([`Machine::of`]) it measures lateness only.
+    ///
+    /// # Errors
+    /// [`ReadError`] when the memory of a machine read cannot be read.
+    pub fn sampler(self) -> Result<Sampler, ReadError> {
+        let cores = self.cores();
+        let (memory, cpu) = if self.source() == Source::Given {
+            (None, None)
+        } else {
+            (Some(Memory::open()?), Cpu::open(cores))
+        };
+        let shared = Arc::new(Shared {
+            cores,
+            monitor: TaskMonitor::new(),
+            capacities: Mutex::default(),
+        });
+        tokio::spawn(run(shared.clone(), memory, cpu));
+        Ok(Sampler { shared })
     }
 }
 
@@ -39,7 +47,6 @@ pub struct Sampler {
 struct Shared {
     cores: usize,
     monitor: TaskMonitor,
-    readings: Mutex<Vec<Arc<dyn Reading>>>,
     capacities: Mutex<Vec<Weak<capacity::Shared>>>,
 }
 
@@ -49,43 +56,12 @@ impl Sampler {
     /// # Errors
     /// [`ReadError`] when the machine's memory or cores cannot be read.
     pub fn start() -> Result<Self, ReadError> {
-        Self::on(Machine::read()?)
-    }
-
-    /// Start the process's sampler on `machine`: once at start, inside the tokio runtime it
-    /// measures.
-    ///
-    /// # Errors
-    /// [`ReadError`] when the memory of a machine read cannot be read.
-    pub fn on(machine: Machine) -> Result<Self, ReadError> {
-        let cores = machine.cores();
-        let (memory, cpu) = if machine.given() {
-            (None, None)
-        } else {
-            (Some(Memory::open()?), Cpu::open(cores))
-        };
-        let shared = Arc::new(Shared {
-            cores,
-            monitor: TaskMonitor::new(),
-            readings: Mutex::default(),
-            capacities: Mutex::default(),
-        });
-        tokio::spawn(run(shared.clone(), memory, cpu));
-        Ok(Self { shared })
+        Machine::read()?.sampler()
     }
 
     /// The cores the process may run on: where every capacity starts.
     pub fn cores(&self) -> usize {
         self.shared.cores
-    }
-
-    /// Ask `reading` too, each second from now on.
-    pub fn add_reading(&self, reading: impl Reading) {
-        self.shared
-            .readings
-            .lock()
-            .expect("readings lock")
-            .push(Arc::new(reading));
     }
 
     /// A capacity with no ceiling but its load's.
@@ -131,10 +107,8 @@ async fn run(shared: Arc<Shared>, mut memory: Option<Memory>, mut cpu: Option<Cp
             .next()
             .filter(|second| second.total_scheduled_count > 0)
             .map_or(Duration::ZERO, |second| second.mean_scheduled_duration());
-        let readings = shared.readings.lock().expect("readings lock").clone();
-        let own = readings.iter().filter_map(|r| r.late()).max();
         let sample = Sample {
-            late: own.map_or(waited, |own| own.max(waited)),
+            late: waited,
             memory_free: memory.as_mut().and_then(Memory::free_share),
             cpu: cpu.as_mut().and_then(|cpu| cpu.share(now)),
         };

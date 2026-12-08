@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use tokio::time::Instant;
 
+use crate::interfaces::client::tunnel_answer;
 use crate::interfaces::{NetError, ScrapeError};
 
 /// Failures a forwarder keeps, the newest last: enough for the requests a navigation makes at once.
@@ -20,7 +21,7 @@ pub(super) enum UpstreamFailure {
     NoAnswer,
     /// The upstream answered the `CONNECT` with this status: it did not open the tunnel to the
     /// target.
-    Refused(u16),
+    Answered(u16),
 }
 
 impl UpstreamFailure {
@@ -37,9 +38,10 @@ impl UpstreamFailure {
             UpstreamFailure::NoAnswer => {
                 ScrapeError::network(NetError::ProxyUnavailable, "proxy did not answer")
             }
-            UpstreamFailure::Refused(status) => ScrapeError::network(
-                NetError::ProxyConnect,
-                format!("proxy refused the tunnel to {target} ({status})"),
+            // Its own refusal of the target, or the target not reached: by its status.
+            UpstreamFailure::Answered(status) => ScrapeError::network(
+                tunnel_answer(Some(status)),
+                format!("proxy did not open the tunnel to {target} ({status})"),
             ),
         }
     }

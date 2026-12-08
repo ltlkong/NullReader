@@ -8,6 +8,7 @@ use nr_shared::stores::Stores;
 use nr_shared::time::Clock;
 use nr_shared::valkey::Kv;
 use nr_shared::valkey::keys;
+use nr_testing::machine::places;
 
 const SEEDS: &str = "- id: isp-a\n  kind: isp\n  url: http://u:p@203.0.113.1:8080\n- id: rot-b\n  kind: rotating\n  url: http://u-{session}:p@gw.example.invalid:7000\n  sticky_ms: 60000\n";
 
@@ -19,7 +20,10 @@ fn seed_file_of(text: &str) -> Vec<ProxySeed> {
 
 /// Where a test's seed file goes (not written yet).
 fn seed_file_at(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nr-seed-{name}-{}", uuid::Uuid::now_v7()));
+    let dir = std::env::temp_dir().join(format!(
+        "nr-seed-{name}-{}",
+        nr_shared::time::Clock::Wall.new_id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("proxies.yaml")
 }
@@ -55,10 +59,14 @@ async fn seed_file_loads_once() {
         ProxyPool::new(
             &Stores::on(kv.clone(), Clock::Wall),
             "http://unused.invalid/".into(),
+            "http://unused.invalid/".into(),
+            places(8),
         ),
         ProxyPool::new(
             &Stores::on(kv.clone(), Clock::Wall),
             "http://unused.invalid/".into(),
+            "http://unused.invalid/".into(),
+            places(8),
         ),
     );
     a.ensure_local().await.unwrap();
@@ -102,6 +110,8 @@ async fn seed_file_loads_once() {
     let pool = ProxyPool::new(
         &Stores::on(kv, Clock::Wall),
         "http://unused.invalid/".into(),
+        "http://unused.invalid/".into(),
+        places(8),
     );
     let api_made = ProxySeed {
         id: "isp-a".into(),
@@ -137,9 +147,12 @@ async fn a_round_that_reached_no_check_service_is_an_error() {
     let pool = ProxyPool::new(
         &Stores::on(kv, Clock::Wall),
         "http://127.0.0.1:9/json".into(),
+        "http://127.0.0.1:9/down".into(),
+        places(8),
     );
     let probe = Probe {
         latency_ms: 40,
+        download: Ok(1_000),
         exit_ip: Some("203.0.113.7".into()),
         place: None,
     };

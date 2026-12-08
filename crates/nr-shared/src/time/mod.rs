@@ -1,13 +1,11 @@
 //! The one clock all processes read ([`Clock`]), passed down from [`crate::stores::Stores`] so
-//! tests set it once.
-
-mod wait;
-
-pub use wait::until_or_told;
+//! tests set it once, with the ids made of its time ([`id_at`]); and waiting for the earliest of a
+//! holding's entries to expire, one way ([`until_or_told`]).
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate, NaiveTime};
+use tokio::sync::Notify;
 
 /// A day, in ms.
 pub const DAY_MS: u64 = 86_400_000;
@@ -63,6 +61,10 @@ impl Clock {
     }
 
     /// The time now, in unix ms.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one clock: the one place that reads the wall clock"
+    )]
     pub fn now_ms(&self) -> u64 {
         match self {
             Clock::Wall => SystemTime::now()
@@ -77,20 +79,39 @@ impl Clock {
         Duration::from_millis(deadline_at_ms.saturating_sub(self.now_ms()))
     }
 
-    /// A new id made now: a UUID v7 of this clock's time (its random part random).
+    /// A new id made now: a UUID v7 of this clock's time ([`id_at`]).
     pub fn new_id(&self) -> uuid::Uuid {
-        let ms = self.now_ms();
-        let nanos = u32::try_from((ms % 1_000) * 1_000_000).unwrap_or(0);
-        uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
-            uuid::NoContext,
-            ms / 1_000,
-            nanos,
-        ))
+        id_at(self.now_ms())
     }
 
     /// Sleep until this clock reads `at_ms`.
     pub async fn sleep_until_ms(&self, at_ms: u64) {
         tokio::time::sleep(self.remaining(at_ms)).await;
+    }
+}
+
+/// A new id made at `ms` (unix ms, read by a [`Clock`]): a UUID v7 of that time, its random part
+/// random.
+pub fn id_at(ms: u64) -> uuid::Uuid {
+    let nanos = u32::try_from((ms % 1_000) * 1_000_000).unwrap_or(0);
+    uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
+        uuid::NoContext,
+        ms / 1_000,
+        nanos,
+    ))
+}
+
+/// Until `at` (tokio's time), the earliest expiry of what is held, or until `told` is notified that
+/// what is held changed, whichever comes first.
+pub async fn until_or_told(at: Option<tokio::time::Instant>, told: &Notify) {
+    match at {
+        Some(at) => {
+            tokio::select! {
+                () = tokio::time::sleep_until(at) => {}
+                () = told.notified() => {}
+            }
+        }
+        None => told.notified().await,
     }
 }
 

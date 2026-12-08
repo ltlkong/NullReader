@@ -8,8 +8,8 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::get;
-use nr_shared::clients::{WorkerClient, internal_http};
-use nr_shared::model::StoredBlob;
+use nr_shared::http::internal_client;
+use nr_shared::storage::{StoredBlob, WorkerClient};
 
 /// One stored object: its storage key and content.
 pub(crate) type Object = (String, Vec<u8>);
@@ -93,7 +93,7 @@ pub(crate) async fn worker() -> (WorkerClient, Blobs) {
         let _ = axum::serve(listener, app).await;
     });
     (
-        WorkerClient::new(internal_http(), &format!("http://{addr}")),
+        WorkerClient::new(internal_client().unwrap(), &format!("http://{addr}")),
         blobs,
     )
 }

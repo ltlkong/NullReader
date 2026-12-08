@@ -8,11 +8,13 @@ use http::header::CONTENT_ENCODING;
 use nr_shared::error::chain;
 
 /// The body a request carries, decoded by the codings its `Content-Encoding` lists, the last
-/// applied first.
+/// applied first. A body that does not decode, or that is, as sent or decoded, longer than `most`
+/// bytes, carries no values: it is not decoded past `most`.
 pub(super) fn decoded<'a>(
     url: &str,
     headers: &HeaderMap,
     body: Option<&'a [u8]>,
+    most: usize,
 ) -> Option<Cow<'a, [u8]>> {
     let body = body?;
     let codings: Vec<String> = headers
@@ -25,7 +27,7 @@ pub(super) fn decoded<'a>(
         .collect();
     let mut decoded = Cow::Borrowed(body);
     for coding in codings.iter().rev() {
-        match decode(coding, &decoded) {
+        match decode(coding, &decoded, most) {
             Ok(bytes) => decoded = Cow::Owned(bytes),
             Err(why) => {
                 tracing::debug!(url, coding = %coding, error = %chain(&why), "a request's body did not decode: it carries no values");
@@ -33,18 +35,26 @@ pub(super) fn decoded<'a>(
             }
         }
     }
+    if decoded.len() > most {
+        tracing::debug!(
+            url,
+            bytes = decoded.len(),
+            most,
+            "a request's body is longer than is read: it carries no values"
+        );
+        return None;
+    }
     Some(decoded)
 }
 
-/// `body` decoded from one content coding.
-fn decode(coding: &str, body: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    match coding {
-        "gzip" | "x-gzip" => flate2::read::GzDecoder::new(body).read_to_end(&mut out)?,
+/// `body` decoded from one content coding, at most `most` bytes of it.
+fn decode(coding: &str, body: &[u8], most: usize) -> io::Result<Vec<u8>> {
+    let decoder: Box<dyn Read + '_> = match coding {
+        "gzip" | "x-gzip" => Box::new(flate2::read::GzDecoder::new(body)),
         // HTTP's `deflate` is the zlib format (RFC 9110, 8.4.1.2).
-        "deflate" => flate2::read::ZlibDecoder::new(body).read_to_end(&mut out)?,
-        "br" => brotli::Decompressor::new(body, 4096).read_to_end(&mut out)?,
-        "zstd" => zstd::stream::read::Decoder::new(body)?.read_to_end(&mut out)?,
+        "deflate" => Box::new(flate2::read::ZlibDecoder::new(body)),
+        "br" => Box::new(brotli::Decompressor::new(body, 4096)),
+        "zstd" => Box::new(zstd::stream::read::Decoder::new(body)?),
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -52,6 +62,14 @@ fn decode(coding: &str, body: &[u8]) -> io::Result<Vec<u8>> {
             ));
         }
     };
+    let mut out = Vec::new();
+    decoder.take(most as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > most {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("it decodes to more than {most} bytes"),
+        ));
+    }
     Ok(out)
 }
 

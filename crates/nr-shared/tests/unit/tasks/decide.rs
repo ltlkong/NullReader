@@ -12,10 +12,12 @@ use super::*;
 /// A step whose own share is the document, and parser `parser-a`'s share the text made of it.
 fn step(id: StepId, kind: ScraperKind) -> Step {
     Step {
+        sheets: false,
         id,
         scraper: kind,
         class: crate::model::EngineClass::Light,
         late_after_ms: None,
+        exit_late_after_ms: None,
         proxy: None,
         route: crate::model::Route::New,
         capture_session: false,
@@ -88,9 +90,6 @@ fn task(steps: &[StepId], failed: &[(StepId, Failure)]) -> TaskSnapshot {
         traffic_bytes: 0,
         child_ends: Vec::new(),
         parent_state: None,
-        leader: None,
-        replied: None,
-        followers: Vec::new(),
     }
 }
 
@@ -227,6 +226,7 @@ fn step_record(artifacts: Vec<Artifact>, verdict: Option<Verdict>) -> StepRecord
 
 fn document() -> StoredDocument {
     StoredDocument {
+        sheets: Vec::new(),
         content: PAGE,
         storage_key: "d/doc".into(),
         size: 1,
@@ -333,11 +333,12 @@ fn the_sites_own_404_is_a_success_and_no_other_page_not_whole() {
 
 fn parse_spec(parser: &str, formats: Vec<Format>) -> ParseSpec {
     ParseSpec {
+        sheets: Vec::new(),
         task_id: TaskId::from_u128(7),
         step_id: 0,
         parser: parser.into(),
         content: PAGE,
-        url: "https://a.example/".into(),
+        url: Some("https://a.example/".into()),
         storage_key: "d/doc".into(),
         charset: Some("utf-8".into()),
         formats,
@@ -350,9 +351,9 @@ fn record(parser: &str, artifacts: Vec<Artifact>, failure: Option<Failure>) -> P
     ParseRecord {
         step_id: 0,
         parser: parser.into(),
-        instance: Some("parser-1".into()),
+        instance: "parser-1".into(),
         artifacts,
-        duration_ms: Some(3),
+        duration_ms: 3,
         failure,
     }
 }

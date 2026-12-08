@@ -1,5 +1,6 @@
 //! A task's detail, from the steps and parses task management records.
 
+use nr_shared::model::Country;
 use std::sync::Arc;
 
 use nr_shared::model::{
@@ -44,11 +45,11 @@ fn spec(formats: Vec<Format>) -> TaskSpec {
         id: Uuid::from_u128(42),
         type_spec: nr_shared::model::TaskTypeSpec::Scrape,
         parent: None,
-        url: "https://user:pass@a.example/p".into(),
-        original_url: "https://user:pass@a.example/p".into(),
-        origin: "https://a.example".into(),
+        url: Some("https://user:pass@a.example/p".into()),
+        original_url: Some("https://user:pass@a.example/p".into()),
+        origin: Some("https://a.example".into()),
         formats,
-        country: "DE".into(),
+        country: Country::from_static("DE"),
         country_chosen: CountryChoice::Named,
         actions: vec![nr_shared::model::Action::Type {
             selector: "#pw".into(),
@@ -60,6 +61,7 @@ fn spec(formats: Vec<Format>) -> TaskSpec {
         traffic_limit_bytes: nr_shared::tasks::TRAFFIC_LIMIT_BYTES,
         created_at_ms: CREATED,
         reply_to: Some("planner-1".into()),
+        max_age_ms: 0,
     }
 }
 
@@ -87,10 +89,12 @@ fn step(id: u16, kind: ScraperKind, proxy: ProxyRef) -> Step {
         EngineClass::Light
     };
     Step {
+        sheets: false,
         id,
         scraper: kind,
         class,
         late_after_ms: None,
+        exit_late_after_ms: None,
         proxy: Some(proxy),
         route: if id == 0 {
             Route::Session(SessionRef {
@@ -117,10 +121,11 @@ fn plan() -> Plan {
         kind: ProxyKind::Rotating,
         sticky_ms: None,
         url: Some("http://user-session-tok-1:secretpw@gw.example:7000".into()),
-        market: Some("DE".into()),
+        market: Some(Country::from_static("DE")),
         place: None,
         group: Some("res".into()),
         exit_ip: Some("198.51.100.7".into()),
+        token: None,
     };
     let isp = ProxyRef {
         id: "isp-1".into(),
@@ -131,6 +136,7 @@ fn plan() -> Plan {
         place: None,
         group: None,
         exit_ip: Some("203.0.113.9".into()),
+        token: None,
     };
     let local = ProxyRef {
         id: "local".into(),
@@ -141,6 +147,7 @@ fn plan() -> Plan {
         place: None,
         group: None,
         exit_ip: Some("192.0.2.1".into()),
+        token: None,
     };
     Plan {
         site: SiteKeys {
@@ -164,6 +171,7 @@ fn plan() -> Plan {
 fn step_record(s: &TaskSpec, step: u16, claimed: u64, total: u64) -> StepRecord {
     let kind = if step == 0 { light_a() } else { heavy_a() };
     StepRecord {
+        notes: Vec::new(),
         task_id: s.id,
         step_id: step,
         instance: format!("scraper-{kind}-1"),
@@ -177,7 +185,7 @@ fn step_record(s: &TaskSpec, step: u16, claimed: u64, total: u64) -> StepRecord 
             .proxy
             .as_ref()
             .map(|p| p.id.clone()),
-        sticky_session: step == 0,
+        site_token: (step == 0).then(|| "tok".into()),
         state: if step == 0 {
             RouteState::Session
         } else {
@@ -187,7 +195,10 @@ fn step_record(s: &TaskSpec, step: u16, claimed: u64, total: u64) -> StepRecord 
         http_status: Some(200),
         verdict: Some(Verdict::whole()),
         page_opened: false,
+        passed_check: None,
+        stopped_on: None,
         failure: None,
+        late: None,
         timings: Timings {
             ttfb_ms: Some(total / 4),
             hold_ms: Some(2),
@@ -206,12 +217,14 @@ fn step_record(s: &TaskSpec, step: u16, claimed: u64, total: u64) -> StepRecord 
         answer: None,
         requests: None,
         not_made: Vec::new(),
+        loops: Vec::new(),
+        served_from: None,
     }
 }
 
 fn artifact(s: &TaskSpec, step: u16, format: FormatSpec) -> Artifact {
     Artifact {
-        storage_key: nr_shared::storage_key::artifact(s.id, step, &format),
+        storage_key: nr_shared::storage::key::artifact(s.id, step, &format),
         format: format.format,
         size: 10,
         content_type: format.content_type.into(),
@@ -280,6 +293,7 @@ impl World {
         let page = artifact(&self.spec, step, DOC);
         if !work(&self.spec.formats).conversions.is_empty() {
             o.document = Some(StoredDocument {
+                sheets: Vec::new(),
                 content: nr_testing::formats::PAGE,
                 storage_key: page.storage_key.clone(),
                 size: page.size,
@@ -375,7 +389,9 @@ fn shape(mut v: Value) -> Value {
 fn ended_alike(live: &Value, stored: &Value) {
     assert_eq!(live["status"], "running", "not finished before Postgres");
     assert_eq!(live["artifacts"], json!([]), "no result shown live");
-    for key in ["error", "ended", "total_ms", "not_made", "pages"] {
+    for key in [
+        "error", "ended", "total_ms", "not_made", "pages", "kind", "results",
+    ] {
         assert!(live.get(key).is_none(), "{key} shown live: {live}");
     }
     let without_result = |v: &Value| {
@@ -389,6 +405,8 @@ fn ended_alike(live: &Value, stored: &Value) {
             "total_ms",
             "not_made",
             "pages",
+            "kind",
+            "results",
         ] {
             map.remove(key);
         }
@@ -509,9 +527,9 @@ async fn failed_routes_then_another_live_and_stored_alike() {
     let record = ParseRecord {
         step_id: 2,
         parser: PARSER.into(),
-        instance: Some("parser-a-1".into()),
+        instance: "parser-a-1".into(),
         artifacts: vec![artifact(&w.spec, 2, TEXT_A)],
-        duration_ms: Some(120),
+        duration_ms: 120,
         failure: None,
     };
     w.parsed(&record, CREATED + 21_150).await;
@@ -523,6 +541,7 @@ async fn failed_routes_then_another_live_and_stored_alike() {
     assert_eq!(stored["source"], "stored");
     assert_eq!(stored["finished_at_ms"], CREATED + 21_300);
     assert_eq!(stored["total_ms"], 21_200);
+    assert_eq!(stored["kind"], "heavy-a", "the winning kind");
     ended_alike(&live, &stored);
     assert_no_secret(&live);
     assert_no_secret(&stored);
@@ -617,36 +636,6 @@ async fn a_race_won_without_a_parser_and_its_canceled_loser() {
     assert_no_secret(&stored);
 }
 
-/// A parse no parser took by its lease's end is given up.
-#[tokio::test]
-async fn a_parse_given_up_is_shown_on_its_step_with_why() {
-    let w = world(vec![TEXT_A.format, DOC.format]).await;
-    w.report(&w.delivered(1, CREATED + 30, 1_500)).await;
-    let at = lease_end(w.spec.deadline_at_ms);
-    let lease = TaskDue::ParseLease {
-        task: w.spec.id,
-        step: 1,
-        parser: PARSER.into(),
-    };
-    w.tasks.run_due(&lease, at).await.unwrap();
-    w.end_won(at).await;
-
-    let live = w.live(Vec::new());
-    let stored = w.stored(at + 100);
-    assert_eq!(stored["status"], "failed");
-    let parse = &stored["steps"][0]["parsers"][0];
-    assert_eq!(parse["parser"], PARSER);
-    assert_eq!(parse["formats"], json!([]));
-    assert!(parse.get("instance").is_none(), "{parse}");
-    assert!(parse.get("duration_ms").is_none(), "{parse}");
-    assert_eq!(parse["failure"]["reason"], "not_taken");
-    assert_eq!(parse["failure"]["waited_on"]["parser"], PARSER);
-    let error = stored["error"]["message"].as_str().unwrap();
-    assert!(error.starts_with("parser parser-a: "), "{error}");
-    assert_eq!(stored["artifacts"], json!([]));
-    ended_alike(&live, &stored);
-}
-
 /// Steps no scraper took before their leases ended are given up.
 #[tokio::test]
 async fn steps_given_up_are_listed_with_why() {
@@ -694,9 +683,6 @@ async fn steps_given_up_are_listed_with_why() {
 /// A task's live data before anything happened to it.
 fn todo(s: TaskSpec) -> TaskSnapshot {
     TaskSnapshot {
-        leader: None,
-        replied: None,
-        followers: Vec::new(),
         spec: s,
         status: Some(LiveState::Todo),
         plan: None,

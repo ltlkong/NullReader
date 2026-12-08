@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 use futures::StreamExt;
-use nr_scraper::engine::light::built_in_identity;
 use nr_scraper::interfaces::tool::{HttpClient, HttpRequest};
 use nr_scraper::interfaces::{EngineNotes, FetchContext, Traffic};
+use nr_testing::light::IDENTITY;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::super::WreqClient;
@@ -48,6 +48,7 @@ fn ctx(url: &str) -> FetchContext {
         job,
         session: None,
         claimed_at_ms: 0,
+        clock: nr_shared::time::Clock::simulated(0),
         files: Vec::new(),
         deadline: tokio::time::Instant::now() + Duration::from_secs(30),
         notes: EngineNotes::default(),
@@ -59,7 +60,11 @@ fn ctx(url: &str) -> FetchContext {
 async fn a_reply_over_8_mib_is_read_whole() {
     let url = format!("http://127.0.0.1:{}/app.js", answering(LARGE).await);
     let client = WreqClient::new().unwrap();
-    let session = client.session(&ctx(&url), &built_in_identity()).unwrap();
+    let session = client
+        .connections()
+        .unwrap()
+        .session(&ctx(&url), &IDENTITY)
+        .unwrap();
     let resp = session.send(HttpRequest::navigation(&url)).await.unwrap();
     assert_eq!(resp.status, 200);
     let mut read = 0;

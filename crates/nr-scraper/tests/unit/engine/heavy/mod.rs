@@ -17,13 +17,15 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use strum::VariantArray as _;
 
 use crate::actions::PageError;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::HeaderMap;
 use nr_shared::model::{
-    Delivers, Format, FormatSpec, Loads, Means, Route, RouteState, ScrapeJob, SessionRef, Verb,
+    Delivers, Format, FormatSpec, Loads, LoopRun, Means, Route, RouteState, ScrapeJob, ServedFrom,
+    SessionRef, Verb,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -80,6 +82,8 @@ enum Step {
     Loaders(Loaders),
     /// The page grows this high.
     Grows(f64),
+    /// The probe's sight of the page is never answered from now on.
+    Unseen,
 }
 
 /// Where a fake page's loaders stand, as its probe tells the walk: in the
@@ -133,7 +137,7 @@ fn sent(id: &str, url: &str, kind: RequestKind) -> Step {
         kind,
         headers: HeaderMap::new(),
         document: Some("https://a.example/".to_string()),
-        named: false,
+        listing: crate::judge::Listing::Clear,
     })
 }
 
@@ -208,6 +212,8 @@ struct Shown {
     top: f64,
     height: f64,
     loaders: Loaders,
+    /// Its probe's sight is never answered (`Step::Unseen`).
+    unseen: bool,
 }
 
 /// What of a page is read.
@@ -292,6 +298,8 @@ struct FakeBrowser {
     left_out: Arc<Mutex<Vec<Vec<RequestKind>>>>,
     /// The status its pages' documents are replied with.
     status: u16,
+    /// The type its pages' documents are replied with; none named.
+    content_type: Option<&'static str>,
     bodies: Arc<Bodies>,
     /// How high its pages' documents are.
     height: f64,
@@ -304,6 +312,16 @@ struct FakeBrowser {
     /// The size each read of a page's document with its frames was to
     /// stay within, in turn.
     frames_read: Arc<Mutex<Vec<usize>>>,
+    /// The life its pages live from each click on (none: a click does nothing to the page).
+    clicked: Option<Life>,
+    /// Each click and press on its pages, with the documents the page had committed then.
+    acted_on: Arc<Mutex<Vec<String>>>,
+    /// Each move of the pointer on its pages: the documents the page had
+    /// committed then.
+    moves: Arc<Mutex<Vec<u64>>>,
+    /// Its pages' navigations end as a download's does: given up by the browser
+    /// (`net::ERR_ABORTED`) once its reply was recorded.
+    downloads: bool,
 }
 
 impl Default for FakeBrowser {
@@ -320,11 +338,16 @@ impl Default for FakeBrowser {
             storage_report: None,
             left_out: Arc::default(),
             status: 200,
+            content_type: None,
             bodies: Arc::default(),
             height: 600.0,
             scrolls: Arc::default(),
             set_up: Arc::default(),
             frames_read: Arc::default(),
+            clicked: None,
+            acted_on: Arc::default(),
+            moves: Arc::default(),
+            downloads: false,
         }
     }
 }
@@ -388,10 +411,22 @@ struct FakePage {
     planted: bool,
     left_out: Arc<Mutex<Vec<Vec<RequestKind>>>>,
     status: u16,
+    content_type: Option<&'static str>,
     bodies: Arc<Bodies>,
     scrolls: Arc<Mutex<Vec<String>>>,
     set_up: Arc<Mutex<Vec<String>>>,
     frames_read: Arc<Mutex<Vec<usize>>>,
+    clicked: Option<Life>,
+    /// The life it lives since its last click.
+    clicked_living: Mutex<Option<crate::interfaces::helpers::AbortOnDrop<()>>>,
+    acted_on: Arc<Mutex<Vec<String>>>,
+    moves: Arc<Mutex<Vec<u64>>>,
+    downloads: bool,
+    /// A key, a click or typed text was given since its probe last read it at an idle moment: the
+    /// page's work, which that reading follows.
+    input: AtomicBool,
+    /// Its place among the open pages: it has no context, so it gives it back as it is dropped.
+    place: Option<nr_shared::machine::Place>,
 }
 
 #[async_trait]
@@ -410,6 +445,7 @@ impl Browser for FakeBrowser {
         &self,
         _: &FetchContext,
         policy: Arc<dyn RequestPolicy>,
+        place: Option<nr_shared::machine::Place>,
     ) -> Result<FakePage, ScrapeError> {
         let unread = unread(&*policy).await;
         self.left_out.lock().unwrap().push(unread);
@@ -434,14 +470,22 @@ impl Browser for FakeBrowser {
             planted: false,
             left_out: self.left_out.clone(),
             status: self.status,
+            content_type: self.content_type,
             bodies: self.bodies.clone(),
             scrolls: self.scrolls.clone(),
             set_up: self.set_up.clone(),
             frames_read: self.frames_read.clone(),
+            clicked: self.clicked.clone(),
+            clicked_living: Mutex::default(),
+            acted_on: self.acted_on.clone(),
+            moves: self.moves.clone(),
+            downloads: self.downloads,
+            input: AtomicBool::new(false),
+            place,
         })
     }
     fn acts(&self) -> &'static [Verb] {
-        &Verb::ALL
+        Verb::VARIANTS
     }
     async fn close(&self) {}
 }
@@ -470,43 +514,66 @@ impl FakePage {
 
     /// Live the page's life from now, in a task of its own.
     fn live(&mut self) {
-        let (life, shown, readings) =
-            (self.life.clone(), self.shown.clone(), self.readings.clone());
+        self.living = Some(self.lives(self.life.clone()));
+    }
+
+    /// `action` was done on the page: noted with the documents it had committed.
+    fn acted_on(&self, action: &str) {
+        let documents = self.shown.lock().unwrap().documents;
+        self.acted_on
+            .lock()
+            .unwrap()
+            .push(format!("{action} on {documents}"));
+    }
+
+    /// `life` lived from now, in a task of its own.
+    fn lives(&self, life: Life) -> crate::interfaces::helpers::AbortOnDrop<()> {
+        let (shown, readings) = (self.shown.clone(), self.readings.clone());
         let scrolls = self.scrolls.clone();
         let started = Instant::now();
-        self.living = Some(crate::interfaces::helpers::AbortOnDrop(tokio::spawn(
-            async move {
-                for (at, step) in life.0 {
-                    tokio::time::sleep_until(started + Duration::from_millis(at)).await;
-                    match step {
-                    Step::Event(event) => shown.lock().unwrap().tell(&event),
-                    Step::Html(html) => shown.lock().unwrap().html = html,
-                    Step::Framed(framed) => shown.lock().unwrap().framed = Some(framed),
-                    Step::Drawing(drawing) => shown.lock().unwrap().drawing = drawing,
-                    Step::Moves(read, moves) => shown.lock().unwrap().moves = Some((read, moves)),
-                    Step::Loaders(loaders) => shown.lock().unwrap().loaders = loaders,
-                    Step::Grows(height) => {
-                        shown.lock().unwrap().height = height;
-                        scrolls.lock().unwrap().push(format!("grew to {height}"));
-                    }
-                    Step::Read {
-                        pieces,
-                        unidled,
-                        content,
-                        brought_back,
-                    } => readings.send_modify(|(version, reading)| {
-                        *version += 1;
-                        *reading = serde_json::json!({
-                            "version": *version, "dom": *version, "loaded": true,
-                            "unidled": unidled, "busy_ms": 0, "since_work_ms": 5000,
-                            "pieces": pieces, "shown": content, "content": content, "brought_back": brought_back,
-                            "loaders_shown": brought_back
-                        });
-                    }),
-                }
-                }
-            },
-        )));
+        crate::interfaces::helpers::AbortOnDrop(tokio::spawn(async move {
+            for (at, step) in life.0 {
+                tokio::time::sleep_until(started + Duration::from_millis(at)).await;
+                befalls(step, &shown, &readings, &scrolls);
+            }
+        }))
+    }
+}
+
+/// `step` befalls the page that shows `shown`, its probe reading `readings`, its window going as
+/// `scrolls` says.
+fn befalls(
+    step: Step,
+    shown: &Mutex<Shown>,
+    readings: &watch::Sender<(i64, serde_json::Value)>,
+    scrolls: &Mutex<Vec<String>>,
+) {
+    match step {
+        Step::Event(event) => shown.lock().unwrap().tell(&event),
+        Step::Html(html) => shown.lock().unwrap().html = html,
+        Step::Framed(framed) => shown.lock().unwrap().framed = Some(framed),
+        Step::Drawing(drawing) => shown.lock().unwrap().drawing = drawing,
+        Step::Moves(read, moves) => shown.lock().unwrap().moves = Some((read, moves)),
+        Step::Loaders(loaders) => shown.lock().unwrap().loaders = loaders,
+        Step::Grows(height) => {
+            shown.lock().unwrap().height = height;
+            scrolls.lock().unwrap().push(format!("grew to {height}"));
+        }
+        Step::Unseen => shown.lock().unwrap().unseen = true,
+        Step::Read {
+            pieces,
+            unidled,
+            content,
+            brought_back,
+        } => readings.send_modify(|(version, reading)| {
+            *version += 1;
+            *reading = serde_json::json!({
+                "version": *version, "dom": *version, "loaded": true,
+                "unidled": unidled, "busy_ms": 0, "since_work_ms": 5000,
+                "pieces": pieces, "shown": content, "content": content, "brought_back": brought_back,
+                "loaders_shown": brought_back
+            });
+        }),
     }
 }
 
@@ -526,6 +593,7 @@ impl LivePage for FakePage {
             != probe_script(
                 &crate::judge::judges::base().probe(),
                 crate::judge::Runs::Browser,
+                true,
             )
         {
             self.set_up.lock().unwrap().push(format!("script {source}"));
@@ -533,6 +601,9 @@ impl LivePage for FakePage {
         Ok(())
     }
     async fn evaluate(&self, expression: &str) -> Result<serde_json::Value, ScrapeError> {
+        // Answered after a round trip, as a browser answers: what the page told meanwhile is heard
+        // first.
+        tokio::task::yield_now().await;
         if expression.contains("__nrLocalStorage") {
             let unplanted = serde_json::json!(["https://a.example", null]);
             return Ok(match (&self.storage_report, self.planted) {
@@ -542,6 +613,9 @@ impl LivePage for FakePage {
         }
         // The probe's sight, for the walk, and the loaders brought back.
         if expression.contains("__nrProbe.sight()") {
+            if self.shown.lock().unwrap().unseen {
+                return std::future::pending().await;
+            }
             let shown = self.shown.lock().unwrap();
             let Loaders {
                 in_view,
@@ -577,7 +651,11 @@ impl LivePage for FakePage {
         let mut after: i64 = after.parse().unwrap();
         let mut readings = self.readings.subscribe();
         if idle == "true" {
-            // Its next reading is the one after the page's next work.
+            // Its next reading is the one after the page's next work: an input given since its
+            // last, handled, has it read as it stands.
+            if self.input.swap(false, Ordering::SeqCst) {
+                return Ok(readings.borrow().1.clone());
+            }
             after = after.max(readings.borrow().0);
         }
         let (_, reading) = readings
@@ -616,16 +694,20 @@ impl LivePage for FakePage {
     }
 }
 
-/// Each operation is counted; none does anything to the page.
+/// Each operation is counted, but a move of the pointer, which is noted
+/// apart ([`FakeBrowser::moves`]); none does anything to the page.
 #[async_trait]
 impl crate::actions::Page for FakePage {
-    async fn click(&self, _: &str) -> Result<(), PageError> {
-        self.acted()
+    fn pointer(&self) -> Option<(f64, f64)> {
+        None
     }
     async fn type_text(&self, _: &str) -> Result<(), PageError> {
+        self.input.store(true, Ordering::SeqCst);
         self.acted()
     }
     async fn press(&self, _: &str) -> Result<(), PageError> {
+        self.acted_on("press");
+        self.input.store(true, Ordering::SeqCst);
         self.acted()
     }
     async fn wheel(&self, _: f64, _: f64, _: f64, dy: f64) -> Result<(), PageError> {
@@ -633,13 +715,26 @@ impl crate::actions::Page for FakePage {
         self.acted()
     }
     async fn pointer_move(&self, _: f64, _: f64) -> Result<(), PageError> {
-        self.acted()
+        let documents = self.shown.lock().unwrap().documents;
+        self.moves.lock().unwrap().push(documents);
+        Ok(())
     }
     async fn pointer_down(&self, _: f64, _: f64) -> Result<(), PageError> {
-        unreachable!("pointer_down")
+        Ok(())
     }
+    /// A click's release.
     async fn pointer_up(&self, _: f64, _: f64) -> Result<(), PageError> {
-        unreachable!("pointer_up")
+        self.acted_on("click");
+        if let Some(Life(life)) = &self.clicked {
+            // What the click sets off at once the browser tells before it answers the click.
+            let (now, later): (Vec<_>, Vec<_>) = life.iter().cloned().partition(|(at, _)| *at == 0);
+            for (_, step) in now {
+                befalls(step, &self.shown, &self.readings, &self.scrolls);
+            }
+            *self.clicked_living.lock().unwrap() = Some(self.lives(Life(later)));
+        }
+        self.input.store(true, Ordering::SeqCst);
+        self.acted()
     }
     async fn find(&self, _: &str, _: Instant) -> Result<crate::actions::Area, PageError> {
         unreachable!("find")
@@ -678,9 +773,16 @@ impl crate::actions::Page for FakePage {
     }
     /// Only the walk's scripts (`crate::actions::Walk`): the page's script
     /// scrolling, the wait for a scroll's rest armed, where the window
-    /// stands; and the probe, which the walk's sight asks through it, as
-    /// the page evaluates it.
+    /// stands; the probe, which the walk's sight asks through it, as
+    /// the page evaluates it; a click's aim (a box in the middle); and the
+    /// view's size, 800 by 600.
     async fn read(&self, expression: &str) -> Result<serde_json::Value, PageError> {
+        if expression.contains("scrollIntoViewIfNeeded") {
+            return Ok(serde_json::json!([400.0, 300.0, 100.0, 40.0, 800.0, 600.0]));
+        }
+        if expression == "[innerWidth, innerHeight]" {
+            return Ok(serde_json::json!([800.0, 600.0]));
+        }
         if expression.contains("__nrProbe") {
             return LivePage::evaluate(self, expression)
                 .await
@@ -714,6 +816,12 @@ impl BrowserPage for FakePage {
     fn generation(&self) -> u64 {
         self.generation
     }
+    fn hold(&mut self, place: nr_shared::machine::Place) {
+        self.place = Some(place);
+    }
+    fn vacate(&mut self) {
+        self.place = None;
+    }
     async fn prepare(
         &mut self,
         policy: Arc<dyn RequestPolicy>,
@@ -727,10 +835,22 @@ impl BrowserPage for FakePage {
         }
         Ok(())
     }
-    async fn apply_session(&mut self, _: &SessionBundle) -> Result<(), ScrapeError> {
+    async fn apply_session(
+        &mut self,
+        _: &SessionBundle,
+        _: nr_shared::time::Clock,
+    ) -> Result<(), ScrapeError> {
         Ok(())
     }
-    async fn goto(&mut self, url: &str, _: Duration) -> Result<(), ScrapeError> {
+    fn watch_way(
+        &self,
+        _: &str,
+        _: &crate::interfaces::EngineNotes,
+    ) -> Option<crate::net::forward::WayWatch> {
+        None
+    }
+    /// What the page's life commits first: the browser's goto returns at that commit.
+    async fn goto(&mut self, url: &str, _: Instant) -> Result<Commit, ScrapeError> {
         if let Some(client) = &self.client {
             let mut request = client.get(url);
             if let Some(cookie) = &self.cookie {
@@ -748,18 +868,36 @@ impl BrowserPage for FakePage {
         }
         self.shown.lock().unwrap().url = Some(url.to_string());
         self.set_up.lock().unwrap().push(format!("goto {url}"));
+        if self.downloads {
+            return Err(crate::engine::cdp::navigate::net_error("net::ERR_ABORTED"));
+        }
         self.live();
-        Ok(())
+        let error_page = self.life.0.iter().find_map(|(_, step)| match step {
+            Step::Event(PageEvent::Committed { error_page, .. }) => Some(*error_page),
+            _ => None,
+        });
+        Ok(if error_page == Some(true) {
+            Commit::ErrorPage
+        } else {
+            Commit::Document
+        })
     }
     async fn response(&self) -> Result<Option<DocumentResponse>, ScrapeError> {
         let url = self.shown.lock().unwrap().url.clone();
+        let headers = match self.content_type {
+            Some(named) => header_map(&[("content-type", named)]),
+            None => HeaderMap::new(),
+        };
         Ok(url.map(|url| DocumentResponse {
             status: self.status,
-            headers: HeaderMap::new(),
+            headers,
             url,
         }))
     }
-    async fn output(&mut self, _: &Format) -> Result<Bytes, ScrapeError> {
+    async fn sent_body(&mut self) -> Result<Bytes, ScrapeError> {
+        Ok(Bytes::from(self.shown.lock().unwrap().html.clone()))
+    }
+    async fn output(&mut self, _: &Format, _: Instant) -> Result<Bytes, ScrapeError> {
         let made = self
             .pictures
             .as_ref()
@@ -782,7 +920,7 @@ impl BrowserPage for FakePage {
             version: "158.0.8127.88".into(),
             platform: "Linux".into(),
             navigator_platform: "Linux x86_64".into(),
-            client_hints: crate::engine::light::built_in_identity()
+            client_hints: crate::interfaces::bundle::sample::built_in()
                 .client_hints
                 .clone(),
         })
@@ -844,6 +982,7 @@ fn ctx((delivers, loads): StepIs) -> FetchContext {
         job,
         session: None,
         claimed_at_ms: 0,
+        clock: nr_shared::time::Clock::simulated(0),
         files: Vec::new(),
         deadline: Instant::now() + Duration::from_secs(60),
         notes: EngineNotes::default(),
@@ -855,11 +994,11 @@ fn ctx((delivers, loads): StepIs) -> FetchContext {
 type Engine = Equipped<HeavyEngine<FakeBrowser>>;
 
 /// The engine's pages and steps in these tests: four pages open at once
-/// and eight steps, and room for `parked` pages more.
+/// and eight steps, and room for `parked` pages more and the measurement page.
 fn sizes(parked: usize) -> HeavySizes {
     HeavySizes {
         pages: nr_testing::machine::places(4),
-        room: 4 + parked,
+        room: 4 + parked + 1,
         steps: nr_testing::machine::places(8),
     }
 }
@@ -906,7 +1045,7 @@ fn measurable() -> (Engine, Arc<AtomicU64>, Arc<AtomicUsize>) {
 #[tokio::test(start_paused = true)]
 async fn a_captured_session_records_the_measured_browser() {
     let (engine, _, _) = measurable();
-    engine.warm_up().await;
+    engine.reach().await.unwrap();
     let page = engine.fetch(&ctx(SESSION_STEP)).await.unwrap();
     let identity = page
         .session
@@ -934,8 +1073,12 @@ async fn a_captured_session_records_the_measured_browser() {
 #[tokio::test(start_paused = true)]
 async fn a_browser_is_measured_once_per_start() {
     let (engine, generation, trusting) = measurable();
-    engine.warm_up().await;
-    assert_eq!(trusting.load(Ordering::SeqCst), 1);
+    engine.reach().await.unwrap();
+    assert_eq!(
+        trusting.load(Ordering::SeqCst),
+        0,
+        "not measured when reached"
+    );
     for _ in 0..2 {
         let page = engine.fetch(&ctx(SESSION_STEP)).await.unwrap();
         assert!(page.session.unwrap().is_ok());
@@ -961,7 +1104,7 @@ async fn a_session_steps_page_leaves_out_its_assets() {
         no_rules(),
         0,
     );
-    engine.warm_up().await;
+    engine.reach().await.unwrap();
     engine.fetch(&ctx(SESSION_STEP)).await.unwrap();
     let opened = left_out.lock().unwrap().clone();
     let least = Load::of(SESSION_STEP.0, SESSION_STEP.1).left_out(false);
@@ -970,14 +1113,14 @@ async fn a_session_steps_page_leaves_out_its_assets() {
     assert!(opened.contains(&Vec::new()), "{opened:?}");
 }
 
-/// Even with a screenshot, no video or audio. A screenshot shows images and
-/// fonts, so only a step without one leaves them out.
+/// Even with a screenshot, no video or audio. A screenshot shows images, so
+/// only a step without one leaves them out; fonts load either way.
 #[tokio::test(start_paused = true)]
-async fn a_users_step_leaves_out_media_and_images_and_fonts_only_with_no_picture() {
-    use RequestKind::{Font, Image, Media};
+async fn a_users_step_leaves_out_media_and_images_only_with_no_picture() {
+    use RequestKind::{Image, Media};
     for (files, left_out) in [
         (vec![nr_testing::formats::PICTURE.format], vec![Media]),
-        (Vec::new(), vec![Image, Media, Font]),
+        (Vec::new(), vec![Image, Media]),
     ] {
         let opened = Arc::new(Mutex::new(Vec::new()));
         let engine = engine_with(
@@ -996,7 +1139,7 @@ async fn a_users_step_leaves_out_media_and_images_and_fonts_only_with_no_picture
             crate::judge::judges::base(),
             4,
         );
-        engine.warm_up().await;
+        engine.reach().await.unwrap();
         let mut ctx = ctx(TASK_STEP);
         ctx.files = files;
         engine.fetch(&ctx).await.unwrap();
@@ -1008,9 +1151,12 @@ async fn a_users_step_leaves_out_media_and_images_and_fonts_only_with_no_picture
 #[tokio::test(start_paused = true)]
 async fn a_browser_that_cannot_be_measured_earns_no_session() {
     let engine = engine(Arc::new(AtomicUsize::new(0)));
-    engine.warm_up().await;
+    engine.reach().await.unwrap();
     let page = engine.fetch(&ctx(SESSION_STEP)).await.unwrap();
-    let failure = page.session.expect("a capture was asked").unwrap_err();
+    let ScrapeError::Failed(failure) = page.session.expect("a capture was asked").unwrap_err()
+    else {
+        panic!("the measurement's failure is the step's own");
+    };
     assert_eq!(failure.reason, FailureReason::Engine);
     assert!(
         failure.message.contains("not measured"),
@@ -1030,7 +1176,7 @@ fn session_with_storage() -> Arc<SessionBundle> {
         "https://a.example",
         0,
         SessionCapture {
-            identity: (*crate::engine::light::built_in_identity()).clone(),
+            identity: (*crate::interfaces::bundle::sample::built_in()).clone(),
             asked_hints: BTreeMap::default(),
             state,
         },
@@ -1097,8 +1243,10 @@ async fn a_failed_measurement_is_made_again_for_the_next_step_that_needs_it() {
         no_rules(),
         0,
     );
-    engine.warm_up().await;
-    assert_eq!(trusting.load(Ordering::SeqCst), 0, "the measurement failed");
+    engine.reach().await.unwrap();
+    let page = engine.fetch(&ctx(SESSION_STEP)).await.unwrap();
+    assert!(page.session.unwrap().is_err(), "the measurement failed");
+    assert_eq!(trusting.load(Ordering::SeqCst), 0);
     measurable.store(true, Ordering::SeqCst);
     // A step that captures nothing does not need it: not measured again.
     let mut plain = ctx(TASK_STEP);
@@ -1161,25 +1309,41 @@ fn failure(done: Result<(), ScrapeError>) -> nr_shared::model::Failure {
     }
 }
 
-/// A page whose script never comes: `live-requests-open` holds it for
-/// good.
+/// What the probe reads of a page with a loader the walk brought back in
+/// its view.
+fn loader_in_view() -> Step {
+    Step::Read {
+        pieces: 40,
+        unidled: false,
+        content: 200,
+        brought_back: 1,
+    }
+}
+
+/// A page whose loader in view waits for its own data, which never comes:
+/// `live-loaders-in-view` holds it for good.
 fn never_ready() -> Life {
     Life(vec![
         (0, Step::Html(article())),
         (0, commit("https://a.example/")),
         (
             5,
-            sent("s", "https://a.example/never.js", RequestKind::Script),
+            sent("d", "https://a.example/api/never", RequestKind::Data),
         ),
         (10, parsed()),
-        (10, rest(40)),
-        (20, rest(40)),
+        (10, loader_in_view()),
+        (20, loader_in_view()),
     ])
 }
 
 /// The base seed's time for a document to become ready.
 fn cap() -> Duration {
     crate::judge::judges::base().set().ready().most()
+}
+
+/// The base seed's time for a check to pass, from when it was found, its vendor not at work.
+fn check_time() -> Duration {
+    Duration::from_millis(crate::judge::judges::base().set().ready().check_ms)
 }
 
 fn ms(n: u64) -> Duration {
@@ -1209,7 +1373,7 @@ async fn a_page_is_judged_by_what_its_browser_drew_of_it() {
     let no_drawing = with_a_failed_part(serde_json::Value::Null);
     let (_, _, noted) = fetch_living(TASK_STEP, no_drawing).await;
     assert_eq!(
-        noted.verdict.and_then(|v| v.rule).as_deref(),
+        noted.verdict().and_then(|v| v.rule).as_deref(),
         Some("load-failed")
     );
     // The browser did not draw that part (the page's style sheet hides it):
@@ -1220,7 +1384,7 @@ async fn a_page_is_judged_by_what_its_browser_drew_of_it() {
     });
     let (took, _, noted) = fetch_living(TASK_STEP, with_a_failed_part(drawing)).await;
     assert_eq!(took, ms(20));
-    assert_eq!(noted.verdict.and_then(|v| v.rule), None, "whole");
+    assert_eq!(noted.verdict().and_then(|v| v.rule), None, "whole");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1239,12 +1403,12 @@ async fn a_page_whole_on_arrival_is_taken_at_its_parse() {
     assert_eq!(noted.page.committed, Some(ms(20)));
     assert_eq!(noted.page.dom_content_loaded, Some(ms(60)));
     assert_eq!(noted.page.ready, Some(ms(61)));
-    assert_eq!(
-        noted.page.ready_held_by.as_deref(),
-        Some("live-new-content")
-    );
+    // The step's press left the page unread, read again before it was at rest: the rule that held
+    // it last.
+    assert_eq!(noted.page.ready_held_by.as_deref(), Some("live-unread"));
 }
 
+/// A late script that comes within the time a request is given (2 s).
 #[tokio::test(start_paused = true)]
 async fn a_late_script_of_the_page_holds_it_until_it_comes() {
     let script = "https://a.example/late.js";
@@ -1255,16 +1419,20 @@ async fn a_late_script_of_the_page_holds_it_until_it_comes() {
         (50, parsed()),
         (50, rest(40)),
         (60, rest(40)),
-        (3_000, ended("s")),
-        (3_010, rest(60)),
-        (3_020, rest(60)),
+        (1_500, ended("s")),
+        (1_510, rest(60)),
+        (1_520, rest(60)),
     ]);
     let (took, _, noted) = fetch_living(TASK_STEP, life).await;
     // Its end is the page's work: it rests once its main thread was idle
     // `after_work_ms` (100 ms) after it.
-    assert_eq!(took, ms(3_100));
-    assert_eq!(noted.page.ready_held_by.as_deref(), Some("live-busy"));
-    assert_eq!(noted.verdict.and_then(|v| v.rule), None, "whole");
+    assert_eq!(took, ms(1_600));
+    assert_eq!(
+        noted.page.ready_held_by.as_deref(),
+        Some("live-unread"),
+        "after the press"
+    );
+    assert_eq!(noted.verdict().and_then(|v| v.rule), None, "whole");
 }
 
 /// A whole page that keeps a loader brought back in its view for good (a
@@ -1275,12 +1443,7 @@ async fn a_late_script_of_the_page_holds_it_until_it_comes() {
 /// loader holds it.
 #[tokio::test(start_paused = true)]
 async fn a_loader_brought_back_holds_the_page_only_while_its_data_is_on_its_way() {
-    let standing = Step::Read {
-        pieces: 40,
-        unidled: false,
-        content: 200,
-        brought_back: 1,
-    };
+    let standing = loader_in_view();
     let life = Life(vec![
         (0, Step::Html(article())),
         (0, commit("https://a.example/")),
@@ -1309,29 +1472,38 @@ async fn a_loader_brought_back_holds_the_page_only_while_its_data_is_on_its_way(
     // Then until the probe read the page after that end (what it read
     // before, the loader among it, is not of the page as it is now), and
     // its main thread was idle `after_work_ms` (100 ms) after it.
-    assert_eq!(noted.page.ready_held_by.as_deref(), Some("live-busy"));
-    assert_eq!(noted.verdict.and_then(|v| v.rule), None, "whole");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_request_that_never_ends_holds_the_page_only_while_young() {
-    let life = Life(vec![
-        (0, Step::Html(article())),
-        (0, commit("https://a.example/")),
-        (
-            5,
-            sent("poll", "https://a.example/api/stream", RequestKind::Data),
-        ),
-        (10, parsed()),
-        (10, rest(40)),
-        (20, rest(40)),
-    ]);
-    let (took, _, noted) = fetch_living(TASK_STEP, life).await;
-    assert_eq!(took, ms(2_005), "by the rule's 2 s, not at the page's cap");
     assert_eq!(
         noted.page.ready_held_by.as_deref(),
-        Some("live-requests-open")
+        Some("live-unread"),
+        "after the press"
     );
+    assert_eq!(noted.verdict().and_then(|v| v.rule), None, "whole");
+}
+
+/// A data request, or a script of the page's own site (one whose host's
+/// tunnel hangs), that never ends.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_never_ends_holds_the_page_only_while_young() {
+    for (url, kind) in [
+        ("https://a.example/api/stream", RequestKind::Data),
+        ("https://a.example/consent/cmp.js", RequestKind::Script),
+    ] {
+        let life = Life(vec![
+            (0, Step::Html(article())),
+            (0, commit("https://a.example/")),
+            (5, sent("never", url, kind)),
+            (10, parsed()),
+            (10, rest(40)),
+            (20, rest(40)),
+        ]);
+        let (took, _, noted) = fetch_living(TASK_STEP, life).await;
+        assert_eq!(took, ms(2_005), "by the rule's 2 s, not at the page's cap");
+        assert_eq!(
+            noted.page.ready_held_by.as_deref(),
+            Some("live-unread"),
+            "after the press"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1362,22 +1534,20 @@ async fn a_page_still_loading_at_its_time_fails_naming_the_rule() {
     assert_eq!(took, cap, "at its cap, not later");
     let f = failure(done);
     assert_eq!(f.reason, FailureReason::NotWhole);
+    // It fails at its bound with nothing more done on it: the step's press never runs, and the
+    // rule that holds it is the one its loaders hold.
     assert_eq!(
         f.message,
         format!(
             "page still incomplete when its time to become ready ({} ms) ran out, {} ms after \
-             its document's commit: rule `live-requests-open` still held (own_scripts_open 1, \
-             requests_open 1, newest_request_ms {}, document_ms 0); 1 open, the oldest first: \
-             https://a.example/never.js",
+             its document's commit: rule `live-loaders-in-view` still held \
+             (loaders_brought_back 1, own_data_open 1, parts_held 0); 1 open, the oldest first: \
+             https://a.example/api/never",
             cap.as_millis(),
             cap.as_millis(),
-            cap.as_millis() - 5
         )
     );
-    assert_eq!(
-        noted.page.ready_held_by.as_deref(),
-        Some("live-requests-open")
-    );
+    assert_eq!(noted.page.ready_held_by.as_deref(), Some("live-loaders-in-view"));
     assert_eq!(noted.page.ready, Some(cap));
 }
 
@@ -1429,7 +1599,7 @@ async fn nothing_is_made_of_a_page_that_failed_and_it_is_not_parked() {
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(engine.parked().len(), 0, "closed, not parked");
+    assert_eq!(engine.warm().len(), 0, "closed, not parked");
 
     // The same browser makes its picture of a page that became whole.
     let engine = engine_with(
@@ -1459,22 +1629,171 @@ async fn each_document_has_its_own_time() {
         (0, commit("https://a.example/")),
         (
             5,
-            sent("s", "https://a.example/never.js", RequestKind::Script),
+            sent("d", "https://a.example/api/never", RequestKind::Data),
         ),
         (10, parsed()),
-        (10, rest(40)),
+        (10, loader_in_view()),
+        (20, loader_in_view()),
         (15_000, sets_off()),
         (15_000, commit("https://a.example/next")),
         (
             15_005,
-            sent("t", "https://a.example/never.js", RequestKind::Script),
+            sent("e", "https://a.example/api/never", RequestKind::Data),
         ),
         (15_010, parsed()),
-        (15_010, rest(40)),
+        (15_010, loader_in_view()),
+        (15_020, loader_in_view()),
     ]);
     let (took, done, _, _) = try_living(TASK_STEP, life).await;
     assert_eq!(took, ms(15_000) + cap());
     assert_eq!(failure(done).reason, FailureReason::NotWhole);
+}
+
+/// A click that takes the page to another document: it sets off at once, and the document it goes
+/// to is whole once its late script came, 800 ms after the click.
+fn goes_on_click() -> Life {
+    Life(vec![
+        (0, sets_off()),
+        (300, Step::Html(another_article())),
+        (300, commit("https://a.example/next")),
+        (
+            305,
+            sent("s", "https://a.example/late.js", RequestKind::Script),
+        ),
+        (310, parsed()),
+        (310, rest(40)),
+        (800, ended("s")),
+        (810, rest(60)),
+        (820, rest(60)),
+    ])
+}
+
+/// A step whose request's `actions` are acted on a page living `Life::whole`, which goes as
+/// `clicked` from each click on: how long it took, how it ended, each click and press with the
+/// documents the page had committed then, and what the engine noted.
+async fn acting_on(
+    actions: serde_json::Value,
+    clicked: Life,
+) -> (
+    Duration,
+    Result<(), ScrapeError>,
+    Vec<String>,
+    crate::interfaces::Noted,
+) {
+    let acted_on = Arc::<Mutex<Vec<String>>>::default();
+    let engine = engine_with(
+        FakeBrowser {
+            clicked: Some(clicked),
+            acted_on: acted_on.clone(),
+            ..FakeBrowser::default()
+        },
+        crate::judge::judges::base(),
+        0,
+    );
+    let mut ctx = ctx(TASK_STEP);
+    ctx.job.actions = serde_json::from_value(actions).unwrap();
+    let started = Instant::now();
+    let done = engine.fetch(&ctx).await.map(drop);
+    let acted_on = acted_on.lock().unwrap().clone();
+    (started.elapsed(), done, acted_on, ctx.notes.noted())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_judge_waits_for_the_document_a_click_went_to_and_the_next_action_runs_on_it() {
+    let (took, done, acted_on, noted) = acting_on(
+        serde_json::json!([
+            {"type": "click", "selector": "#go"},
+            {"type": "judge"},
+            {"type": "press", "key": "Enter"}
+        ]),
+        goes_on_click(),
+    )
+    .await;
+    done.unwrap();
+    assert_eq!(acted_on, ["click on 1", "press on 2"]);
+    assert!(took >= ms(900), "{took:?}");
+    assert_eq!(noted.document, 2);
+    // With no judge the next action runs at once, on the page the click left.
+    let (_, done, acted_on, _) = acting_on(
+        serde_json::json!([
+            {"type": "click", "selector": "#go"},
+            {"type": "press", "key": "Enter"}
+        ]),
+        goes_on_click(),
+    )
+    .await;
+    done.unwrap();
+    assert_eq!(acted_on, ["click on 1", "press on 1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_judge_whose_page_is_not_whole_at_its_time_fails_the_step_as_not_whole() {
+    let never = Life(vec![
+        (0, sets_off()),
+        (300, Step::Html(another_article())),
+        (300, commit("https://a.example/next")),
+        (
+            305,
+            sent("d", "https://a.example/api/never", RequestKind::Data),
+        ),
+        (310, parsed()),
+        (310, loader_in_view()),
+        (320, loader_in_view()),
+    ]);
+    let (took, done, acted_on, noted) = acting_on(
+        serde_json::json!([
+            {"type": "click", "selector": "#go"},
+            {"type": "judge"},
+            {"type": "press", "key": "Enter"}
+        ]),
+        never,
+    )
+    .await;
+    let f = failure(done);
+    assert_eq!(f.reason, FailureReason::NotWhole);
+    assert!(
+        f.message.contains("https://a.example/api/never"),
+        "{}",
+        f.message
+    );
+    // The document the click went to has its own time, from its commit.
+    assert!(
+        took >= ms(300) + cap() && took < ms(400) + cap(),
+        "{took:?}"
+    );
+    assert_eq!(acted_on, ["click on 1"], "nothing runs after the judge");
+    assert_eq!(
+        noted.page.ready_held_by.as_deref(),
+        Some("live-loaders-in-view")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_judge_in_a_loop_waits_for_each_document_the_loop_goes_to() {
+    let (_, done, acted_on, noted) = acting_on(
+        serde_json::json!([
+            {"type": "loop", "times": 3, "actions": [
+                {"type": "click", "selector": "#next"},
+                {"type": "judge"}
+            ]},
+            {"type": "press", "key": "Enter"}
+        ]),
+        goes_on_click(),
+    )
+    .await;
+    done.unwrap();
+    assert_eq!(
+        acted_on,
+        ["click on 1", "click on 2", "click on 3", "press on 4"]
+    );
+    assert_eq!(
+        noted.loops,
+        [LoopRun {
+            action: 0,
+            turns: 3,
+            ended: None,
+        }]
+    );
 }
 
 /// How a document the page went to failed, as the browser tells it.
@@ -1637,40 +1956,46 @@ async fn a_bodyless_gateway_error_the_proxy_wrote_is_the_exits() {
     );
 }
 
-/// A document that failed on its way fails its step as before, the
-/// browser's, with the document's address, the status of the reply it got
-/// and the browser's own error as its cause: one that got no reply, and
-/// one whose success reply's body then broke, which is no reply with no
-/// body.
+/// A document that failed on its way fails its step as what broke, as the
+/// browser's own error says, with the document's address, the status of the
+/// reply it got and that error as its cause: one that got no reply, and one
+/// whose success reply's body then broke, which is no reply with no body.
 #[tokio::test(start_paused = true)]
 async fn a_document_that_failed_on_its_way_fails_with_the_browsers_error() {
-    for (failed, told) in [
+    use crate::interfaces::NetError;
+    for (failed, told, kind, reason) in [
         (
             Failed::on_its_way(None, "net::ERR_CONNECTION_RESET"),
             "no reply, net::ERR_CONNECTION_RESET",
+            NetError::Reset,
+            FailureReason::Connect,
+        ),
+        (
+            Failed::on_its_way(None, "net::ERR_NAME_NOT_RESOLVED"),
+            "no reply, net::ERR_NAME_NOT_RESOLVED",
+            NetError::Dns,
+            FailureReason::NoSuchHost,
         ),
         (
             Failed::on_its_way(Some(200), "net::ERR_HTTP2_PROTOCOL_ERROR"),
             "answered 200, net::ERR_HTTP2_PROTOCOL_ERROR",
+            NetError::Reset,
+            FailureReason::Connect,
         ),
         (
             Failed::on_its_way(Some(200), "net::ERR_CONTENT_LENGTH_MISMATCH"),
             "answered 200, net::ERR_CONTENT_LENGTH_MISMATCH",
+            NetError::Protocol,
+            FailureReason::Engine,
         ),
     ] {
         let err = goes_to_a_failed_document(challenge(), failed).await;
         assert!(
-            matches!(
-                err,
-                ScrapeError::Network {
-                    kind: crate::interfaces::NetError::Protocol,
-                    ..
-                }
-            ),
+            matches!(&err, ScrapeError::Network { kind: k, .. } if *k == kind),
             "{err:?}"
         );
         let failure = err.failure(crate::judge::outcome::Attempt::default());
-        assert_eq!(failure.reason, FailureReason::Engine);
+        assert_eq!(failure.reason, reason, "{told}");
         assert_eq!(
             failure.message,
             format!(
@@ -1702,7 +2027,89 @@ async fn a_challenge_is_waited_out_until_its_page_lets_the_browser_in() {
         "a session step ends at the let-in document's parse"
     );
     assert_eq!(actions, 0, "no actions");
-    assert_eq!(noted.verdict.and_then(|v| v.rule), None);
+    assert_eq!(noted.verdict().and_then(|v| v.rule), None);
+}
+
+/// The documents the page had committed at each move of the pointer, in a
+/// step of `kind` on a page living `life`.
+async fn hand_moved(kind: StepIs, life: Life) -> Vec<u64> {
+    let browser = FakeBrowser {
+        life,
+        ..FakeBrowser::default()
+    };
+    let moves = browser.moves.clone();
+    let engine = engine_with(browser, crate::judge::judges::base(), 0);
+    engine.fetch(&ctx(kind)).await.unwrap();
+    moves.lock().unwrap().clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hand_moves_over_a_check_waited_out_and_over_no_other_page() {
+    let life = Life(vec![
+        (0, Step::Html(challenge())),
+        (0, commit("https://a.example/")),
+        (10, parsed()),
+        (10, rest(5)),
+        (1_500, Step::Event(PageEvent::NavigationStarted)),
+        (1_600, commit("https://a.example/")),
+        (1_600, Step::Html(article())),
+        (1_650, parsed()),
+        (1_650, rest(40)),
+        (1_660, rest(40)),
+    ]);
+    let moves = hand_moved(SESSION_STEP, life).await;
+    // Glides of three moves, 100 to 400 ms apart, from its look at 10 ms
+    // until the page went on.
+    assert!(moves.len() >= 3 * 3, "{moves:?}");
+    assert!(
+        moves.iter().all(|&documents| documents == 1),
+        "on the check's document alone: {moves:?}"
+    );
+    assert!(hand_moved(TASK_STEP, Life::whole()).await.is_empty());
+    assert!(hand_moved(SESSION_STEP, Life::whole()).await.is_empty());
+}
+
+/// A check its document's reply alone shows is waited out from the
+/// document's commit, by the one decision a parsed page's is: its script
+/// holds the parse back past the check's time, so no look at the parsed
+/// page can find it, and the hand moves over it all the check's time,
+/// counted from the commit (2026-12-08: logic fix).
+#[tokio::test(start_paused = true)]
+async fn a_hand_moves_over_a_check_its_reply_shows_before_its_document_parses() {
+    let rules = "
+- id: kept-back
+  means: challenged
+  check: passes-by-itself
+  when:
+    - status: 429
+";
+    let judge = crate::judge::judges::layered(&[("rules.yaml", rules)]);
+    let check = Duration::from_millis(judge.set().ready().check_ms);
+    let parses_at = u64::try_from((check + ms(1_000)).as_millis()).unwrap();
+    let browser = FakeBrowser {
+        life: Life(vec![
+            (0, Step::Html(challenge())),
+            (0, commit("https://a.example/")),
+            (parses_at, parsed()),
+        ]),
+        status: 429,
+        ..FakeBrowser::default()
+    };
+    let moves = browser.moves.clone();
+    let engine = engine_with(browser, judge, 0);
+    let started = Instant::now();
+    let page = engine.fetch(&ctx(SESSION_STEP)).await.unwrap();
+    assert_eq!(
+        started.elapsed(),
+        check,
+        "the check's time, from its commit"
+    );
+    let judgement = page.judged.and_then(|judged| judged.held.judgement);
+    assert_eq!(judgement.map(|j| j.rule), Some("kept-back".to_string()));
+    let moves = moves.lock().unwrap().clone();
+    // Glides of three moves, 100 to 400 ms apart, over the check's 8 s.
+    assert!(moves.len() >= 3 * 20, "{moves:?}");
+    assert!(moves.iter().all(|&documents| documents == 1), "{moves:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1723,7 +2130,7 @@ async fn an_earn_waits_for_nothing_beyond_the_session() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_challenge_that_does_not_clear_is_given_the_pages_time() {
+async fn a_challenge_that_does_not_clear_is_given_the_checks_time() {
     let life = Life(vec![
         (0, Step::Html(challenge())),
         (0, commit("https://a.example/")),
@@ -1731,8 +2138,8 @@ async fn a_challenge_that_does_not_clear_is_given_the_pages_time() {
         (10, rest(5)),
     ]);
     let (took, _, noted) = fetch_living(TASK_STEP, life).await;
-    assert_eq!(took, cap(), "from its document's commit");
-    assert_eq!(noted.verdict.and_then(|v| v.means), Some(Means::Challenged));
+    assert_eq!(took, ms(10) + check_time(), "from the look that found it");
+    assert_eq!(noted.verdict().and_then(|v| v.means), Some(Means::Challenged));
 }
 
 /// A unit that never sees what it acts on: it gives up at its deadline.
@@ -1757,7 +2164,7 @@ impl crate::actions::Solver for GivesUp {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_unit_that_gives_up_ends_the_step_as_challenged_by_the_pages_time() {
+async fn a_unit_still_acting_ends_the_step_as_challenged_by_the_checks_time() {
     let life = Life(vec![
         (0, Step::Html(challenge())),
         (0, commit("https://a.example/")),
@@ -1780,11 +2187,11 @@ async fn a_unit_that_gives_up_ends_the_step_as_challenged_by_the_pages_time() {
     engine.fetch(&ctx).await.unwrap();
     assert_eq!(
         started.elapsed(),
-        ms(10) + cap(),
-        "the unit has the page's time to become ready, and the step ends as it gives up"
+        ms(10) + check_time(),
+        "the unit has the check's time, and the step ends as it runs out"
     );
     assert_eq!(
-        ctx.notes.noted().verdict.and_then(|v| v.means),
+        ctx.notes.noted().verdict().and_then(|v| v.means),
         Some(Means::Challenged)
     );
 }
@@ -1846,7 +2253,7 @@ async fn an_earn_hands_its_check_to_the_solver_unit_and_runs_no_request_actions(
         ms(1_650),
         "it ends at the let-in document's parse"
     );
-    assert_eq!(ctx.notes.noted().verdict.and_then(|v| v.rule), None);
+    assert_eq!(ctx.notes.noted().verdict().and_then(|v| v.rule), None);
 }
 
 /// A unit that acts at once, noting the deadline it was given; it asks an
@@ -1927,18 +2334,19 @@ async fn captured_late(
         started.elapsed(),
         given,
         ctx.deadline,
-        ctx.notes.noted().verdict.and_then(|v| v.means),
+        ctx.notes.noted().verdict().and_then(|v| v.means),
     )
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_unit_that_asks_a_service_and_its_document_have_the_steps_deadline() {
-    // A unit that asks none: it has the page's time, and so has the
-    // document it worked on; the check that clears later is not waited for.
+    // A unit that asks none: it has the page's time, within the check's,
+    // and so has the document it worked on; the check that clears later is
+    // not waited for.
     let (took, given, step, means) = captured_late(true, false).await;
     let started = step - Duration::from_secs(60);
     assert_eq!(given, [started + ms(10) + cap()], "the page's time");
-    assert_eq!(took, cap(), "the document's time from its commit");
+    assert_eq!(took, ms(10) + check_time(), "the check's time from its look");
     assert_eq!(means, Some(Means::Challenged));
     // One that asks one, on a step that may ask: the step's deadline (but
     // the time to read the page), and the document it worked on has the
@@ -1950,7 +2358,7 @@ async fn a_unit_that_asks_a_service_and_its_document_have_the_steps_deadline() {
     // On a step that may not ask, it never acts: the page keeps its time.
     let (took, given, _, means) = captured_late(false, true).await;
     assert!(given.is_empty(), "never given");
-    assert_eq!(took, cap());
+    assert_eq!(took, ms(10) + check_time());
     assert_eq!(means, Some(Means::Challenged));
 }
 
@@ -2106,7 +2514,7 @@ async fn a_unit_that_gives_up_leaves_the_check_to_the_next_unit_for_it() {
     engine.fetch(&ctx).await.unwrap();
     assert_eq!(solved.load(Ordering::SeqCst), 1, "the next unit acted once");
     assert_eq!(
-        ctx.notes.noted().verdict.and_then(|v| v.means),
+        ctx.notes.noted().verdict().and_then(|v| v.means),
         Some(Means::Challenged)
     );
 }
@@ -2131,6 +2539,13 @@ fn routed(state: RouteState) -> FetchContext {
         RouteState::Warm => Route::Warm {
             instance: "heavy-a-1".into(),
         },
+        RouteState::Cached => Route::Cached {
+            step: ServedFrom {
+                task_id: nr_shared::model::TaskId::nil(),
+                step_id: 0,
+                fetched_at_ms: 0,
+            },
+        },
     };
     ctx
 }
@@ -2143,23 +2558,19 @@ async fn only_a_warm_route_takes_a_parked_page() {
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(engine.parked().len(), 1);
+    assert_eq!(engine.warm().len(), 1);
     let session_step = ctx(SESSION_STEP);
     let _captured = engine.fetch(&session_step).await.unwrap();
-    assert_eq!(
-        engine.parked().len(),
-        1,
-        "a session step: a page of its own"
-    );
+    assert_eq!(engine.warm().len(), 1, "a session step: a page of its own");
     for state in [RouteState::New, RouteState::Session] {
         let step = routed(state);
         let _scraped = engine.fetch(&step).await.unwrap();
-        assert_eq!(engine.parked().len(), 1, "{state:?}: a page of its own");
+        assert_eq!(engine.warm().len(), 1, "{state:?}: a page of its own");
         assert_ne!(step.notes.noted().state, RouteState::Warm, "{state:?}");
     }
     let warm = routed(RouteState::Warm);
     let _scraped = engine.fetch(&warm).await.unwrap();
-    assert_eq!(engine.parked().len(), 0, "a warm route takes it");
+    assert_eq!(engine.warm().len(), 0, "a warm route takes it");
     assert_eq!(
         warm.notes.noted().state,
         RouteState::Warm,
@@ -2178,7 +2589,7 @@ async fn a_step_that_fails_on_a_parked_page_fails_with_its_reason() {
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(engine.parked().len(), 1);
+    assert_eq!(engine.warm().len(), 1);
 
     stale.store(true, Ordering::SeqCst);
     let before = opened.lock().unwrap().len();
@@ -2191,7 +2602,7 @@ async fn a_step_that_fails_on_a_parked_page_fails_with_its_reason() {
     // The parked page prepared, and no fresh page opened.
     assert_eq!(opened.lock().unwrap().len(), before + 1);
     assert_eq!(
-        engine.parked().len(),
+        engine.warm().len(),
         0,
         "the failed page is not parked again"
     );
@@ -2214,7 +2625,27 @@ async fn a_page_that_served_its_step_is_parked() {
         tokio::task::yield_now().await;
     }
     assert_eq!(idled.load(Ordering::SeqCst), 1);
-    assert_eq!(engine.parked().len(), 1);
+    assert_eq!(engine.warm().len(), 1);
+}
+
+/// A page holds its place among the open pages past its step, while the runtime is done with it,
+/// until it is closed or parked.
+#[tokio::test(start_paused = true)]
+async fn a_page_holds_its_place_until_it_is_closed_or_parked() {
+    let engine = engine_with(FakeBrowser::default(), no_rules(), 4);
+    let pages = &engine.sizes.pages;
+    let open = pages.free();
+    let mut closed = engine.fetch(&ctx(TASK_STEP)).await.unwrap();
+    let mut parked = engine.fetch(&ctx(TASK_STEP)).await.unwrap();
+    assert_eq!(pages.free(), open - 2, "both still open");
+    closed.release.take().unwrap().finish(false);
+    assert_eq!(pages.free(), open - 1, "closed");
+    parked.release.take().unwrap().finish(true);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(engine.warm().len(), 1);
+    assert_eq!(pages.free(), open, "parked");
 }
 
 /// A warm route with no page parked for it fails, and is never run on a
@@ -2252,18 +2683,25 @@ async fn a_page_that_carried_a_session_is_never_parked() {
         tokio::task::yield_now().await;
     }
     assert_eq!(idled.load(Ordering::SeqCst), 0, "closed, not idled");
-    assert_eq!(engine.parked().len(), 0);
+    assert_eq!(engine.warm().len(), 0);
 }
 
 /// The whole document of a page handed over.
 async fn document(page: &mut FetchedPage) -> Vec<u8> {
     use futures::StreamExt;
-    let mut out = Vec::new();
-    let mut document = page.take_document();
-    while let Some(chunk) = document.next().await {
-        out.extend_from_slice(&chunk.unwrap_or_else(|_| panic!("body error")));
-    }
-    out
+    let held = page.judged.take().map_or_else(
+        || crate::judge::Held {
+            chunks: Vec::new(),
+            ended: false,
+            judgement: None,
+        },
+        |judged| judged.held,
+    );
+    let rest = std::mem::replace(&mut page.body, futures::stream::empty().boxed());
+    crate::engine::whole(held, rest)
+        .await
+        .unwrap_or_else(|_| panic!("body error"))
+        .to_vec()
 }
 
 /// A step for the page with nothing to do on it.
@@ -2306,18 +2744,12 @@ async fn a_page_goes_on_with_the_judgement_of_its_last_look() {
 }
 
 /// A page the site answers a `404` with, saying so.
-fn not_found(error_page: bool) -> Life {
+fn not_found() -> Life {
     let html = "<html><head><title>Page not found</title></head><body><main>\
                 <h1>Page not found</h1><p>There is nothing at this address.</p></main></body></html>";
     Life(vec![
         (0, Step::Html(html.to_string())),
-        (
-            0,
-            Step::Event(PageEvent::Committed {
-                url: "https://a.example/".to_string(),
-                error_page,
-            }),
-        ),
+        (0, commit("https://a.example/")),
         (10, parsed()),
         (10, rest(5)),
     ])
@@ -2332,7 +2764,7 @@ async fn the_sites_own_404_goes_on_as_a_page_to_deliver() {
         pictures: Some(pictures.clone()),
         ..FakeBrowser::default()
     };
-    let engine = engine_with(browser(not_found(false)), crate::judge::judges::base(), 0);
+    let engine = engine_with(browser(not_found()), crate::judge::judges::base(), 0);
     let mut ctx = plain();
     ctx.files = vec![nr_testing::formats::PICTURE.format];
     let started = Instant::now();
@@ -2357,15 +2789,119 @@ async fn the_sites_own_404_goes_on_as_a_page_to_deliver() {
         "what the browser makes of a page delivered"
     );
     assert!(!document(&mut page).await.is_empty());
+}
 
-    // The browser's own page for a 404 with no body is no document of the
-    // site's: none goes on, and nothing is made of it.
-    let engine = engine_with(browser(not_found(true)), crate::judge::judges::base(), 0);
-    let mut page = engine.fetch(&ctx).await.unwrap();
-    let judged = page.judged.as_ref().unwrap();
-    assert!(judged.held.is_blank(), "no document");
-    assert_eq!((page.status, page.files.len()), (404, 0));
-    assert!(document(&mut page).await.is_empty());
+/// The step's own document, which the site answered with `failed`'s status
+/// and no body: the browser fails its request for that reply alone and
+/// commits its own error page in its place, which its navigation returns
+/// at, as Chrome tells it (measured 2026-12-08 on Chrome 158: the
+/// document's `Network.loadingFailed` with
+/// `net::ERR_HTTP_RESPONSE_CODE_FAILURE`, then the error page's commit).
+fn first_document_failed(failed: Failed) -> Life {
+    Life(vec![
+        (
+            5,
+            Step::Event(PageEvent::DocumentFailed(
+                crate::engine::live::DocumentFailure {
+                    url: "https://a.example/".into(),
+                    status: failed.status,
+                    error: failed.error.into(),
+                    bodyless: failed.bodyless,
+                },
+            )),
+        ),
+        (
+            16,
+            Step::Event(PageEvent::Committed {
+                url: "chrome-error://chromewebdata/".into(),
+                error_page: true,
+            }),
+        ),
+    ])
+}
+
+/// Fetch the step's own document, which `failed`, the site's reply to it
+/// coming with `status`: how long it took, how it ended and what was noted.
+async fn fetch_first_failed(
+    status: u16,
+    failed: Failed,
+) -> (Duration, ScrapeError, crate::interfaces::Noted) {
+    let pictures = Arc::new(AtomicUsize::new(0));
+    let engine = engine_with(
+        FakeBrowser {
+            life: first_document_failed(failed),
+            status,
+            pictures: Some(pictures.clone()),
+            ..FakeBrowser::default()
+        },
+        crate::judge::judges::base(),
+        0,
+    );
+    let mut ctx = plain();
+    ctx.files = vec![nr_testing::formats::PICTURE.format];
+    let started = Instant::now();
+    let err = engine.fetch(&ctx).await.map(drop).unwrap_err();
+    assert_eq!(pictures.load(Ordering::SeqCst), 0, "nothing made of it");
+    (started.elapsed(), err, ctx.notes.noted())
+}
+
+/// The step's own document answered with an error status and no body is
+/// the site's reply, read as a later document's is ([`ScrapeError::WentTo`]):
+/// a refusal, a rate limit, an address that does not exist the request's,
+/// as the reply's status says, at the error page's commit.
+#[tokio::test(start_paused = true)]
+async fn the_steps_own_document_with_no_page_is_the_sites_reply() {
+    for (status, reason) in [
+        (403, FailureReason::Blocked),
+        (429, FailureReason::RateLimited),
+        (404, FailureReason::NoSuchPage),
+        (500, FailureReason::HttpStatus),
+    ] {
+        let (took, err, noted) = fetch_first_failed(status, Failed::bodyless(status)).await;
+        assert_eq!(took, ms(16), "{status}: at the error page's commit");
+        assert!(noted.document_came, "{status}: the site's reply came");
+        assert!(matches!(err, ScrapeError::WentTo { .. }), "{err:?}");
+        let failure = err.failure(crate::judge::outcome::Attempt::default());
+        assert_eq!(failure.reason, reason, "{status}");
+        assert_eq!(
+            failure.message,
+            format!(
+                "the page went to a document its tool showed its own error page for: \
+                 https://a.example/: answered {status}, net::ERR_HTTP_RESPONSE_CODE_FAILURE: \
+                 http status {status}"
+            )
+        );
+    }
+    // A gateway error the proxy wrote is the way to the site breaking.
+    let mut headers = HeaderMap::new();
+    headers.insert("proxy-status", http::HeaderValue::from_static("error"));
+    let (_, err, _) = fetch_first_failed(502, Failed::bodyless_with(502, headers)).await;
+    assert_eq!(
+        err.failure(through_a_proxy()).reason,
+        FailureReason::Connect
+    );
+}
+
+/// The step's own document that failed on its way, its error page
+/// committed in its place, is what broke, as the browser's own error says,
+/// the same as a later document's.
+#[tokio::test(start_paused = true)]
+async fn the_steps_own_document_that_failed_on_its_way_fails_with_the_browsers_error() {
+    let (_, err, _) = fetch_first_failed(
+        200,
+        Failed::on_its_way(Some(200), "net::ERR_CONTENT_LENGTH_MISMATCH"),
+    )
+    .await;
+    assert!(
+        matches!(
+            &err,
+            ScrapeError::Network {
+                kind: crate::interfaces::NetError::Protocol,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 /// A page whose document came and whose own data request the site sent to
@@ -2436,7 +2972,7 @@ async fn an_own_request_the_site_did_not_serve_reaches_the_judge_and_a_rule_of_i
         ("check-address-own-request", Means::Blocked)
     );
     assert_eq!(
-        ctx.notes.noted().verdict.and_then(|v| v.rule).as_deref(),
+        ctx.notes.noted().verdict().and_then(|v| v.rule).as_deref(),
         Some("check-address-own-request")
     );
     // No rule of the set reads an own request's body: none is asked for.
@@ -2812,7 +3348,7 @@ async fn a_walk_is_taken_back_before_a_check_is_answered_and_each_document_walke
             "picture at 4800",
         ]
     );
-    assert_eq!(ctx.notes.noted().verdict.and_then(|v| v.rule), None);
+    assert_eq!(ctx.notes.noted().verdict().and_then(|v| v.rule), None);
 }
 
 /// A whole page whose loaders stand as `loaders` from the start.
@@ -2910,7 +3446,7 @@ async fn a_page_its_view_shows_whole_is_held_by_a_loader_brought_back_until_its_
         "as it stands, nothing scrolled"
     );
     assert_eq!(
-        ctx.notes.noted().verdict.and_then(|v| v.rule),
+        ctx.notes.noted().verdict().and_then(|v| v.rule),
         None,
         "whole"
     );
@@ -2956,6 +3492,95 @@ async fn a_page_that_grew_after_its_walk_is_walked_on_once_at_rest() {
         ["wheel down to 1200", "grew to 10000", "wheel down to 4800"],
         "on to its eight screens from where it began"
     );
+}
+
+/// A walk cut short by the page's time leaves the page as it is, at rest:
+/// it is judged so and handed over, walked no more.
+#[tokio::test(start_paused = true)]
+async fn a_page_at_rest_once_its_walk_ran_out_of_its_time_is_handed_over() {
+    let mut life = Life::whole().0;
+    life.insert(0, (0, Step::Unseen));
+    let (browser, scrolls) = tall(Life(life));
+    let engine = engine_with(browser, crate::judge::judges::base(), 0);
+    let ctx = plain();
+    let started = Instant::now();
+    engine.fetch(&ctx).await.unwrap();
+    assert_eq!(
+        started.elapsed(),
+        cap(),
+        "the walk down, its sight unanswered, cut at the page's time, and the page taken then"
+    );
+    assert_eq!(walked(&scrolls), ["wheel down to 4800"]);
+    assert_eq!(
+        ctx.notes.noted().verdict().and_then(|v| v.rule),
+        None,
+        "whole"
+    );
+}
+
+/// A reply the browser shows with its own bytes, or does not show as a page, is the step's
+/// document come, as a page's is, though nothing waits for it to be ready. One shown with its own
+/// bytes, which nothing parses, is its document parsed once its body is read (owner, 2026-12-08);
+/// one not shown as a page is never parsed, and its step ends as no page.
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_is_no_page_is_the_steps_document_come() {
+    for (named, kind, parsed) in [
+        ("application/json", crate::content::Kind::Json, true),
+        ("application/pdf", crate::content::Kind::Pdf, false),
+    ] {
+        let engine = engine_with(
+            FakeBrowser {
+                content_type: Some(named),
+                ..FakeBrowser::default()
+            },
+            no_rules(),
+            0,
+        );
+        let ctx = plain();
+        let page = engine.fetch(&ctx).await.unwrap();
+        assert_eq!(page.content.kind, kind, "{named}");
+        let noted = ctx.notes.noted();
+        assert!(noted.document_came, "{named}");
+        assert_eq!(noted.document_parsed.is_some(), parsed, "{named}");
+    }
+}
+
+/// A download (its navigation given up by the browser once its reply was recorded) is no page,
+/// whatever type it came as: its tool did not show it.
+#[tokio::test(start_paused = true)]
+async fn a_download_is_handed_over_as_no_page() {
+    let engine = engine_with(
+        FakeBrowser {
+            content_type: Some("application/octet-stream"),
+            downloads: true,
+            ..FakeBrowser::default()
+        },
+        no_rules(),
+        0,
+    );
+    let ctx = plain();
+    let page = engine.fetch(&ctx).await.unwrap();
+    assert!(page.unshown, "its tool did not show it");
+    let noted = ctx.notes.noted();
+    assert!(noted.document_came && noted.document_parsed.is_none());
+}
+
+/// A browser's page is its document parsed at its first DOMContentLoaded (owner, 2026-12-08: what
+/// tells a step late); a page whose document is never parsed never is, its commit come though.
+#[tokio::test(start_paused = true)]
+async fn a_browsers_page_is_its_document_parsed_at_its_dom_content_loaded() {
+    let (_, _, noted) = fetch_living(TASK_STEP, Life::whole()).await;
+    assert!(noted.document_came && noted.document_parsed.is_some());
+    let unparsed = Life(vec![
+        (0, Step::Html(article())),
+        (0, commit("https://a.example/")),
+        (
+            5,
+            sent("d", "https://a.example/api/never", RequestKind::Data),
+        ),
+    ]);
+    let (_, _, _, noted) = try_living(TASK_STEP, unparsed).await;
+    assert!(noted.document_came && noted.document_parsed.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -3011,7 +3636,7 @@ async fn a_check_whose_frame_goes_on_to_its_refusal_is_judged_so_as_it_goes() {
         (3_000, frame_at("https://check.example/refused?t=bv")),
     ]);
     let judge = Judge::new(
-        crate::judge::judges::with_rules(FRAMED_CHECK),
+        nr_shared::seed::Held::new(crate::judge::judges::with_rules(FRAMED_CHECK)),
         crate::judge::Limits::default(),
         Arc::new(nr_testing::site::PassThrough),
         nr_shared::time::Clock::simulated(crate::judge::judges::JUDGED_AT_MS),
@@ -3032,7 +3657,7 @@ async fn a_check_whose_frame_goes_on_to_its_refusal_is_judged_so_as_it_goes() {
         ms(3_000),
         "looked at again as its frame went on, not at the end of its time"
     );
-    let verdict = ctx.notes.noted().verdict.unwrap();
+    let verdict = ctx.notes.noted().verdict().unwrap();
     assert_eq!(
         (verdict.means, verdict.rule.as_deref()),
         (Some(Means::Blocked), Some("frame-refused"))
@@ -3066,7 +3691,7 @@ impl crate::actions::Solver for NeverLetsGo {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_read_of_the_page_it_never_answers_fails_the_step_past_the_pages_time() {
+async fn a_read_of_the_page_it_never_answers_fails_the_step_past_its_checks_time() {
     let life = Life(vec![
         (0, Step::Html(challenge())),
         (0, commit("https://a.example/")),
@@ -3091,8 +3716,8 @@ async fn a_read_of_the_page_it_never_answers_fails_the_step_past_the_pages_time(
         .expect("the step ends in its own time");
     assert_eq!(
         started.elapsed(),
-        cap() + ready::READ_TIME,
-        "the read has the page's time and the read's"
+        ms(10) + check_time() + ready::READ_TIME,
+        "the read has the check's time and the read's"
     );
     let failure = failure(done.map(drop));
     assert_eq!(failure.reason, FailureReason::Timeout);
@@ -3100,4 +3725,28 @@ async fn a_read_of_the_page_it_never_answers_fails_the_step_past_the_pages_time(
         failure.message.contains("main thread is stuck"),
         "{failure:?}"
     );
+}
+
+#[test]
+fn declared() {
+    use nr_shared::model::ContentKind;
+    use nr_testing::formats::PICTURE;
+
+    let decl = declaration(true, vec![PICTURE]);
+    assert_eq!(decl.class(), Some(EngineClass::Heavy));
+    for feature in [
+        Feature::Proxy,
+        Feature::Session,
+        Feature::Render,
+        Feature::WarmPages,
+    ] {
+        assert!(decl.features().contains(&feature));
+    }
+    assert_eq!(decl.outputs, vec![CONTENT, PICTURE]);
+    // The kinds a browser takes.
+    let kinds: Vec<&str> = decl.kinds().iter().map(ContentKind::as_str).collect();
+    assert_eq!(kinds, ["html", "text", "json", "xml", "image"]);
+    let bare = declaration(false, Vec::new());
+    assert!(!bare.features().contains(&Feature::WarmPages));
+    assert_eq!(bare.outputs, vec![CONTENT]);
 }

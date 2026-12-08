@@ -48,8 +48,8 @@ impl std::fmt::Debug for Decoding {
 /// How the page is read, once its first bytes told.
 struct Read {
     sniffed: Sniffed,
-    /// The decoder of a page in another encoding than UTF-8.
-    decoder: Option<Decoder>,
+    /// The page's decoder, which also reads a malformed sequence of a UTF-8 page as U+FFFD.
+    decoder: Decoder,
     /// The byte order mark still to be read past.
     bom: usize,
     /// What the decoder last gave.
@@ -109,11 +109,9 @@ impl Decoding {
     /// The first bytes held tell how the page is read: they are given.
     fn told(&mut self, give: &mut dyn FnMut(&[u8])) {
         let sniffed = sniff(&self.start, self.charset.as_deref());
-        let decoder =
-            (!sniffed.is_utf8()).then(|| sniffed.encoding.new_decoder_without_bom_handling());
         let mut read = Read {
             sniffed,
-            decoder,
+            decoder: sniffed.encoding.new_decoder_without_bom_handling(),
             bom: sniffed.bom(),
             text: String::new(),
         };
@@ -128,12 +126,7 @@ impl Read {
         let skipped = self.bom.min(bytes.len());
         self.bom -= skipped;
         let bytes = &bytes[skipped..];
-        let Some(decoder) = &mut self.decoder else {
-            if !bytes.is_empty() {
-                give(bytes);
-            }
-            return;
-        };
+        let decoder = &mut self.decoder;
         self.text.clear();
         let mut at = 0;
         loop {

@@ -8,9 +8,8 @@ mod live;
 
 use bytes::Bytes;
 use futures::Stream;
-use nr_shared::model::StoredBundle;
 use nr_shared::sessions::{KEPT_AT_LEAST_MS, KEPT_AT_MOST_MS};
-use nr_shared::storage_key;
+use nr_shared::storage::StoredBundle;
 use nr_shared::stores::Stores;
 use nr_shared::time::Clock;
 use tokio_util::sync::CancellationToken;
@@ -22,15 +21,17 @@ use super::upkeep;
 /// What a session bundle is stored as.
 pub(crate) const SESSION_TYPE: &str = "application/zstd";
 
+/// The session bundles the worker stores, and its part of the pool: the bundles' deletion when
+/// they expire and the drop of a gone exit's sessions.
 #[derive(Clone)]
-pub(crate) struct HeldSessions {
+pub(crate) struct SessionBundles {
     storage: StorageService,
     bundles: Bundles,
     /// The clock bundles expire by.
     clock: Clock,
 }
 
-impl HeldSessions {
+impl SessionBundles {
     pub(crate) fn new(storage: StorageService, stores: &Stores) -> Self {
         Self {
             storage,
@@ -54,7 +55,7 @@ impl HeldSessions {
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: std::error::Error + Send + Sync + 'static,
     {
-        if !storage_key::is_session(storage_key) {
+        if !nr_shared::storage::key::is_session(storage_key) {
             return Err(anyhow::anyhow!("{storage_key} is not a session bundle's key").into());
         }
         let keep_ms = keep_ms.clamp(KEPT_AT_LEAST_MS, KEPT_AT_MOST_MS);

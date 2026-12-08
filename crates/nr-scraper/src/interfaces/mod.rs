@@ -7,5 +7,6 @@ mod error;
 pub mod helpers;
 pub mod tool;
 
-pub use context::{EngineNotes, FetchContext, Noted, PageTimes, Traffic};
+pub use context::{EngineNotes, FetchContext, Noted, PageTimes, Traffic, WayLayer};
+pub(crate) use context::{Phase, Signal, WayOpening};
 pub use error::{NetError, ScrapeError};

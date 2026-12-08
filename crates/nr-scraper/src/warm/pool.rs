@@ -10,10 +10,10 @@ use nr_shared::registry::Changes;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use super::sweeper::Expiring;
+use super::Expiring;
 
 #[derive(Debug, Clone, Copy)]
-pub struct WarmLimits {
+pub(crate) struct WarmLimits {
     /// The most parked at once, until [`WarmPool::set_most_parked`] moves it.
     pub max_parked: usize,
     pub idle_ttl: Duration,
@@ -22,7 +22,7 @@ pub struct WarmLimits {
 
 /// A value taken out of the pool, with how many jobs it already served.
 #[derive(Debug)]
-pub struct Lease<T> {
+pub(crate) struct Lease<T> {
     pub value: T,
     pub uses: u32,
     pub generation: u64,
@@ -45,7 +45,7 @@ struct State<T> {
 
 type Dispose<T> = Box<dyn Fn(T) + Send + Sync>;
 
-pub struct WarmPool<T> {
+pub(crate) struct WarmPool<T> {
     limits: WarmLimits,
     /// The most parked at once now.
     most: AtomicUsize,
@@ -68,7 +68,7 @@ impl<T> std::fmt::Debug for WarmPool<T> {
 }
 
 impl<T: Send + 'static> WarmPool<T> {
-    pub fn new(limits: WarmLimits, dispose: impl Fn(T) + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(limits: WarmLimits, dispose: impl Fn(T) + Send + Sync + 'static) -> Self {
         Self {
             limits,
             most: AtomicUsize::new(limits.max_parked),
@@ -82,16 +82,9 @@ impl<T: Send + 'static> WarmPool<T> {
         }
     }
 
-    pub fn limits(&self) -> WarmLimits {
-        WarmLimits {
-            max_parked: self.most.load(Ordering::Relaxed),
-            ..self.limits
-        }
-    }
-
     /// Park at most `most` values from now on; the least recently parked beyond it are disposed at
     /// once.
-    pub fn set_most_parked(&self, most: usize) {
+    pub(crate) fn set_most_parked(&self, most: usize) {
         self.most.store(most, Ordering::Relaxed);
         let evicted: Vec<T> = {
             let mut state = self.state();
@@ -107,7 +100,7 @@ impl<T: Send + 'static> WarmPool<T> {
     }
 
     /// Told whenever what [`Self::keys`] lists may have changed.
-    pub fn changes(&self) -> Changes {
+    pub(crate) fn changes(&self) -> Changes {
         self.changes.clone()
     }
 
@@ -140,13 +133,13 @@ impl<T: Send + 'static> WarmPool<T> {
     }
 
     /// Dispose everything idle for too long.
-    pub fn purge(&self) {
+    pub(crate) fn purge(&self) {
         self.remove_where(|e, now, retired| self.expired(e, now, retired));
     }
 
-    /// Take the most recently parked live value on `origin` through `proxy` (none: directly; [`WarmKey::holds`]: the same seed and address, so two exits of a rotating seed never share a
-    /// page), exclusively.
-    pub fn take(&self, origin: &str, proxy: Option<&ProxyRef>) -> Option<Lease<T>> {
+    /// Take the most recently parked live value on `origin` through `proxy` (none: directly; [`WarmKey::holds`]: the same seed and address, so a rotating seed's page is
+    /// shared only by steps through the same site token), exclusively.
+    pub(crate) fn take(&self, origin: &str, proxy: Option<&ProxyRef>) -> Option<Lease<T>> {
         self.purge();
         let mut state = self.state();
         let index = state
@@ -164,7 +157,7 @@ impl<T: Send + 'static> WarmPool<T> {
     }
 
     /// Park a value after a successful job.
-    pub fn park(&self, key: WarmKey, value: T, uses: u32, generation: u64) {
+    pub(crate) fn park(&self, key: WarmKey, value: T, uses: u32, generation: u64) {
         let now = Instant::now();
         let most = self.most.load(Ordering::Relaxed);
         let evicted: Vec<T> = {
@@ -194,7 +187,7 @@ impl<T: Send + 'static> WarmPool<T> {
     }
 
     /// Everything of `generation` and older is dead: dispose it now and refuse to park it later.
-    pub fn retire(&self, generation: u64) {
+    pub(crate) fn retire(&self, generation: u64) {
         {
             let mut state = self.state();
             state.retired = state.retired.max(generation);
@@ -203,14 +196,14 @@ impl<T: Send + 'static> WarmPool<T> {
     }
 
     /// Take every value out, for an orderly async close at shutdown.
-    pub fn drain(&self) -> Vec<T> {
+    pub(crate) fn drain(&self) -> Vec<T> {
         let drained: Vec<T> = self.state().entries.drain(..).map(|e| e.value).collect();
         self.changes.changed();
         drained
     }
 
     /// The warm states with a live parked value, each once, in a fixed order, for the registry.
-    pub fn keys(&self) -> Vec<WarmKey> {
+    pub(crate) fn keys(&self) -> Vec<WarmKey> {
         let now = Instant::now();
         let state = self.state();
         let mut keys: Vec<WarmKey> = Vec::new();
@@ -221,14 +214,6 @@ impl<T: Send + 'static> WarmPool<T> {
         }
         super::in_order(&mut keys);
         keys
-    }
-
-    pub fn len(&self) -> usize {
-        self.state().entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 

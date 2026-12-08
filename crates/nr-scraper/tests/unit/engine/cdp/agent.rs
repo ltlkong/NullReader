@@ -3,7 +3,7 @@ use super::*;
 /// The built-in identity tells a page what it sends.
 #[test]
 fn a_page_is_told_the_identitys_own_values() {
-    let identity = crate::engine::light::built_in_identity();
+    let identity = crate::interfaces::bundle::sample::built_in();
     let agent = to_agent(&identity).unwrap();
     let header = |name: &str| {
         identity
@@ -58,7 +58,7 @@ fn a_brand_list_is_read_as_a_browser_writes_it() {
 /// An identity that sends no client hints tells no `userAgentData`.
 #[test]
 fn an_identity_without_client_hints_tells_no_user_agent_data() {
-    let mut identity = (*crate::engine::light::built_in_identity()).clone();
+    let mut identity = (*crate::interfaces::bundle::sample::built_in()).clone();
     identity
         .headers
         .retain(|(name, _)| !name.starts_with("sec-ch-ua"));

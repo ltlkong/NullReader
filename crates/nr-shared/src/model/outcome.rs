@@ -1,14 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CheckId, ContentKind, Format, NotMade, RouteState, ScraperKind, SessionRef, SiteKeys, StepId,
-    TaskId, Verdict,
+    CheckId, ContentKind, Format, NotMade, RouteState, ScraperKind, ServedFrom, SessionRef,
+    SiteKeys, StepId, TaskId, Verdict,
 };
 
 /// Why a step failed, one meaning each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, strum::IntoStaticStr)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum FailureReason {
     /// The site turned the visitor away: a block, a page withheld, a refusal status, a check not
     /// passed.
@@ -41,11 +42,13 @@ pub enum FailureReason {
     /// The exit's proxy could not resolve the host name.
     ExitDns,
     /// The connection to the site failed or broke on the way, through the step's exit (the local
-    /// address's too).
+    /// address's too): the exit's proxy did not reach the site (its tunnel answered with a status
+    /// that is no refusal of its own, or with none heard).
     Connect,
     /// The exit's proxy itself could not be used.
     ProxyUnavailable,
-    /// The exit's proxy answered but did not open the way to this destination.
+    /// The exit's proxy refused, by its own word, to open the way to this destination (a `403` or
+    /// a redirect to its tunnel).
     ProxyConnect,
     /// The TLS handshake with the site failed.
     Tls,
@@ -58,6 +61,8 @@ pub enum FailureReason {
     UsageLimit,
     /// A warm route's warm state was gone when its step began.
     NoParkedPage,
+    /// A cached route's stored page was gone when the planner ran its step.
+    NoStoredPage,
     /// The step or parse was stopped: it lost the race, or its task was over.
     Canceled,
     /// An action of the request does not fit the page (its target is not there): the request's.
@@ -68,7 +73,8 @@ pub enum FailureReason {
     PageMoved,
     /// A solver unit could not pass the check.
     Unsolved,
-    /// No request can be made of the address asked for.
+    /// No request can be made of the address asked for, or a crawl cannot write the address its
+    /// page replied at.
     BadAddress,
     /// No format the task asked for can be made of what the page's reply is: the request's.
     NotMade,
@@ -93,45 +99,7 @@ pub enum FailureReason {
 impl FailureReason {
     /// The name as written (`rate_limited`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            FailureReason::Blocked => "blocked",
-            FailureReason::Captcha => "captcha",
-            FailureReason::ExitRefused => "exit_refused",
-            FailureReason::RateLimited => "rate_limited",
-            FailureReason::SessionExpired => "session_expired",
-            FailureReason::SessionUnusable => "session_unusable",
-            FailureReason::NotWhole => "not_whole",
-            FailureReason::RenderFailed => "render_failed",
-            FailureReason::HttpStatus => "http_status",
-            FailureReason::NoSuchPage => "no_such_page",
-            FailureReason::EmptyBody => "empty_body",
-            FailureReason::NotAPage => "not_a_page",
-            FailureReason::NoSuchHost => "no_such_host",
-            FailureReason::ExitDns => "exit_dns",
-            FailureReason::Connect => "connect",
-            FailureReason::ProxyUnavailable => "proxy_unavailable",
-            FailureReason::ProxyConnect => "proxy_connect",
-            FailureReason::Tls => "tls",
-            FailureReason::Timeout => "timeout",
-            FailureReason::NotTaken => "not_taken",
-            FailureReason::UsageLimit => "usage_limit",
-            FailureReason::NoParkedPage => "no_parked_page",
-            FailureReason::Canceled => "canceled",
-            FailureReason::ActionMisfit => "action_misfit",
-            FailureReason::SiteActionMisfit => "site_action_misfit",
-            FailureReason::PageMoved => "page_moved",
-            FailureReason::Unsolved => "unsolved",
-            FailureReason::BadAddress => "bad_address",
-            FailureReason::NotMade => "not_made",
-            FailureReason::Disallowed => "disallowed",
-            FailureReason::Parser => "parser",
-            FailureReason::Storage => "storage",
-            FailureReason::Unavailable => "unavailable",
-            FailureReason::TooLarge => "too_large",
-            FailureReason::Engine => "engine",
-            FailureReason::Lost => "lost",
-            FailureReason::Internal => "internal",
-        }
+        self.into()
     }
 
     /// Whom a failure for this reason is held against: derived from the reason, never written by
@@ -159,9 +127,12 @@ impl FailureReason {
             | R::BadAddress
             | R::NotMade
             | R::Disallowed => Blame::Request,
-            R::Timeout | R::NotTaken | R::UsageLimit | R::NoParkedPage | R::Canceled => {
-                Blame::Planner
-            }
+            R::Timeout
+            | R::NotTaken
+            | R::UsageLimit
+            | R::NoParkedPage
+            | R::NoStoredPage
+            | R::Canceled => Blame::Planner,
             R::RenderFailed
             | R::NotAPage
             | R::Parser
@@ -176,9 +147,10 @@ impl FailureReason {
 }
 
 /// Whom a failure is held against, as its reason says ([`FailureReason::blame`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Blame {
     /// The target site's reply.
     Site,
@@ -198,14 +170,7 @@ pub enum Blame {
 impl Blame {
     /// The name as written (`site`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            Blame::Site => "site",
-            Blame::Exit => "exit",
-            Blame::Session => "session",
-            Blame::Request => "request",
-            Blame::Planner => "planner",
-            Blame::Service => "service",
-        }
+        self.into()
     }
 }
 
@@ -275,6 +240,9 @@ pub enum WaitedOn {
         #[serde(rename = "kind")]
         scraper: ScraperKind,
     },
+    /// The exit: its proxy had not yet opened the way to the site (its answer to the tunnel's
+    /// `CONNECT` not come), or gave it up with its own server error.
+    Exit,
     /// The site: the page was being fetched, rendered or read.
     Site,
     /// A parser converting the page into the formats it makes.
@@ -312,6 +280,15 @@ impl Failure {
         self.reason.blame()
     }
 
+    /// The same failure, its message said after `words` (`<words>: <message>`).
+    #[must_use]
+    pub fn said_after(&self, words: &str) -> Self {
+        Self {
+            message: format!("{words}: {}", self.message),
+            ..self.clone()
+        }
+    }
+
     /// The same failure, saying what was being waited on.
     #[must_use]
     pub fn waiting_on(mut self, on: WaitedOn) -> Self {
@@ -340,8 +317,15 @@ pub struct Timings {
     /// Until that document was parsed (its DOMContentLoaded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dom_content_loaded_ms: Option<u64>,
-    /// Until the page was ready: the rules of a live page found it at rest, or its time to become
-    /// ready was up.
+    /// From the scraper taking the step until its document came whole and was parsed (owner,
+    /// 2026-12-08): its page's first DOMContentLoaded, a browser's or a renderer's; a reply taken as
+    /// it was sent, which nothing parses, at the end of its body. The stage a late route is told
+    /// by (`Step::late_after_ms`), and its kind's time to its document learned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_ms: Option<u64>,
+    /// Until the page's last document was first ready: the rules of a live page found it at rest,
+    /// or its time to become ready was up; what was done on it after (actions, the walk) is not in
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_ms: Option<u64>,
     /// The readiness rule of a live page that held it last; absent when none held it.
@@ -359,8 +343,16 @@ pub struct Timings {
     pub total_ms: u64,
 }
 
+impl Timings {
+    /// The time to the step's page, the route's time: until its last document was first ready,
+    /// else until its document was read whole, else the step's whole time.
+    pub fn page_ms(&self) -> u64 {
+        self.ready_ms.or(self.fetch_ms).unwrap_or(self.total_ms)
+    }
+}
+
 /// What became of the requests of a page a scraper ran ([`StepRecord::requests`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PageRequests {
     /// Sent: through the step's session (light), or as the browser told them (heavy), those blocked
@@ -371,6 +363,13 @@ pub struct PageRequests {
     /// An anti-bot vendor's requests not sent (light).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub vendor_requests: u64,
+    /// Another site's requests not sent by a page that sends only its own site's (a sister site's
+    /// too) and its anti-bot vendors' (heavy, a page that loads the least: an earn).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub other_site: u64,
+    /// The hosts of those requests, each once, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_site_hosts: Vec<String>,
     /// An anti-bot vendor's scripts that came and were not given to the page (light).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub vendor_scripts: u64,
@@ -380,6 +379,13 @@ pub struct PageRequests {
     /// The bytes of the bodies given from the stored resources.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub from_store_bytes: u64,
+    /// Style sheets the page asked for again, given from memory as its document's load of each
+    /// brought it, not sent (light).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub from_memory: u64,
+    /// The bytes of the bodies given from memory.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub from_memory_bytes: u64,
     /// Sent, with what came back offered to the stored resources to keep.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offered: u64,
@@ -394,6 +400,20 @@ pub struct PageRequests {
 )]
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+/// How a `loop` of a step's actions went ([`StepRecord::loops`], [`super::Action::Loop`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LoopRun {
+    /// The loop's place among the actions the step ran (its request's, or its site actions').
+    pub action: usize,
+    /// The turns it ran whole.
+    pub turns: u32,
+    /// Why it ended before its `times` turns: the turn and the action of it whose target the page
+    /// lacked; none when it ran them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
 }
 
 /// A stored output of a task.
@@ -426,6 +446,21 @@ pub struct StoredDocument {
     /// stored as a file of the step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snapshots: Vec<StoredSnapshot>,
+    /// The style sheets the page links to that the step read, in the page's order, each stored as
+    /// a file of the step, for the parses that read how the page looks ([`super::Step::sheets`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheets: Vec<StoredSheet>,
+}
+
+/// A style sheet a step's page links to, stored beside its document ([`StoredDocument::sheets`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSheet {
+    /// Its address, as the page's link names it, absolute.
+    pub url: String,
+    /// The key it is stored under, by which it is read.
+    pub storage_key: String,
+    /// Its size in bytes.
+    pub size: u64,
 }
 
 /// A snapshot a `capture` action took of a step's page ([`super::Action::Capture`]).
@@ -471,9 +506,11 @@ pub struct StepRecord {
     /// The id of the proxy seed the step went out through; absent when it was given none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_id: Option<String>,
-    /// The step's proxy was a rotating seed and it went out with a sticky session token of its own.
-    #[serde(default)]
-    pub sticky_session: bool,
+    /// The site's token of the rotating seed the step went out through: the one address the site
+    /// sees from the seed while it lives, which the step's end drops when its row says so
+    /// (`nr_shared::tasks::ends::Row::drops_site_token`); absent through any other exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_token: Option<String>,
     /// What the step was to the site as it ran.
     pub state: RouteState,
     /// Who a light step presented itself as.
@@ -488,12 +525,33 @@ pub struct StepRecord {
     /// The page of the document the step ended on opened to the step.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub page_opened: bool,
+    /// The check a document of the step showed before a later document of it opened as its page:
+    /// the visitor was put to that check and got past it. A session the step carried had lost what
+    /// it held when it was earned (its earn ended at the first document that showed no check), so
+    /// it was refused at its age, whatever the step then ended with (owner, 2026-12-08;
+    /// `nr_shared::tasks::ends::session_dies`). Absent when no check stood before the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_check: Option<CheckId>,
+    /// What the page a stopped step stood on came to (its failure's row learns it stopped: a
+    /// timeout, a cancel; `nr_shared::tasks::ends`): the reason of the failure the judge's outcome
+    /// makes of that page as it was judged last, as it would end a step on it, read by learning as
+    /// an ended step's reason is (`learning::said`; 2026-12-08: logic fix). Absent when that
+    /// judgement makes none, no page was judged, the page was handed over, or the step was not
+    /// stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_on: Option<FailureReason>,
     /// What the judge said its reply is to the step, once it succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
     /// Why the step did not succeed; absent when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+    /// Where the step stood when it went late (its document not whole and parsed in its time,
+    /// `Step::late_after_ms`, or its way through its exit not open in its time,
+    /// `Step::exit_late_after_ms`): its exit, the site or its own scraper; absent when it never
+    /// did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late: Option<WaitedOn>,
     /// How long each phase of the step took.
     pub timings: Timings,
     /// Bytes of the page's document read.
@@ -521,6 +579,17 @@ pub struct StepRecord {
     /// What became of the requests of a page the scraper ran; absent for a document fetched alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests: Option<PageRequests>,
+    /// How each `loop` of the actions the step ran went, in their order, once they were done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loops: Vec<LoopRun>,
+    /// What the step's scraper noted of it for whoever reads the task: a style sheet of its page
+    /// left out, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// The earlier step whose stored page the step took, when it was served from the cache: its
+    /// page, artifacts and document are that step's, their storage keys referenced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_from: Option<ServedFrom>,
 }
 
 impl StepRecord {

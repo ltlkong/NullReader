@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{EngineClass, ExitBinding, ScraperKind, SessionRef};
+use crate::model::{Country, EngineClass, ProxyRef, ScraperKind, SessionRef};
 
 /// A session in the pool: the bundle's reference and the exit it was captured through.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -14,12 +14,12 @@ pub struct PooledSession {
     #[serde(flatten)]
     pub session: SessionRef,
     /// The exit it was captured through.
-    pub exit: ExitBinding,
+    pub exit: ProxyRef,
 }
 
 impl PooledSession {
     /// The session `session`, captured through `exit`.
-    pub fn new(session: SessionRef, exit: ExitBinding) -> Self {
+    pub fn new(session: SessionRef, exit: ProxyRef) -> Self {
         Self { session, exit }
     }
 
@@ -39,14 +39,14 @@ impl PooledSession {
 
     /// The country its exit comes out in, as the seed's check placed it when the session was
     /// captured ([`crate::model::ProxyRef::country`]).
-    pub fn country(&self) -> Option<&str> {
-        self.exit.proxy.country()
+    pub fn country(&self) -> Option<Country> {
+        self.exit.country()
     }
 
     /// Whether a step of `kind` (of `class`) may carry it.
     pub fn carried_by(&self, kind: &ScraperKind, class: EngineClass) -> bool {
         match class {
-            EngineClass::Light => true,
+            EngineClass::Http | EngineClass::Light => true,
             EngineClass::Heavy => *kind == self.session.scraper,
         }
     }
@@ -85,22 +85,21 @@ impl KnownLifetime {
 pub struct SiteSessions {
     /// The site's sessions.
     pub sessions: Vec<Arc<PooledSession>>,
-    /// How long the site's sessions live for the tasks of each country (ISO code, upper case).
-    pub lifetimes: BTreeMap<String, KnownLifetime>,
+    /// How long the site's sessions live for the tasks of each country.
+    pub lifetimes: BTreeMap<Country, KnownLifetime>,
 }
 
 impl SiteSessions {
-    /// How long the site's sessions live for a task of `country` (any case).
-    pub fn lifetime_ms(&self, country: &str, now_ms: u64) -> Option<u64> {
+    /// How long the site's sessions live for a task of `country`.
+    pub fn lifetime_ms(&self, country: Country, now_ms: u64) -> Option<u64> {
         self.lifetimes
-            .get(&country.to_ascii_uppercase())
+            .get(&country)
             .filter(|l| l.forgotten_at_ms > now_ms)
             .map(|l| l.ms)
     }
 
     /// The lifetime for `country` set, or with `None` no longer known.
-    pub fn set_lifetime(&mut self, country: &str, lifetime: Option<KnownLifetime>) {
-        let country = country.to_ascii_uppercase();
+    pub fn set_lifetime(&mut self, country: Country, lifetime: Option<KnownLifetime>) {
         match lifetime {
             Some(lifetime) => {
                 self.lifetimes.insert(country, lifetime);

@@ -37,6 +37,8 @@ fn a_request_carries_what_is_given_and_reads_back() {
             Action::Wait { ms: 10 },
         ],
         selectors: std::collections::BTreeMap::new(),
+        timeout_ms: None,
+        max_age_ms: None,
     };
     json_of(&request);
     let bare = ScrapeRequest {
@@ -46,20 +48,39 @@ fn a_request_carries_what_is_given_and_reads_back() {
         country: None,
         actions: vec![],
         selectors: std::collections::BTreeMap::new(),
+        timeout_ms: None,
+        max_age_ms: None,
     };
     assert_eq!(json_of(&bare), json!({"url": "x.org", "sync": true}));
-    // Strict: a field it does not name is refused, a time among them.
+    // Strict: a field it does not name is refused.
     for unknown in [
         json!({"url": "x.org", "engine": "a"}),
-        json!({"url": "x.org", "timeout_ms": 5_000}),
+        json!({"url": "x.org", "timeout": 5_000}),
     ] {
         assert!(serde_json::from_value::<ScrapeRequest>(unknown).is_err());
     }
+    // Its time, when named, from 1 to an hour.
+    let timed = |ms: u64| {
+        serde_json::from_value::<ScrapeRequest>(json!({"url": "x.org", "timeout_ms": ms}))
+            .unwrap()
+            .check()
+    };
+    assert_eq!(timed(1), Ok(()));
+    assert_eq!(timed(LONGEST_DEADLINE_MS), Ok(()));
+    let refused = timed(LONGEST_DEADLINE_MS + 1).unwrap_err();
+    assert_eq!(
+        (refused.code(), refused.to_string().as_str()),
+        (
+            "invalid_timeout",
+            "timeout_ms must be between 1 and 3600000 (got 3600001)"
+        )
+    );
+    assert_eq!(bare.check(), Ok(()));
 }
 
 #[test]
 fn artifacts_are_keys_only() {
-    let id = Uuid::now_v7();
+    let id = crate::time::Clock::Wall.new_id();
     let result = TaskResult::Success {
         task_id: id,
         artifacts: vec![Artifact {
@@ -72,6 +93,8 @@ fn artifacts_are_keys_only() {
         total_ms: 40,
         pages: Vec::new(),
         not_made: Vec::new(),
+        results: Vec::new(),
+        served_from: None,
     };
     let view = TaskView::finished(result);
     assert_eq!(
@@ -90,7 +113,7 @@ fn artifacts_are_keys_only() {
 
 #[test]
 fn failure_and_pending_shapes() {
-    let id = Uuid::now_v7();
+    let id = crate::time::Clock::Wall.new_id();
     let failed = TaskResult::Failed {
         task_id: id,
         total_ms: 9,
@@ -98,6 +121,7 @@ fn failure_and_pending_shapes() {
         ended: TaskEnd::Refused {
             scraper: ScraperKind::from_static("heavy-a"),
         },
+        results: Vec::new(),
     };
     let v = json_of(&TaskView::finished(failed));
     assert_eq!(
@@ -199,17 +223,17 @@ fn a_crawl_and_a_map_take_their_defaults_and_refuse_a_field_they_do_not_name() {
     for unknown in [
         json!({"url": "https://a.example/", "depth": 3}),
         json!({"url": "https://a.example/", "formats": ["text-a"], "max_depth": 1, "search": "x"}),
-        json!({"url": "https://a.example/", "timeout_ms": 60_000}),
+        json!({"url": "https://a.example/", "timeout": 60_000}),
     ] {
         assert!(serde_json::from_value::<CrawlRequest>(unknown).is_err());
     }
     for unknown in [
         json!({"url": "https://a.example/", "max_depth": 1}),
         json!({"url": "https://a.example/", "ignore_robots": true}),
-        json!({"url": "https://a.example/", "timeout_ms": 60_000}),
     ] {
         assert!(serde_json::from_value::<MapRequest>(unknown).is_err());
     }
+    assert_eq!((crawl.timeout_ms, map.timeout_ms), (None, None));
 }
 
 #[test]
@@ -267,6 +291,111 @@ fn a_crawls_and_a_maps_bounds_are_refused_with_their_code_and_text() {
             "search is 0 characters long once trimmed, not 1 to 200"
         )
     );
+
+    // A crawl's and a map's time, when named, from 1 to an hour.
+    assert_eq!(crawl(json!({"timeout_ms": 1})), Ok(()));
+    assert_eq!(map(json!({"timeout_ms": 3_600_000})), Ok(()));
+    for refused in [
+        crawl(json!({"timeout_ms": 0})).unwrap_err(),
+        map(json!({"timeout_ms": 3_600_001})).unwrap_err(),
+    ] {
+        assert_eq!(refused.code(), "invalid_timeout");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("timeout_ms must be between 1 and 3600000"),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn a_batch_takes_a_scrapes_fields_with_its_urls_and_checks_their_count_and_its_time() {
+    let batch: BatchScrapeRequest =
+        serde_json::from_value(json!({"urls": ["https://a.example/"]})).unwrap();
+    assert!(batch.sync && batch.formats.is_empty() && batch.actions.is_empty());
+    assert_eq!((batch.country, batch.timeout_ms), (None, None));
+    assert!(batch.selectors.is_empty());
+    for unknown in [
+        json!({"urls": ["https://a.example/"], "url": "https://a.example/"}),
+        json!({"urls": ["https://a.example/"], "limit": 3}),
+    ] {
+        assert!(serde_json::from_value::<BatchScrapeRequest>(unknown).is_err());
+    }
+    let check = |body: Value| {
+        serde_json::from_value::<BatchScrapeRequest>(body)
+            .unwrap()
+            .check()
+    };
+    let most: Vec<String> = (0..BATCH_URLS_MOST)
+        .map(|n| format!("https://a.example/{n}"))
+        .collect();
+    assert_eq!(check(json!({"urls": most})), Ok(()));
+    let refused = check(json!({"urls": []})).unwrap_err();
+    assert_eq!(
+        (refused.code(), refused.to_string().as_str()),
+        ("invalid_urls", "urls holds 0 addresses, not 1 to 1000")
+    );
+    let too_many: Vec<String> = (0..=BATCH_URLS_MOST)
+        .map(|n| format!("https://a.example/{n}"))
+        .collect();
+    assert_eq!(
+        check(json!({"urls": too_many})).unwrap_err().to_string(),
+        "urls holds 1001 addresses, not 1 to 1000"
+    );
+    let refused = check(json!({"urls": ["https://a.example/"], "timeout_ms": 0})).unwrap_err();
+    assert_eq!(refused.code(), "invalid_timeout");
+}
+
+#[test]
+fn a_batch_answers_each_pages_task_in_its_order_one_still_open_as_running() {
+    let (batch, done, open) = (
+        crate::time::Clock::Wall.new_id(),
+        crate::time::Clock::Wall.new_id(),
+        crate::time::Clock::Wall.new_id(),
+    );
+    let page = TaskResult::Success {
+        task_id: done,
+        total_ms: 30,
+        artifacts: Vec::new(),
+        scraper: Some(ScraperKind::from_static("light-a")),
+        pages: Vec::new(),
+        not_made: Vec::new(),
+        results: Vec::new(),
+        served_from: None,
+    };
+    let result = TaskResult::Success {
+        task_id: batch,
+        total_ms: 90,
+        artifacts: Vec::new(),
+        scraper: None,
+        pages: Vec::new(),
+        not_made: Vec::new(),
+        results: vec![
+            crate::model::BatchPage {
+                task_id: done,
+                result: Some(page.clone()),
+            },
+            crate::model::BatchPage {
+                task_id: open,
+                result: None,
+            },
+        ],
+        served_from: None,
+    };
+    let view = TaskView::finished(result);
+    assert_eq!(view.results[0], TaskView::finished(page));
+    assert_eq!(
+        view.results[1],
+        TaskView::pending(open, TaskStatus::Running)
+    );
+    let json = json_of(&view);
+    assert_eq!(json["results"][0]["task_id"], json!(done));
+    assert_eq!(json["results"][0]["status"], "success");
+    assert_eq!(
+        json["results"][1],
+        json!({"task_id": open, "status": "running", "artifacts": []})
+    );
 }
 
 #[test]
@@ -314,7 +443,7 @@ fn a_page_names_its_next_and_null_on_the_last() {
     let summary = TaskSummary {
         task_id: Uuid::from_u128(2),
         task_type: crate::model::TaskType::Crawl,
-        url: "example.com".into(),
+        url: Some("example.com".into()),
         parent_id: None,
         status: TaskStatus::Todo,
         created_at_ms: 1_790_000_000_000,

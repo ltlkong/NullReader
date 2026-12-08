@@ -152,6 +152,35 @@ async fn the_document_is_told_then_its_parse_then_rest_once_read() {
     );
 }
 
+/// What was read before an act of the request's own says nothing of the page after it: a browser
+/// tells the requests a click sends after the click returns. The page is at rest only once read
+/// again at its next idle moment.
+#[tokio::test(start_paused = true)]
+async fn an_act_leaves_the_page_unread_until_it_is_read_again_at_its_next_idle_moment() {
+    let page = page(vec![reading(1, 10), reading(2, 10), reading(3, 10)]);
+    let (tell, mut events) = events();
+    let mut watch = Watch::new(activity(Runs::Browser), Duration::from_secs(20));
+    let rules = rules();
+    let until = Instant::now() + Duration::from_secs(60);
+    tell.send(committed()).unwrap();
+    tell.send(PageEvent::DomContentLoaded).unwrap();
+    while watch.wait(&page, &mut events, &rules, REST, until).await != Moment::Rest {}
+    let read_before = page.asked.lock().unwrap().len();
+    tell.send(PageEvent::Acted).unwrap();
+    let moment = watch.wait(&page, &mut events, &rules, REST, until).await;
+    assert_eq!(moment, Moment::Rest);
+    let asked = page.asked.lock().unwrap();
+    assert_eq!(
+        asked.len(),
+        read_before + 1,
+        "read again after the act: {asked:?}"
+    );
+    assert!(
+        asked[read_before].contains("next(2, true)"),
+        "at its next idle moment: {asked:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_young_request_wakes_the_watch_when_it_stops_counting() {
     let page = page(vec![reading(1, 0)]);
@@ -166,7 +195,7 @@ async fn a_young_request_wakes_the_watch_when_it_stops_counting() {
         kind: RequestKind::Data,
         headers: HeaderMap::new(),
         document: None,
-        named: false,
+        listing: crate::judge::Listing::Clear,
     })
     .unwrap();
     tell.send(PageEvent::DomContentLoaded).unwrap();
@@ -229,7 +258,7 @@ async fn a_page_with_no_idle_moment_is_read_as_it_is_once_its_thread_counts_as_i
         kind: RequestKind::Data,
         headers: HeaderMap::new(),
         document: None,
-        named: false,
+        listing: crate::judge::Listing::Clear,
     })
     .unwrap();
     tell.send(PageEvent::RequestEnded {
@@ -273,7 +302,7 @@ async fn events_told_together_are_measured_together_at_the_watchs_bound() {
             kind: RequestKind::Script,
             headers: HeaderMap::new(),
             document: Some("https://a.example/".into()),
-            named: false,
+            listing: crate::judge::Listing::Clear,
         },
         PageEvent::RequestEnded {
             id: "26".into(),
@@ -292,7 +321,30 @@ async fn events_told_together_are_measured_together_at_the_watchs_bound() {
         last = watch.wait(&page, &mut events, &rules, REST, until).await;
     }
     let m = watch.measurements(Instant::now());
-    assert_eq!((m.own_scripts_open, m.requests_open), (0, 0));
+    assert_eq!(m.requests_open, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_event_told_before_the_page_is_measured_is_taken_in_however_many() {
+    // A click that opens a site's next view: the renderer asks for its scripts, some hundreds,
+    // while the page is read, more than the runtime lets a task take in at one go. The page is
+    // measured with all of them on their way.
+    let mut watch = Watch::new(activity(Runs::Renderer), Duration::from_secs(20));
+    let (tell, mut events) = events();
+    tell.send(committed()).unwrap();
+    for id in 0..300 {
+        tell.send(PageEvent::RequestSent {
+            id: id.to_string(),
+            url: format!("https://assets.example/{id}.js"),
+            kind: RequestKind::Script,
+            headers: HeaderMap::new(),
+            document: Some("https://a.example/".into()),
+            listing: crate::judge::Listing::Clear,
+        })
+        .unwrap();
+    }
+    watch.drain(&mut events);
+    assert_eq!(watch.measurements(Instant::now()).requests_open, 300);
 }
 
 #[tokio::test(start_paused = true)]
@@ -439,6 +491,48 @@ async fn new_content_is_a_change_when_asked_for() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_document_is_ready_when_it_first_rests_and_a_new_one_anew() {
+    let page = page(vec![
+        reading(1, 10),
+        reading(2, 10),
+        reading(3, 10),
+        reading(4, 10),
+        reading(1, 10),
+        reading(2, 10),
+    ]);
+    let (tell, mut events) = events();
+    let mut watch = Watch::new(activity(Runs::Browser), Duration::from_secs(20));
+    let rules = rules();
+    let started = Instant::now();
+    let until = started + Duration::from_secs(60);
+    tell.send(committed()).unwrap();
+    tell.send(PageEvent::DomContentLoaded).unwrap();
+    while watch.wait(&page, &mut events, &rules, REST, until).await != Moment::Rest {}
+    let first = watch.times(started).ready;
+    assert!(first.is_some());
+    // What is done on the page after (an action) is not its time to become ready.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    while watch.wait(&page, &mut events, &rules, REST, until).await != Moment::Rest {}
+    assert_eq!(watch.times(started).ready, first);
+    // Another document has its own.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    tell.send(PageEvent::NavigationStarted).unwrap();
+    tell.send(committed()).unwrap();
+    tell.send(PageEvent::DomContentLoaded).unwrap();
+    assert_eq!(
+        watch.wait(&page, &mut events, &rules, REST, until).await,
+        Moment::Committed { error_page: false }
+    );
+    assert_eq!(watch.times(started).ready, None);
+    while watch.wait(&page, &mut events, &rules, REST, until).await != Moment::Rest {}
+    let second = watch.times(started).ready.expect("ready");
+    assert!(
+        second >= first.unwrap() + Duration::from_secs(10),
+        "{second:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_page_that_moved_is_not_at_rest_before_its_next_commit_and_has_its_time_from_then() {
     let page = page(vec![reading(1, 10), reading(2, 10)]);
     let (tell, mut events) = events();
@@ -547,7 +641,7 @@ async fn a_request_is_given_the_time_its_document_took() {
         kind: RequestKind::Data,
         headers: HeaderMap::new(),
         document: None,
-        named: false,
+        listing: crate::judge::Listing::Clear,
     })
     .unwrap();
     tell.send(PageEvent::DomContentLoaded).unwrap();
@@ -678,7 +772,7 @@ async fn a_page_unready_at_its_bound_names_its_open_requests_the_oldest_first() 
             kind,
             headers: HeaderMap::new(),
             document: None,
-            named: false,
+            listing: crate::judge::Listing::Clear,
         })
         .unwrap();
         watch.drain(&mut events);
@@ -789,7 +883,7 @@ fn asks_its_script(
         kind: RequestKind::Script,
         headers: HeaderMap::new(),
         document: Some("https://a.example/".into()),
-        named: false,
+        listing: crate::judge::Listing::Clear,
     })
     .unwrap();
     tokio::spawn(async move {
@@ -903,7 +997,7 @@ fn asks_its_data(
         kind: RequestKind::Data,
         headers: HeaderMap::new(),
         document: Some("https://a.example/".into()),
-        named: false,
+        listing: crate::judge::Listing::Clear,
     })
     .unwrap();
     tokio::spawn(async move {
@@ -987,7 +1081,7 @@ async fn a_renderers_page_strikes_a_place_by_its_new_content() {
         kind: RequestKind::Data,
         headers: HeaderMap::new(),
         document: None,
-        named: false,
+        listing: crate::judge::Listing::Clear,
     };
     for round in 0..5 {
         let id = round.to_string();
@@ -1139,7 +1233,7 @@ async fn a_loader_a_refused_request_left_holds_the_page_no_more() {
         kind: RequestKind::Data,
         headers: HeaderMap::new(),
         document: Some("https://a.example/".into()),
-        named: false,
+        listing: crate::judge::Listing::Clear,
     })
     .unwrap();
     let until = started + Duration::from_secs(5);
@@ -1210,24 +1304,37 @@ fn post_page(until: u64) -> Vec<(&'static str, u64, u64)> {
     requests
 }
 
-/// The watch's events of a page committed and parsed at `started` that sends `requests`
-/// (`post_page`), each told at its moment.
+/// The watch's events of a page committed and parsed at `started` that sends the data requests
+/// `requests` (`post_page`), each told at its moment.
 fn told(
     requests: &[(&str, u64, u64)],
     started: Instant,
 ) -> (PageEvents, tokio::task::JoinHandle<()>) {
+    let requests: Vec<_> = requests
+        .iter()
+        .map(|(url, sent, ended)| (url.to_string(), RequestKind::Data, *sent, *ended))
+        .collect();
+    told_of(&requests, started)
+}
+
+/// The watch's events of a page committed and parsed at `started` that sends `requests` (address,
+/// kind, sent, ended; ms into the render), each told at its moment.
+fn told_of(
+    requests: &[(String, RequestKind, u64, u64)],
+    started: Instant,
+) -> (PageEvents, tokio::task::JoinHandle<()>) {
     let mut told: Vec<(u64, PageEvent)> = Vec::new();
-    for (n, (url, sent, ended)) in requests.iter().enumerate() {
+    for (n, (url, kind, sent, ended)) in requests.iter().enumerate() {
         let id = n.to_string();
         told.push((
             *sent,
             PageEvent::RequestSent {
                 id: id.clone(),
-                url: (*url).into(),
-                kind: RequestKind::Data,
+                url: url.clone(),
+                kind: *kind,
                 headers: HeaderMap::new(),
                 document: Some("https://a.example/".into()),
-                named: false,
+                listing: crate::judge::Listing::Clear,
             },
         ));
         let end = PageEvent::RequestEnded {
@@ -1311,11 +1418,145 @@ async fn a_change_of_a_renderers_dom_that_brings_no_content_forgives_no_place() 
     assert_eq!(m.requests_open, 0, "{m:?}");
 }
 
+/// Requests of `kind`, each to a new address (`url` of its number): two at a time every 450 ms from
+/// `first` until `until`, each taking 300 ms to come (as `told_of` takes them).
+fn bursts(
+    kind: RequestKind,
+    url: &dyn Fn(usize) -> String,
+    first: u64,
+    until: u64,
+) -> Vec<(String, RequestKind, u64, u64)> {
+    (first..until)
+        .step_by(450)
+        .flat_map(|burst| [burst, burst + 3])
+        .enumerate()
+        .map(|(n, sent)| (url(n), kind, sent, sent + 300))
+        .collect()
+}
+
+/// Scripts of another site's `host`, each at a new path.
+fn scripts_at(host: &str) -> impl Fn(usize) -> String + '_ {
+    move |n| format!("https://{host}/{n}/t.js")
+}
+
+/// The watch of a page `runs` runs, whose document came in half a second (a browser's: at once).
+fn watch_of(runs: Runs) -> Watch {
+    match runs {
+        Runs::Renderer => rendered(),
+        Runs::Browser => Watch::new(activity(Runs::Browser), Duration::from_secs(20)),
+    }
+}
+
+/// Two other sites' scripts, each at a new path, that bring the page nothing: they hold it while one
+/// of either is on its way, each host until it was struck (its paths are one place, owner,
+/// 2026-12-08), on a renderer as on a browser.
+#[tokio::test(start_paused = true)]
+async fn another_sites_scripts_that_bring_nothing_stop_holding_the_page() {
+    for runs in [Runs::Renderer, Runs::Browser] {
+        let started = Instant::now();
+        let page = Draws {
+            changes: vec![(started, 10)],
+            work: Duration::ZERO,
+        };
+        let mut requests = bursts(
+            RequestKind::Script,
+            &scripts_at("tags.other.example"),
+            0,
+            4_800,
+        );
+        requests.extend(bursts(
+            RequestKind::Script,
+            &scripts_at("ads.another.example"),
+            225,
+            4_800,
+        ));
+        assert_eq!(requests.iter().map(|r| r.3).max(), Some(5_028));
+        let (mut events, _page) = told_of(&requests, started);
+        let mut watch = watch_of(runs);
+        let rules = rules();
+        let until = started + Duration::from_secs(60);
+        while watch.wait(&page, &mut events, &rules, REST, until).await != Moment::Rest {}
+        // The tags' third burst ends at 1,203 ms, the ads' at 1,428 ms: each its third strike.
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(1_528),
+            "{runs:?}: {:?}",
+            watch.times(started).ready_held_by
+        );
+        assert_eq!(watch.measurements(Instant::now()).requests_open, 0);
+    }
+}
+
+/// A host whose script brings content after two strikes is forgiven: its next burst holds the page
+/// past the other host's third strike.
+#[tokio::test(start_paused = true)]
+async fn another_sites_host_that_brings_content_later_is_forgiven() {
+    let started = Instant::now();
+    let ms = move |n: u64| started + Duration::from_millis(n);
+    // The comments' third burst (its last end 1,203 ms) draws them, read once the work of its reply
+    // ran.
+    let page = Draws {
+        changes: vec![(ms(0), 10), (ms(1_213), 5)],
+        work: Duration::from_millis(30),
+    };
+    let mut requests = bursts(
+        RequestKind::Script,
+        &scripts_at("comments.other.example"),
+        0,
+        4_800,
+    );
+    requests.extend(bursts(
+        RequestKind::Script,
+        &scripts_at("ads.another.example"),
+        225,
+        4_800,
+    ));
+    let (mut events, _page) = told_of(&requests, started);
+    let mut watch = rendered();
+    let rules = rules();
+    let until = started + Duration::from_secs(60);
+    while watch.wait(&page, &mut events, &rules, REST, until).await != Moment::Rest {}
+    // The ads are struck at 1,428 ms (where the page rests with the comments struck too); the
+    // comments' fourth burst holds it until 1,653 ms, and nothing is on its way until their fifth.
+    assert_eq!(started.elapsed(), Duration::from_millis(1_753));
+    assert_eq!(watch.measurements(Instant::now()).requests_open, 0);
+}
+
+/// Trackers on other sites that ask a new random path each time (reuters'
+/// `seal.grandband.biz/session/<token>/…`) are each one place: struck at its third burst that
+/// brought nothing, each holds a browser's page no more.
+#[tokio::test(start_paused = true)]
+async fn trackers_asking_a_new_random_path_each_time_stop_holding_the_page() {
+    let started = Instant::now();
+    let page = Draws {
+        changes: vec![(started, 10)],
+        work: Duration::ZERO,
+    };
+    let seal = |n: usize| {
+        let token = format!(
+            "{:08x}",
+            (n as u64).wrapping_mul(2_654_435_761) % 0xffff_ffff
+        );
+        format!("https://seal.grandband.example/session/{token}/{token}9Q/{n}/a.example/{token}x/e")
+    };
+    let pixel = |n: usize| format!("https://px.tracker.example/v4/{:x}/p", n * 7_919);
+    let mut requests = bursts(RequestKind::Data, &seal, 0, 4_800);
+    requests.extend(bursts(RequestKind::Data, &pixel, 225, 4_800));
+    let (mut events, _page) = told_of(&requests, started);
+    let mut watch = watch_of(Runs::Browser);
+    let rules = rules();
+    let until = started + Duration::from_secs(60);
+    while watch.wait(&page, &mut events, &rules, REST, until).await != Moment::Rest {}
+    // The seal's third burst ends at 1,203 ms, the pixel's at 1,428 ms: each its third strike.
+    assert_eq!(started.elapsed(), Duration::from_millis(1_528));
+    assert_eq!(watch.measurements(Instant::now()).requests_open, 0);
+}
+
 /// The actions module reads `Probed` as the page evaluates.
 #[async_trait]
 impl crate::actions::Page for Probed {
-    async fn click(&self, _: &str) -> Result<(), crate::actions::PageError> {
-        unreachable!("click")
+    fn pointer(&self) -> Option<(f64, f64)> {
+        None
     }
     async fn type_text(&self, _: &str) -> Result<(), crate::actions::PageError> {
         unreachable!("type_text")
@@ -1431,7 +1672,7 @@ async fn an_actions_target_is_waited_for_while_the_page_is_active_as_read_anew()
         kind: RequestKind::Data,
         headers: HeaderMap::new(),
         document: None,
-        named: false,
+        listing: crate::judge::Listing::Clear,
     })
     .unwrap();
     gives(4);
@@ -1484,4 +1725,193 @@ async fn an_actions_target_is_waited_for_while_the_page_is_active_as_read_anew()
             .await,
         Moment::Committed { error_page: false }
     );
+}
+
+#[test]
+fn the_probe_is_called_with_its_parameters_and_whose_page_it_is() {
+    let params = crate::judge::Probe {
+        params: serde_json::from_str(
+            r#"{"shown_counted":7,"loader_text_max":5,"rewrites_animated":3,
+                "loaders":{"named":"spinner","controls":"button"}}"#,
+        )
+        .unwrap(),
+        frame: "header".into(),
+        declared_loaders: "[aria-busy=true]".into(),
+    };
+    let script = probe_script(&params, Runs::Browser, true);
+    assert!(script.starts_with("// The engines' probe"), "{script}");
+    assert!(script.contains("((P, RENDERED, WRITTEN, UNSCOPED) => {"));
+    // It counts an image by every attribute the Markdown reads its address from: the Markdown's
+    // own lists, its sources before its srcsets.
+    let images: Vec<&str> = doc_markdown::address::IMAGE_SOURCES
+        .into_iter()
+        .chain(doc_markdown::address::IMAGE_SOURCE_SETS)
+        .collect();
+    assert_eq!(images.first(), Some(&"src"));
+    assert!(images.contains(&"data-src") && images.contains(&"srcset"));
+    let written = serde_json::json!({ "image_addresses": images });
+    assert!(
+        script.ends_with(&format!(
+            r#"}})({{"shown_counted":7,"loader_text_max":5,"rewrites_animated":3,"loaders":{{"named":"spinner","controls":"button"}},"frame":"header","declared_loaders":"[aria-busy=true]"}}, false, {written}, false);
+"#
+        )),
+        "{script}"
+    );
+    assert!(
+        probe_script(&params, Runs::Renderer, true)
+            .ends_with(&format!("\"}}, true, {written}, false);\n"))
+    );
+    assert!(
+        probe_script(&params, Runs::Renderer, false)
+            .ends_with(&format!("\"}}, true, {written}, true);\n"))
+    );
+}
+
+const CHANGES: Want = Want {
+    rest: false,
+    changes: true,
+};
+
+fn vendors_sensor() -> PageEvent {
+    PageEvent::RequestSent {
+        id: "sensor".into(),
+        url: "https://a.example/sensor".into(),
+        kind: RequestKind::Data,
+        headers: HeaderMap::new(),
+        document: None,
+        listing: crate::judge::Listing::AntiBot,
+    }
+}
+
+fn a_check() -> Judgement {
+    crate::judge::judges::judgement(
+        nr_shared::model::Means::Challenged,
+        Some("passes-by-itself"),
+        None,
+    )
+}
+
+/// A check the page shows is given the judge's time for it from when it was first found, on the
+/// documents the page goes to while each shows it, and more while its vendor's requests are on
+/// their way; a page judged showing none has its document's time again.
+#[tokio::test(start_paused = true)]
+async fn a_check_is_given_its_time_from_when_it_was_found_and_more_while_its_vendor_works() {
+    let page = page(Vec::new());
+    let (tell, mut events) = events();
+    let mut watch = Watch::new(activity(Runs::Browser), Duration::from_secs(20));
+    let rules = rules();
+    let found = Instant::now();
+    let later = found + Duration::from_secs(60);
+    tell.send(committed()).unwrap();
+    let moment = watch.wait(&page, &mut events, &rules, CHANGES, later).await;
+    assert_eq!(moment, Moment::Committed { error_page: false });
+    watch.judged(429, Some(&a_check()), rules.ready());
+    assert_eq!(watch.time_up_at(), found + Duration::from_secs(8));
+    // Its vendor's sensor on its way: up to 8 s more, until it ends.
+    tell.send(vendors_sensor()).unwrap();
+    let ten = found + Duration::from_secs(10);
+    let moment = watch.wait(&page, &mut events, &rules, CHANGES, ten).await;
+    assert_eq!(moment, Moment::Until, "the vendor works past 8 s");
+    tell.send(PageEvent::RequestEnded {
+        id: "sensor".into(),
+        ended: Ended::answered(201),
+    })
+    .unwrap();
+    let moment = watch.wait(&page, &mut events, &rules, CHANGES, later).await;
+    assert_eq!(moment, Moment::TimeUp, "its request ended");
+    assert_eq!(found.elapsed(), Duration::from_secs(10));
+    // The document the page goes to, found showing the check again, has the time left from when
+    // it was first found: none.
+    tell.send(PageEvent::NavigationStarted).unwrap();
+    tell.send(committed()).unwrap();
+    let moment = watch.wait(&page, &mut events, &rules, CHANGES, later).await;
+    assert_eq!(moment, Moment::Committed { error_page: false });
+    let committed_at = Instant::now();
+    let its_own = committed_at + Duration::from_secs(20);
+    assert_eq!(watch.time_up_at(), its_own, "not judged yet");
+    watch.judged(429, Some(&a_check()), rules.ready());
+    assert_eq!(watch.time_up_at(), found + Duration::from_secs(8));
+    // Found showing none, it has its document's time.
+    watch.judged(200, None, rules.ready());
+    assert_eq!(watch.time_up_at(), its_own);
+}
+
+/// The base seed gives a check whose vendor keeps working past its first 8 s 8 s more, no longer.
+#[tokio::test(start_paused = true)]
+async fn a_check_whose_vendor_keeps_working_is_given_8_s_more_at_most() {
+    let page = page(Vec::new());
+    let (tell, mut events) = events();
+    let mut watch = Watch::new(activity(Runs::Browser), Duration::from_secs(20));
+    let rules = rules();
+    let found = Instant::now();
+    let later = found + Duration::from_secs(60);
+    tell.send(committed()).unwrap();
+    tell.send(vendors_sensor()).unwrap();
+    let moment = watch.wait(&page, &mut events, &rules, CHANGES, later).await;
+    assert_eq!(moment, Moment::Committed { error_page: false });
+    watch.judged(429, Some(&a_check()), rules.ready());
+    let moment = watch.wait(&page, &mut events, &rules, CHANGES, later).await;
+    assert_eq!(moment, Moment::TimeUp);
+    assert_eq!(found.elapsed(), Duration::from_secs(16));
+}
+
+/// A renderer's page whose DOM changes every 50 ms for 20 s, each change up to `content_until`
+/// bringing a piece of content (the first always), none after: a player animating once its
+/// content came. Each reading at its next idle moment comes 60 ms after it is asked, so every
+/// reading finds a change.
+fn animates(content_until: Duration) -> Draws {
+    let start = Instant::now();
+    Draws {
+        changes: (0..=400u32)
+            .map(|k| {
+                let after = Duration::from_millis(50) * k;
+                (start + after, u64::from(k == 0 || after <= content_until))
+            })
+            .collect(),
+        work: Duration::from_millis(60),
+    }
+}
+
+/// Watch a renderer's page drawn by `page` from its parse until it is at rest or its time is up.
+async fn watch_drawn(page: &Draws) -> (Moment, Watch) {
+    let (tell, mut events) = events();
+    let mut watch = rendered();
+    let rules = rules();
+    tell.send(committed()).unwrap();
+    tell.send(PageEvent::DomContentLoaded).unwrap();
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut last = Moment::Gone;
+    while !matches!(last, Moment::Rest | Moment::TimeUp) {
+        last = watch.wait(page, &mut events, &rules, REST, until).await;
+    }
+    (last, watch)
+}
+
+/// A renderer's DOM that changes with no new content `no_content_strikes` readings running is
+/// animation: it holds its page no more (owner, 2026-12-08: a video site's player, and tesla's page
+/// held to its bound).
+#[tokio::test(start_paused = true)]
+async fn a_renderers_dom_that_only_animates_holds_its_page_no_more() {
+    let started = Instant::now();
+    let (last, watch) = watch_drawn(&animates(Duration::ZERO)).await;
+    assert_eq!(last, Moment::Rest, "not held to its bound");
+    // Read at 60, 120 and 180 ms, each finding it changed with nothing new.
+    assert_eq!(started.elapsed(), Duration::from_millis(180));
+    assert_eq!(
+        watch.times(started).ready_held_by.as_deref(),
+        Some("live-dom-growing")
+    );
+    let m = watch.measurements(Instant::now());
+    assert_eq!(m.reading.map(|r| r.dom_growing), Some(Some(false)));
+}
+
+/// A DOM change that brings new content is growth: it holds the page, and the DOM's strikes count
+/// anew from the first change that brings none.
+#[tokio::test(start_paused = true)]
+async fn a_renderers_dom_that_grows_holds_its_page_until_it_only_animates() {
+    let started = Instant::now();
+    let (last, _) = watch_drawn(&animates(Duration::from_secs(1))).await;
+    assert_eq!(last, Moment::Rest);
+    // Its last content came at 1 s, read at 1.02 s; then three readings with nothing new.
+    assert_eq!(started.elapsed(), Duration::from_millis(1_200));
 }

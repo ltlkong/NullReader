@@ -1,6 +1,12 @@
-//! What follows a step's end: one table of failure reasons, one row each ([`row`]).
+//! What follows a step's end: one table of failure reasons, one row each ([`row`]), whether the
+//! session it carried dies ([`session_dies`]), whether the site token it went out with is dropped
+//! ([`site_token_drop`]), and the HTTP status of a task that fails, by its row's blame and its end
+//! ([`status`]).
 
-use crate::model::{Failure, FailureReason, Refusal, StepRecord, TaskEnd};
+use crate::model::{
+    Blame, CheckId, Failure, FailureReason, GroupKey, Refusal, StepRecord, TaskEnd, WaitedOn,
+};
+use crate::proxy_pool::{ExitAddress, TokenDrop};
 
 /// What the task leaves out after a reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,27 +17,43 @@ pub enum LeavesOut {
     Kind,
     /// The warm state of its kind through its exit, which is gone.
     WarmRoute,
+    /// The cached route, whose stored page is gone.
+    CachedRoute,
 }
 
-/// What a reason marks on the step's exit ([`crate::proxy_pool::StepMark`], left by the step's
-/// report), beside a refusal of its address ([`Row::refused`]).
+/// What a step's end marks on its exit ([`crate::proxy_pool::StepMark`], left by the step's report;
+/// [`exit_mark`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
-    /// Slowed on the site.
+    /// Slowed on the site. Never on a rotating seed, whose site token is dropped instead
+    /// ([`Row::drops_site_token`]).
     Slowed,
     /// Down everywhere.
     Down,
     /// Its group left out on the site.
     LeftOut,
+    /// Refused on the site, by its address: the site denied the address through it (the judge's
+    /// address denied, `exit_refused`). Never on a rotating seed, whose site token is dropped
+    /// instead ([`Row::drops_site_token`]). A visitor the site refused is its kind's and marks
+    /// nothing (owner, 2026-12-08).
+    Refused,
+    /// Held up, on every site (2026-12-07: logic fix: some seeds' proxies hung up to 10 s on
+    /// `CONNECT`, on most sites, and no step's end said so; the round 2 plan said on the site). On
+    /// a row, only when the step waited on its exit (`WaitedOn::Exit`): its time ran out while its
+    /// proxy had not opened the way to the site, or the proxy gave the tunnel up with its own
+    /// server error. And a step that went late standing at its exit (`StepRecord::late`) marks it
+    /// so, unless its row marks another ([`exit_mark`]).
+    HeldUp,
 }
 
 /// What the learned rows count of a step that failed for a reason ([`crate::learning`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Learns {
-    /// Nothing at all, not even its exit's time to its document: the site said nothing of the
+    /// Nothing at all, not even its kind's time to its document: the site said nothing of the
     /// visitor.
     Nothing,
-    /// Its exit's time to its document alone: nothing of the visitor.
+    /// Its kind's time to its document alone (owner, 2026-12-08: no exit's time is learned):
+    /// nothing of the visitor.
     Document,
     /// The site turned the step away.
     TurnedAway,
@@ -62,13 +84,17 @@ pub enum Ends {
     Task(TaskEnd),
     /// Once this many of its steps ended so.
     After(Limit),
-    /// When the site's errors are its own reply ([`own_answer`]).
+    /// When the site's errors are its own reply: the same status through enough exit groups
+    /// ([`own_answer`]).
     OwnAnswer,
 }
 
 /// A row of the table: everything that follows a reason.
 #[derive(Debug, Clone)]
 pub struct Row {
+    /// Whom a failure for the reason is held against ([`FailureReason::blame`], the API's
+    /// `blame`).
+    pub blame: Blame,
     /// The task's next route goes through another exit first, its kind as likely as before.
     pub changes_exit: bool,
     /// The step ended for its address, so another route replaces it at once while the task's others
@@ -78,22 +104,76 @@ pub struct Row {
     pub leaves_out: LeavesOut,
     /// What the site did with the visitor, when it refused it.
     pub refused: Option<Refusal>,
-    /// What is marked on the step's exit, if anything (a refusal of its address marks it refused on
-    /// the site: [`Row::refused`]).
+    /// What is marked on the step's exit, if anything ([`exit_mark`]).
     pub marks: Option<Mark>,
     /// The session the step carried dies.
     pub kills_session: bool,
+    /// The site token of the rotating seed the step went out through is dropped: the end changes
+    /// the address the seed shows the site (routes.md, **A site's token on a rotating seed**).
+    pub drops_site_token: bool,
     /// What the learned rows count.
     pub learns: Learns,
     /// Whether the task ends.
     pub ends: Ends,
-    /// The HTTP status of a task that fails so.
-    pub status: u16,
+}
+
+/// What the end of a step that failed with `failure` marks on its exit, by where it stood when it
+/// went late (`late`; none: it never did):
+///
+/// - its row's mark, held up only when it waited on its exit ([`Mark::HeldUp`]);
+/// - else the exit held up when the step went late standing at it (`WaitedOn::Exit`): a step
+///   cancelled there before it went late marks nothing.
+///
+/// A step that won marks none of these.
+pub fn exit_mark(failure: &Failure, late: Option<&WaitedOn>) -> Option<Mark> {
+    let row = of(failure);
+    let exit = Some(&WaitedOn::Exit);
+    match row.marks {
+        Some(Mark::HeldUp) if failure.waited_on.as_deref() == exit => Some(Mark::HeldUp),
+        Some(Mark::HeldUp) | None => (late == exit).then_some(Mark::HeldUp),
+        Some(mark) => Some(mark),
+    }
 }
 
 /// The row of `failure`'s reason.
 pub fn of(failure: &Failure) -> Row {
     row(failure.reason)
+}
+
+/// Whether the session a step carried dies with the step's end, which failed with `failure` (none:
+/// it won), its page having met `passed_check` before it opened ([`StepRecord::passed_check`]):
+/// when the failure's row kills it ([`Row::kills_session`]), or when its page met a check first,
+/// whatever the step ended with (owner, 2026-12-08): the session was earned past the site's
+/// checks, so one that meets a check again was refused at its age, though the step got past it.
+///
+/// Every reader of a session's end reads it here: the session pool, which drops the session in the
+/// write that records the step's end; the planner, which lends it to none of the task's next
+/// routes; the scraper's loaded bundles; the earning service.
+pub fn session_dies(failure: Option<&Failure>, passed_check: Option<&CheckId>) -> bool {
+    failure.is_some_and(|failure| of(failure).kills_session) || passed_check.is_some()
+}
+
+/// The site's token to drop after step `o`'s end: the one it went out with
+/// ([`StepRecord::site_token`]) through a rotating seed, when its failure's row drops it
+/// ([`Row::drops_site_token`]). Only that token leaves the site's tokens: the site's others stay.
+///
+/// Every writer of a step's end reads it here: task management, in the write that records a user
+/// step's end beyond its task and in a background step's report.
+pub fn site_token_drop(o: &StepRecord) -> Option<TokenDrop> {
+    let (seed, token) = (o.proxy_id.as_ref()?, o.site_token.as_ref()?);
+    o.failure
+        .as_ref()
+        .is_some_and(|f| of(f).drops_site_token)
+        .then(|| TokenDrop {
+            origin: o.site.origin.clone(),
+            address: ExitAddress::through(seed, token),
+        })
+}
+
+/// The HTTP status of a task that failed: one rule over its cause's row's blame and its end
+/// ([`TaskEnd::status`], which the clients read too).
+pub fn status(ended: &TaskEnd, cause: &Failure) -> u16 {
+    ended.status(of(cause).blame)
 }
 
 /// Whether `o` failed with its page not whole: its reason's row counts it so, whatever its writer
@@ -118,23 +198,26 @@ const LOST_TWICE: Limit = Limit {
 pub fn row(reason: FailureReason) -> Row {
     use FailureReason as R;
     let base = Row {
+        blame: reason.blame(),
         changes_exit: false,
         at_its_address: false,
         leaves_out: LeavesOut::Nothing,
         refused: None,
         marks: None,
         kills_session: false,
+        drops_site_token: false,
         learns: Learns::Document,
         ends: Ends::Never,
-        status: 500,
     };
-    // A refusal of the visitor also spoils the session it carried.
+    // A refusal of the visitor also spoils the session it carried. It is its kind's: it marks
+    // nothing on the exit it went out through (owner, 2026-12-08). A rotating seed shows the site
+    // another address next.
     let refused = Row {
         at_its_address: true,
         refused: Some(Refusal::Visitor),
         kills_session: true,
+        drops_site_token: true,
         learns: Learns::TurnedAway,
-        status: 502,
         ..base.clone()
     };
     // The site's error for this visit.
@@ -142,7 +225,6 @@ pub fn row(reason: FailureReason) -> Row {
         changes_exit: true,
         at_its_address: true,
         ends: Ends::OwnAnswer,
-        status: 502,
         ..base.clone()
     };
     // No answer through the exit, or a fault on the way: the next route goes through another exit.
@@ -150,52 +232,54 @@ pub fn row(reason: FailureReason) -> Row {
         changes_exit: true,
         ..base.clone()
     };
+    // No answer through the exit, its proxy holding the way to the site up when it waited on it.
+    let held_up = Row {
+        marks: Some(Mark::HeldUp),
+        ..no_answer.clone()
+    };
     // The request's own end: nothing else is tried.
     let users = Row {
         ends: Ends::Task(TaskEnd::Request),
-        status: 422,
         ..base.clone()
     };
     // The exit's proxy failed: another route in its place at once, the exit marked.
     let proxy = |mark| Row {
         at_its_address: true,
         marks: Some(mark),
-        status: 502,
         ..base.clone()
     };
     match reason {
         R::Blocked | R::Captcha => refused,
-        // The address refused, not the visitor: the same kind through another exit.
+        // The address refused, not the visitor: the same kind through another exit, the exit marked
+        // refused on the site.
         R::ExitRefused => Row {
             changes_exit: true,
             refused: Some(Refusal::Address),
+            marks: Some(Mark::Refused),
             ..refused
         },
         R::RateLimited => Row {
             at_its_address: true,
             marks: Some(Mark::Slowed),
+            drops_site_token: true,
             learns: Learns::TurnedAway,
-            status: 502,
             ..base.clone()
         },
         R::SessionExpired => Row {
             at_its_address: true,
             kills_session: true,
             learns: Learns::TurnedAway,
-            status: 502,
             ..base.clone()
         },
         R::SessionUnusable => Row {
             at_its_address: true,
             kills_session: true,
             learns: Learns::Nothing,
-            status: 502,
             ..base.clone()
         },
         R::NotWhole => Row {
             leaves_out: LeavesOut::Kind,
             learns: Learns::NotWhole,
-            status: 502,
             ..base.clone()
         },
         R::RenderFailed => Row {
@@ -217,23 +301,16 @@ pub fn row(reason: FailureReason) -> Row {
         | R::Disallowed => users,
         R::ExitDns => Row {
             at_its_address: true,
-            status: 502,
-            ..no_answer
-        },
-        R::Connect | R::Tls | R::SiteActionMisfit | R::PageMoved | R::Unsolved => Row {
-            status: 502,
             ..no_answer
         },
         R::ProxyUnavailable => proxy(Mark::Down),
         R::ProxyConnect => proxy(Mark::LeftOut),
         R::Timeout => Row {
             learns: Learns::Stopped,
-            status: 504,
-            ..no_answer
+            ..held_up.clone()
         },
         R::NotTaken => Row {
             learns: Learns::Nothing,
-            status: 504,
             ..base.clone()
         },
         R::UsageLimit => Row {
@@ -250,16 +327,32 @@ pub fn row(reason: FailureReason) -> Row {
             learns: Learns::Nothing,
             ..base.clone()
         },
+        R::NoStoredPage => Row {
+            at_its_address: true,
+            leaves_out: LeavesOut::CachedRoute,
+            learns: Learns::Nothing,
+            ..base.clone()
+        },
         // Never a task's end: a broken invariant.
         R::Canceled => Row {
             learns: Learns::Stopped,
             ..base.clone()
         },
-        R::Storage | R::Unavailable => Row {
-            status: 503,
-            ..no_answer
+        // The site not reached through the exit: a route starts in its place at once (owner,
+        // 2026-12-08).
+        R::Connect => Row {
+            at_its_address: true,
+            ..held_up
         },
-        R::Parser | R::Engine | R::Internal => no_answer,
+        R::Tls
+        | R::SiteActionMisfit
+        | R::PageMoved
+        | R::Unsolved
+        | R::Storage
+        | R::Unavailable
+        | R::Parser
+        | R::Engine
+        | R::Internal => no_answer,
         R::Lost => Row {
             ends: Ends::After(LOST_TWICE),
             ..base.clone()
@@ -267,31 +360,38 @@ pub fn row(reason: FailureReason) -> Row {
     }
 }
 
-/// How many exits in all must have given the same server error before it is the site's own reply.
-const SAME_SERVER_ERROR_EXITS: usize = 3;
+/// How many exit groups in all must have given the same status before it is the site's own reply.
+/// Groups, not exits (2026-12-08: logic fix): the seeds of one group are no independent witnesses
+/// of the site. news.ycombinator.com answered `503` through three ISP seeds of one provider and
+/// group in turn, the addresses it rate-limits, and the task failed in 1.9 s with 28 s left and
+/// other groups unused; the page had come whole through one of those seeds before.
+const SAME_REPLY_GROUPS: usize = 3;
 
-/// Why a task's site errors count as the site's own reply, after which nothing else is tried.
-pub fn own_answer(replies: &[(u16, Option<&str>)], serving_exits: usize) -> Option<String> {
+/// Why a task's site errors count as the site's own reply, after which nothing else is tried: the
+/// same status through [`SAME_REPLY_GROUPS`] exit groups, or through every one of the
+/// `serving_groups` that serve the site when they are fewer, whatever the status (2026-12-08:
+/// logic fix: a server error alone was; github.com answers `406` to `/sitemap.xml` through every
+/// exit, and a map's sitemap file went through 26 exits in 4 countries until its deadline, 30 s,
+/// holding the map). Each reply names its status and the group it came through
+/// ([`GroupKey::of`]: a seed of no group is a group of its own; none: out directly).
+pub fn own_answer(replies: &[(u16, Option<&GroupKey>)], serving_groups: usize) -> Option<String> {
     let (status, _) = *replies.last()?;
-    if !(500..=599).contains(&status) {
-        return None;
-    }
-    let mut exits: Vec<Option<&str>> = replies
+    let mut groups: Vec<Option<&GroupKey>> = replies
         .iter()
         .filter(|(s, _)| *s == status)
-        .map(|(_, exit)| *exit)
+        .map(|(_, group)| *group)
         .collect();
-    exits.sort_unstable();
-    exits.dedup();
-    if serving_exits <= 1 {
+    groups.sort_unstable();
+    groups.dedup();
+    if serving_groups <= 1 {
         return Some(format!(
-            "the site's own reply: status {status}, and only one exit serves the site"
+            "the site's own reply: status {status}, and only one exit group serves the site"
         ));
     }
-    (exits.len() >= SAME_SERVER_ERROR_EXITS.min(serving_exits)).then(|| {
+    (groups.len() >= SAME_REPLY_GROUPS.min(serving_groups)).then(|| {
         format!(
-            "the site's own reply: status {status} through {} exits",
-            exits.len()
+            "the site's own reply: status {status} through {} exit groups",
+            groups.len()
         )
     })
 }

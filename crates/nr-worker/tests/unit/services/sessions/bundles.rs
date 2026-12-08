@@ -1,5 +1,4 @@
-use nr_shared::storage_key;
-use uuid::Uuid;
+use nr_shared::storage;
 
 use super::*;
 use crate::services::storage::memory::{artifact, fixture, holds};
@@ -8,9 +7,9 @@ use crate::services::storage::memory::{artifact, fixture, holds};
 async fn expired_bundles_are_deleted_from_their_stores_and_nothing_else() {
     let fx = fixture(&["l1", "l2"], false);
     let now = 1_796_126_400_000;
-    let expired = [storage_key::session(now), storage_key::session(now)];
-    let live = storage_key::session(now);
-    let task_artifact = artifact(Uuid::now_v7(), 1);
+    let expired = [storage::key::session(now), storage::key::session(now)];
+    let live = storage::key::session(now);
+    let task_artifact = artifact(nr_shared::time::Clock::Wall.new_id(), 1);
     let mut all = Vec::new();
     for key in expired.iter().chain([&live, &task_artifact]) {
         let store = fx.put(key, "x").await;

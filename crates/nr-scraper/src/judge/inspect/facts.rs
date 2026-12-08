@@ -90,8 +90,8 @@ pub(crate) struct Facts {
     listed: Cell<Option<Listed>>,
     /// The texts and lists window is still open.
     pub window: bool,
-    /// The tokenizer is done: the document ended, the cap was reached or the markup could not be
-    /// read further.
+    /// The tokenizer is done: the document ended, its markup reached the inspection's bound or the
+    /// markup could not be read further.
     pub ended: bool,
 
     pub shown_text: u64,
@@ -150,6 +150,8 @@ pub(crate) struct Facts {
     pub in_head: bool,
     /// Bytes of scripts, of style sheets and of long tags read while the window is open.
     pub raw_bytes: usize,
+    /// Bytes of scripts, of style sheets and of long tags read in the whole document.
+    pub all_raw_bytes: usize,
     node: String,
     /// The shown text node being read has shown a character, and the white space met since its last
     /// one.
@@ -559,9 +561,10 @@ impl Facts {
         push_item(&mut self.headings, bounds::HEADINGS, text);
     }
 
-    /// Bytes of a script, of a style sheet or of a tag beyond its start: the window does not count
-    /// them.
+    /// Bytes of a script, of a style sheet or of a tag beyond its start: neither the window nor the
+    /// inspection's bound counts them.
     pub(crate) fn raw(&mut self, bytes: usize) {
+        self.all_raw_bytes += bytes;
         if self.window {
             self.raw_bytes += bytes;
         }

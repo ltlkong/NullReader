@@ -1,5 +1,5 @@
 use super::*;
-use crate::bus::Heard;
+use crate::stores::Heard;
 
 const POOL: &str = "smoke-test";
 
@@ -54,7 +54,7 @@ async fn setting_an_item_is_announced_from_the_same_script_and_a_claim_holds() {
     clean(&kv).await;
     let shutdown = CancellationToken::new();
     let pool = ValkeyPoolStore::new(kv.clone());
-    let (hear, mut heard) = crate::bus::changes();
+    let (hear, mut heard) = crate::stores::changes();
     pool.follow(POOL, shutdown.clone(), hear);
 
     assert_eq!(heard.recv().await, Some(Heard::Subscribed));

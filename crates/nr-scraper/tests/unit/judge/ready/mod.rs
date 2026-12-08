@@ -8,6 +8,8 @@ fn ready() -> ReadyRules {
         after_work_ms: 100,
         content_characters: 100,
         most_ms: 20_000,
+        check_ms: 8_000,
+        check_more_ms: 8_000,
     }
 }
 
@@ -80,12 +82,11 @@ fn the_first_reason_holding_is_told_with_when_time_alone_changes_it() {
     let got = r.of(&m);
     assert_eq!(got.loading, Some(Loading::RequestsOpen));
     assert_eq!(got.next_change, Some(Duration::from_millis(1_500)));
-    // A request open 2 s counts no more; a script of the page's own site counts until it comes.
+    // A request open 2 s counts no more.
     m.newest_request_ms = Some(2_000);
     assert_eq!(r.of(&m).loading, None);
-    m.own_scripts_open = 1;
-    assert_eq!(r.of(&m).loading, Some(Loading::RequestsOpen));
     // The document first.
+    m.newest_request_ms = Some(500);
     m.document_loaded = false;
     assert_eq!(r.of(&m).loading, Some(Loading::DocumentLoading));
 }
@@ -122,6 +123,95 @@ fn a_page_is_busy_just_after_an_end_of_its_activity() {
         ..read(|r| r.content_characters = 20)
     };
     assert_eq!(r.of(&blank).loading, Some(Loading::Blank));
+}
+
+/// A script of the page's own site holds it as any request of its activity, no longer: one whose
+/// host's tunnel hangs (ft.com's `consent-notice.ft.com/cmp.js`, 10 s) holds it only while younger
+/// than the time a request is given.
+#[tokio::test(start_paused = true)]
+async fn an_own_sites_script_holds_the_page_only_while_young() {
+    let r = ready();
+    let set = crate::judge::judges::compiled(&[crate::judge::judges::base_dir()]);
+    let mut a = Activity::new(set.activity(), set.intercept.own_sites(), Runs::Browser, false);
+    a.document("https://www.example.com/article");
+    let sent = tokio::time::Instant::now();
+    let script = Sent {
+        url: "https://consent.example.com/cmp.js",
+        kind: crate::judge::RequestKind::Script,
+        document: None,
+        listing: crate::judge::Listing::Clear,
+    };
+    a.sent("1".into(), script, sent);
+    // `at_rest`'s document came in 300 ms: a request is given 2 s.
+    let measured = |ms: u64| {
+        let c = a.counted(sent + Duration::from_millis(ms));
+        Measurements {
+            requests_open: c.requests_open,
+            newest_request_ms: c.newest_request_ms,
+            ..at_rest()
+        }
+    };
+    assert_eq!(r.of(&measured(1_000)).loading, Some(Loading::RequestsOpen));
+    let old = measured(10_000);
+    assert_eq!(old.requests_open, 1, "still on its way");
+    assert_eq!(r.of(&old).loading, None);
+}
+
+/// bloomberg's shape (owner, 2026-12-08): a page showing loaders whose only own data on its way is
+/// a stream that never ends. Until its first bytes the stream holds the page as its own data on its
+/// way (by its requests, its loaders shown, or brought back in view); from its first event it holds
+/// it no more, however long it stays open.
+#[tokio::test(start_paused = true)]
+async fn a_stream_holds_a_page_its_loaders_show_until_its_first_event() {
+    let r = ready();
+    let set = crate::judge::judges::compiled(&[crate::judge::judges::base_dir()]);
+    let mut a = Activity::new(
+        set.activity(),
+        set.intercept.own_sites(),
+        Runs::Browser,
+        false,
+    );
+    a.document("https://www.example.com/");
+    let sent = tokio::time::Instant::now();
+    let stream = Sent {
+        url: "https://www.example.com/artemis/oscillator/stream",
+        kind: crate::judge::RequestKind::Data,
+        document: None,
+        listing: crate::judge::Listing::Clear,
+    };
+    a.sent("1".into(), stream, sent);
+    let loading = |a: &Activity| {
+        let measured = |ms: u64, loaders: Loaders| {
+            let c = a.counted(sent + Duration::from_millis(ms));
+            Measurements {
+                requests_open: c.requests_open,
+                own_data_open: c.own_data_open,
+                newest_request_ms: c.newest_request_ms,
+                ..read(|r| r.loaders = loaders)
+            }
+        };
+        [
+            measured(500, Loaders::BroughtBack(0)),
+            measured(15_000, Loaders::Shown(6)),
+            measured(15_000, Loaders::BroughtBack(1)),
+        ]
+        .map(|m| r.of(&m).loading)
+    };
+    assert_eq!(
+        loading(&a),
+        [
+            Some(Loading::RequestsOpen),
+            Some(Loading::LoadersShown),
+            Some(Loading::LoadersInView),
+        ]
+    );
+    let mut reply = http::HeaderMap::new();
+    reply.insert(
+        http::header::CONTENT_TYPE,
+        "text/event-stream".parse().unwrap(),
+    );
+    assert!(a.began("1", Some(200), &reply, sent + Duration::from_millis(400)));
+    assert_eq!(loading(&a), [None, None, None]);
 }
 
 #[test]
@@ -304,4 +394,20 @@ fn a_reason_is_named_as_its_rule() {
     assert_eq!(Loading::RequestsOpen.rule(), "live-requests-open");
     assert_eq!(Loading::of_rule("live-blank"), Some(Loading::Blank));
     assert_eq!(Loading::of_rule("shell"), None);
+}
+
+/// A check is given `check_ms` from when it was found, and `check_more_ms` more while its vendor's
+/// requests are on their way.
+#[tokio::test(start_paused = true)]
+async fn a_check_is_given_its_time_and_more_while_its_vendor_works() {
+    let r = ready();
+    let found = Instant::now();
+    assert_eq!(
+        r.check_over_at(found, false),
+        found + Duration::from_secs(8)
+    );
+    assert_eq!(
+        r.check_over_at(found, true),
+        found + Duration::from_secs(16)
+    );
 }

@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::seed::{Applied, NamedSet, SeedKind, SeedSets, SetDir, upload};
+use crate::seed::{self, Applied, NamedSet, SeedKind, SeedSets, SetDir, upload};
 use crate::site::base_dir;
 use crate::valkey::{Kv, ValkeySeedStore, keys};
 
@@ -29,8 +29,8 @@ struct Told(Box<dyn Take>, mpsc::UnboundedSender<()>);
 
 #[async_trait]
 impl Take for Told {
-    fn kinds(&self) -> &[&'static str] {
-        self.0.kinds()
+    fn takes(&self, kind: &str) -> bool {
+        self.0.takes(kind)
     }
 
     async fn take(&mut self) {
@@ -80,7 +80,7 @@ async fn the_rules_are_loaded_held_and_replaced_by_an_upload() {
     let rules = r#"{"providers": {"p": {"urlPattern": ".*", "rules": ["ref"]}}}"#;
     let set = NamedSet {
         name: "base".into(),
-        docs: [(UrlCleanSeed::DOCUMENTS[0].to_string(), rules.to_string())].into(),
+        files: [(UrlCleanSeed::DOCUMENTS[0].to_string(), rules.to_string())].into(),
     };
     upload(&store, KIND, set).await.unwrap();
     assert_eq!(took.recv().await, Some(()), "the change, heard");

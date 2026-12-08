@@ -16,7 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::FutureExt;
 use nr_shared::cancel::{CancelRegistry, CancelSignal};
-use nr_shared::model::{Failure, FailureReason, ScrapeJob, StepId, StepRecord, TaskId};
+use nr_shared::model::{Failure, FailureReason, ScrapeJob, StepId, StepRecord, TaskId, WaitedOn};
 use nr_shared::pool::{self, Claim, Claimed, Handled, Picked, PickerConfig, PoolItem, PoolStore};
 use nr_shared::tasks::{PickedStep, StepStart};
 use nr_shared::time::Clock;
@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::draft::Draft;
 use super::{Report, Runner, StepRunner, StepWork};
+use crate::interfaces::Phase;
 use nr_testing::kinds::light_a;
 
 /// Behaves according to the job's URL path.
@@ -377,11 +378,35 @@ async fn a_background_step_is_stopped_as_a_users_step_is() {
     }
 }
 
-/// Notes its document `document_ms` after it began (none: never) and ends 5 s after it began.
-struct Documenting(Option<u64>);
+/// A step's work, by when after it began (ms): it asks a way through its exit and the way opens
+/// (`way`: asked, and opened or never; none: it asks none), its document comes (its reply's head,
+/// its page's commit) and is parsed (`document`: come, and parsed or never; none: never); it ends
+/// 5 s after it began.
+struct Timed {
+    way: Option<(u64, Option<u64>)>,
+    document: Option<(u64, Option<u64>)>,
+}
+
+/// A step that asks no way, whose document comes and is parsed `parsed_ms` after it began (none:
+/// never).
+fn documenting(parsed_ms: Option<u64>) -> Timed {
+    Timed {
+        way: None,
+        document: parsed_ms.map(|ms| (ms, Some(ms))),
+    }
+}
+
+/// A step that asks no way, whose document comes `came_ms` after it began and is parsed `parsed_ms`
+/// after it began (none: never).
+fn parsing(came_ms: u64, parsed_ms: Option<u64>) -> Timed {
+    Timed {
+        way: None,
+        document: Some((came_ms, parsed_ms)),
+    }
+}
 
 #[async_trait]
-impl StepWork for Documenting {
+impl StepWork for Timed {
     async fn run(
         &self,
         _: &ScrapeJob,
@@ -390,18 +415,36 @@ impl StepWork for Documenting {
         _: Instant,
     ) -> Result<(), Failure> {
         let began = Instant::now();
-        if let Some(ms) = self.0 {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            draft.notes.document_came();
+        let at = |ms| began + Duration::from_millis(ms);
+        draft.notes.enter(Phase::Fetching);
+        if let Some((asked_ms, opened_ms)) = self.way {
+            tokio::time::sleep_until(at(asked_ms)).await;
+            let opening = draft.notes.opening_way();
+            // Never opened: still being opened when the step ends.
+            tokio::time::sleep_until(at(opened_ms.unwrap_or(5_000))).await;
+            if opened_ms.is_some() {
+                opening.opened();
+            }
         }
-        tokio::time::sleep_until(began + Duration::from_secs(5)).await;
+        if let Some((came_ms, parsed_ms)) = self.document {
+            tokio::time::sleep_until(at(came_ms)).await;
+            draft.notes.document_came();
+            if let Some(ms) = parsed_ms {
+                tokio::time::sleep_until(at(ms)).await;
+                draft.notes.document_parsed();
+            }
+        }
+        tokio::time::sleep_until(at(5_000)).await;
         Ok(())
     }
 }
 
-/// When a step its plan makes late `after_ms` after it was taken (none: never), whose document
-/// comes `document_ms` after it began (none: never), was told late, and what it reported.
-async fn timed(after_ms: Option<u64>, document_ms: Option<u64>) -> (Vec<Duration>, StepRecord) {
+/// When a step was told late, and what it reported: its plan makes it late `document_ms` after it
+/// was taken and `exit_ms` after its way was asked (none: never by that bound), and it does `work`.
+async fn timed(
+    (document_ms, exit_ms): (Option<u64>, Option<u64>),
+    work: Timed,
+) -> (Vec<Duration>, StepRecord) {
     let clock = Clock::simulated(1_700_000_000_000);
     let recorder = Arc::new(Recorder::default());
     let by = Runner {
@@ -410,7 +453,7 @@ async fn timed(after_ms: Option<u64>, document_ms: Option<u64>) -> (Vec<Duration
     };
     let runner = StepRunner::new(
         by,
-        Arc::new(Documenting(document_ms)),
+        Arc::new(work),
         recorder.clone(),
         CancelRegistry::new(),
         clock,
@@ -418,8 +461,8 @@ async fn timed(after_ms: Option<u64>, document_ms: Option<u64>) -> (Vec<Duration
     let plan = serde_json::from_value(serde_json::json!({
         "site": {"origin": "https://a.example", "template": null},
         "steps": [{"id": 1, "kind": "light-a", "class": "light", "proxy": null, "route": {"state": "new"},
-                   "capture_session": false, "timeout_ms": 60_000, "late_after_ms": after_ms,
-                   "work": {"own": [], "conversions": []}}],
+                   "capture_session": false, "timeout_ms": 60_000, "late_after_ms": document_ms,
+                   "exit_late_after_ms": exit_ms, "work": {"own": [], "conversions": []}}],
     }))
     .unwrap();
     let picked = PickedStep {
@@ -447,22 +490,102 @@ async fn timed(after_ms: Option<u64>, document_ms: Option<u64>) -> (Vec<Duration
 
 #[tokio::test(start_paused = true)]
 async fn a_step_whose_document_has_not_come_in_its_time_is_told_late_once_and_runs_on() {
-    let (told, record) = timed(Some(2_000), None).await;
+    let (told, record) = timed((Some(2_000), None), documenting(None)).await;
     assert_eq!(told, [Duration::from_secs(2)]);
     assert_eq!(
         (record.failure, record.timings.total_ms),
         (None, 5_000),
         "it runs on to its end"
     );
-    let (told, _) = timed(Some(2_000), Some(3_000)).await;
+    let (told, _) = timed((Some(2_000), None), documenting(Some(3_000))).await;
     assert_eq!(told, [Duration::from_secs(2)], "a document after its time");
+}
+
+/// Owner, 2026-12-08: a step is late when its document has not come whole and been parsed in its
+/// time, though its reply's head came in it: a body that trickles in past its bound (tesla's, 10.6
+/// s after its headers), or a parse that never ends (etsy's, stalled on a style sheet the site
+/// never answered).
+#[tokio::test(start_paused = true)]
+async fn a_step_whose_document_came_but_is_not_parsed_in_its_time_is_late() {
+    let (told, record) = timed((Some(2_000), None), parsing(400, Some(3_000))).await;
+    assert_eq!(
+        told,
+        [Duration::from_secs(2)],
+        "its body whole after its time"
+    );
+    assert_eq!(record.late, Some(WaitedOn::Site));
+    assert_eq!(
+        record.timings.document_ms,
+        Some(3_000),
+        "its time to its document, from its scraper taking it to its document parsed"
+    );
+    let (told, record) = timed((Some(2_000), None), parsing(400, None)).await;
+    assert_eq!(told, [Duration::from_secs(2)], "a parse that never ends");
+    assert_eq!(record.timings.document_ms, None);
+    assert_eq!(
+        (record.failure, record.timings.total_ms),
+        (None, 5_000),
+        "it runs on to its end"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_step_whose_document_came_in_its_time_or_that_has_none_is_never_late() {
-    let (told, record) = timed(Some(2_000), Some(1_999)).await;
-    assert!(told.is_empty());
-    assert_eq!(record.failure, None);
-    let (told, _) = timed(None, None).await;
+    let (told, record) = timed((Some(2_000), None), parsing(400, Some(1_999))).await;
+    assert!(told.is_empty(), "parsed in its time");
+    assert_eq!((record.failure, record.late), (None, None));
+    assert_eq!(record.timings.document_ms, Some(1_999));
+    let (told, _) = timed((None, None), documenting(None)).await;
     assert!(told.is_empty(), "a step its plan gives no time");
+}
+
+/// Owner, 2026-12-08: a step whose way through its exit is not open three times its exit's usual
+/// time after it was asked is late, standing at its exit, before its document's bound.
+#[tokio::test(start_paused = true)]
+async fn a_step_whose_way_is_not_open_by_its_exits_bound_is_told_late_at_its_exit() {
+    let never_open = Timed {
+        way: Some((1_000, None)),
+        document: None,
+    };
+    let (told, record) = timed((Some(4_000), Some(600)), never_open).await;
+    assert_eq!(
+        told,
+        [Duration::from_millis(1_600)],
+        "counted from when its way was asked"
+    );
+    assert_eq!(record.late, Some(WaitedOn::Exit));
+    assert_eq!(
+        (record.failure, record.timings.total_ms),
+        (None, 5_000),
+        "it runs on to its end"
+    );
+    let open_after_its_bound = Timed {
+        way: Some((100, Some(1_000))),
+        document: Some((1_100, Some(1_100))),
+    };
+    let (told, record) = timed((Some(4_000), Some(600)), open_after_its_bound).await;
+    assert_eq!(told, [Duration::from_millis(700)]);
+    assert_eq!(record.late, Some(WaitedOn::Exit));
+}
+
+/// Once its way is open in time, a step is held to its document's bound as before (owner,
+/// 2026-12-08); a step that asks no way (on connections kept open, or directly) never meets its
+/// exit's.
+#[tokio::test(start_paused = true)]
+async fn a_step_whose_way_opened_in_its_time_is_held_to_its_documents_bound() {
+    let opened = Timed {
+        way: Some((100, Some(500))),
+        document: None,
+    };
+    let (told, record) = timed((Some(2_000), Some(600)), opened).await;
+    assert_eq!(told, [Duration::from_secs(2)]);
+    assert_eq!(record.late, Some(WaitedOn::Site), "past its exit");
+    let whole = Timed {
+        way: Some((100, Some(500))),
+        document: Some((1_900, Some(1_900))),
+    };
+    let (told, _) = timed((Some(2_000), Some(600)), whole).await;
+    assert!(told.is_empty(), "its document in its time");
+    let (told, _) = timed((Some(2_000), Some(600)), documenting(None)).await;
+    assert_eq!(told, [Duration::from_secs(2)], "no way asked");
 }

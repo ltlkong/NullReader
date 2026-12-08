@@ -17,7 +17,7 @@ pub use self::chromium::{Build, LaunchSettings};
 pub use self::connection::{Connection, Connector, Link};
 pub use self::launch::{Launch, Process};
 pub use self::settings::Settings;
-pub(crate) use self::settings::handler_config;
+pub(crate) use self::settings::{COMMAND_TIMEOUT, handler_config};
 use crate::context::{Context, ContextOptions};
 use crate::error::{Error, Result, chain};
 use crate::helpers::AbortOnDrop;
@@ -35,6 +35,54 @@ pub struct Version {
     pub user_agent: String,
     /// Its JavaScript engine's version.
     pub js_version: String,
+}
+
+/// What `/json/version` answers, of what is read here.
+#[derive(serde::Deserialize)]
+struct VersionReply {
+    #[serde(rename = "webSocketDebuggerUrl")]
+    websocket: String,
+}
+
+/// The websocket address of the browser at `url`, an `http(s)://` address: the path its
+/// `/json/version` names, on `url`'s host and port.
+async fn discover(url: &str) -> Result<String> {
+    let version_url = format!("{}/json/version", url.trim_end_matches('/'));
+    let unreached = |err: &dyn std::fmt::Display| Error::Transport(format!("{version_url}: {err}"));
+    let reply = chromey::browser::request_client()
+        .get(&version_url)
+        .send()
+        .await
+        .map_err(|err| unreached(&err))?;
+    if !reply.status().is_success() {
+        return Err(unreached(&format_args!("HTTP {}", reply.status())));
+    }
+    let body = reply.bytes().await.map_err(|err| unreached(&err))?;
+    let version: VersionReply = serde_json::from_slice(&body)
+        .map_err(|err| Error::Other(format!("{version_url} names no websocket address: {err}")))?;
+    rebase(&version.websocket, url)
+}
+
+/// `advertised`'s path on `reached`'s host and port, `ws` for `http` and `wss` for `https`.
+fn rebase(advertised: &str, reached: &str) -> Result<String> {
+    let ws: http::Uri = advertised
+        .parse()
+        .map_err(|err| Error::Other(format!("websocket address {advertised:?}: {err}")))?;
+    let base: http::Uri = reached
+        .parse()
+        .map_err(|err| Error::Other(format!("address {reached:?}: {err}")))?;
+    let scheme = match base.scheme_str() {
+        Some("http") => "ws",
+        Some("https") => "wss",
+        _ => return Err(Error::Other(format!("address {reached:?} is not http(s)"))),
+    };
+    let authority = base
+        .authority()
+        .ok_or_else(|| Error::Other(format!("address {reached:?} names no host")))?;
+    let path = ws
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    Ok(format!("{scheme}://{authority}{path}"))
 }
 
 struct Inner {
@@ -67,10 +115,14 @@ impl WeakBrowser {
 }
 
 impl Browser {
-    /// Connect to the browser at `url`: a `ws://` DevTools address, or `http://host:port`.
+    /// Connect to the browser at `url`: a `ws://` or `wss://` DevTools address, or
+    /// `http(s)://host:port`, whose `/json/version` names the browser's websocket path. That path is
+    /// taken on `url`'s own host and port: a browser names the address it is bound to, which need
+    /// not be the one it is reached at.
     ///
     /// # Errors
-    /// [`Error::Transport`] when the browser cannot be reached at `url`.
+    /// [`Error::Transport`] when the browser cannot be reached at `url`; [`Error::Other`] when its
+    /// `/json/version` names no websocket address.
     ///
     /// # Examples
     ///
@@ -85,8 +137,14 @@ impl Browser {
     /// # }
     /// ```
     pub async fn connect(url: impl Into<String>, settings: Settings) -> Result<Browser> {
+        let url = url.into();
+        let ws = if url.starts_with("http://") || url.starts_with("https://") {
+            discover(&url).await?
+        } else {
+            url
+        };
         let (cdp, handler) =
-            chromey::Browser::connect_with_config(url, handler_config(&settings)).await?;
+            chromey::Browser::connect_with_config(ws, handler_config(&settings)).await?;
         Ok(Self::start(cdp, handler, settings))
     }
 
@@ -109,6 +167,12 @@ impl Browser {
             unsupported: Mutex::default(),
             _handler: AbortOnDrop(task),
         }))
+    }
+
+    /// This end of its DevTools connection: the interface of this host that reaches the browser.
+    /// `None` over TLS.
+    pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.0.cdp.local_addr()
     }
 
     /// The settings it was connected with.
@@ -240,3 +304,7 @@ impl Browser {
         Context::create(self, options).await
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/browser/mod.rs"]
+mod tests;

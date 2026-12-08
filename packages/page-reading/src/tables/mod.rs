@@ -3,7 +3,7 @@
 pub(crate) mod grid;
 pub(crate) mod rule;
 
-use html_markdown::ParsedPage;
+use doc_markdown::ParsedPage;
 use scraper::ElementRef;
 
 use crate::dom::elements::is_html_named;

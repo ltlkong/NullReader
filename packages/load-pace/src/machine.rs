@@ -1,6 +1,7 @@
 //! The machine a process runs on.
 
 use std::error::Error;
+use std::fmt;
 
 use sysinfo::{MemoryRefreshKind, System};
 
@@ -68,19 +69,68 @@ impl Machine {
         self.memory
     }
 
-    /// The memory is its container's limit, not the host's.
-    pub fn limited(&self) -> bool {
-        self.limited
-    }
-
     /// The cores the process may run on (at least one).
     pub fn cores(&self) -> usize {
         self.cores
     }
 
-    /// The machine was given ([`Machine::of`]), not read.
-    pub fn given(&self) -> bool {
-        self.given
+    /// Where the memory figure came from.
+    pub fn source(&self) -> Source {
+        if self.given {
+            Source::Given
+        } else if self.limited {
+            Source::Limit
+        } else {
+            Source::Host
+        }
+    }
+
+    /// `share` (0 to 1) of the memory, in bytes.
+    pub fn share(&self, share: f64) -> u64 {
+        (self.memory as f64 * share.clamp(0.0, 1.0)) as u64
+    }
+}
+
+/// Where a machine's memory figure came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The container's limit (cgroup).
+    Limit,
+    /// The host's physical memory: no limit is set.
+    Host,
+    /// Given, not read ([`Machine::of`]).
+    Given,
+}
+
+impl fmt::Display for Machine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let from = match self.source() {
+            Source::Limit => "the container's limit",
+            Source::Host => "the host's memory",
+            Source::Given => "given",
+        };
+        write!(f, "{} ({from}), {} cores", Bytes(self.memory), self.cores)
+    }
+}
+
+/// A number of bytes as a person reads it (`1.5 GiB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bytes(pub u64);
+
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+        let mut value = self.0 as f64;
+        let mut unit = 0;
+        while value >= 1024.0 && unit < UNITS.len() - 1 {
+            value /= 1024.0;
+            unit += 1;
+        }
+        if unit == 0 {
+            write!(f, "{} B", self.0)
+        } else {
+            write!(f, "{value:.1} {}", UNITS[unit])
+        }
     }
 }
 
@@ -142,3 +192,7 @@ impl Memory {
         (read.total > 0).then(|| (read.free as f64 / read.total as f64).clamp(0.0, 1.0))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/machine.rs"]
+mod tests;

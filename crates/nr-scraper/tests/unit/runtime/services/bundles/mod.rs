@@ -141,10 +141,10 @@ async fn worker() -> (WorkerClient, Stored) {
         State(stored): State<Stored>,
         Path(key): Path<String>,
         Query(query): Query<HashMap<String, String>>,
-    ) -> axum::Json<nr_shared::model::StoredBundle> {
+    ) -> axum::Json<nr_shared::storage::StoredBundle> {
         let keep = query.get("keep_ms").cloned().unwrap_or_default();
         stored.lock().unwrap().push((key.clone(), keep));
-        axum::Json(nr_shared::model::StoredBundle {
+        axum::Json(nr_shared::storage::StoredBundle {
             storage_key: key,
             expires_at_ms: 1_600_000,
         })
@@ -168,7 +168,7 @@ async fn the_scraper_makes_the_bundles_key_and_hands_it_to_the_worker_with_the_d
         .unwrap();
     // The key is a session bundle's, made here.
     assert!(
-        nr_shared::storage_key::is_session(&session.storage_key),
+        nr_shared::storage::key::is_session(&session.storage_key),
         "{}",
         session.storage_key
     );

@@ -73,6 +73,49 @@ fn declarations_are_read_back_from_the_wire() {
     assert_eq!(work.conversions[0].parser, "parser-b");
 }
 
+/// Instances of one kind that declare differently (a rolling deploy): the kind is what all of them
+/// can do.
+#[test]
+fn a_kind_declares_what_every_live_instance_of_it_declares() {
+    let instance = |n: &str, features: Vec<Feature>, verbs: &[Verb], outputs: Vec<FormatSpec>| {
+        Registration::Scraper {
+            instance: format!("heavy-a-{n}"),
+            scraper: kind("heavy-a"),
+            declaration: Declaration::scraper(EngineClass::Heavy, features, vec![PAGE], outputs)
+                .acting(verbs),
+            status: ScraperStatus::default(),
+        }
+    };
+    let snap = Snapshot::build(vec![
+        instance(
+            "1",
+            vec![Feature::Proxy],
+            &[Verb::Click],
+            vec![DOC, PICTURE],
+        ),
+        instance("2", vec![Feature::Proxy], &[], vec![DOC]),
+    ]);
+    let heavy = kind("heavy-a");
+    assert!(snap.serves(&heavy, &DOC.format));
+    assert!(
+        !snap.serves(&heavy, &PICTURE.format),
+        "one instance makes none"
+    );
+    let click = Needs {
+        verbs: &[Verb::Click],
+        ..Needs::default()
+    };
+    assert!(
+        !snap.kind_supports(&heavy, click),
+        "one instance cannot click"
+    );
+    let proxy = Needs {
+        features: &[Feature::Proxy],
+        ..Needs::default()
+    };
+    assert!(snap.kind_supports(&heavy, proxy));
+}
+
 fn status(warm: &[&str], active: u32) -> ScraperStatus {
     ScraperStatus {
         warm: warm

@@ -24,7 +24,7 @@ fn changes_read_back_as_published() {
         change(&format!("life\thttps://a.example\tDE\t{}", known.stored())),
         Ok(Change::Lifetime {
             origin: "https://a.example".into(),
-            country: "DE".into(),
+            country: Country::from_static("DE"),
             lifetime: Some(known),
         })
     );
@@ -32,7 +32,7 @@ fn changes_read_back_as_published() {
         change("life\thttps://a.example\tDE"),
         Ok(Change::Lifetime {
             origin: "https://a.example".into(),
-            country: "DE".into(),
+            country: Country::from_static("DE"),
             lifetime: None,
         })
     );

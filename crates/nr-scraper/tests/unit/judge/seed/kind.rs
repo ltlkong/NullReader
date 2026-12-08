@@ -4,7 +4,7 @@ use crate::judge::judges::base_dir;
 fn named(name: &str, docs: &[(&str, &str)]) -> NamedSet {
     NamedSet {
         name: name.into(),
-        docs: docs
+        files: docs
             .iter()
             .map(|(n, t)| (n.to_string(), t.to_string()))
             .collect(),
@@ -14,7 +14,7 @@ fn named(name: &str, docs: &[(&str, &str)]) -> NamedSet {
 fn base() -> NamedSet {
     NamedSet {
         name: "base".into(),
-        docs: nr_shared::seed::files::read_dir(&base_dir()).unwrap(),
+        files: nr_shared::seed::files::read_dir(&base_dir()).unwrap(),
     }
 }
 

@@ -20,6 +20,56 @@
 #
 # Never blocked: the page's own document, its data requests (XHR, fetch), anti-bot vendors'
 # requests and images. The one exception: a data request a `media` item names.
+#
+# A page that loads the least (a background earn) sends nothing to another site than the
+# document asking for it, but an anti-bot vendor's (vendors.yaml); its main document always
+# goes. A sister site counts as the document's own: one whose registrable domain holds the
+# document's brand, the first label of its own registrable domain (`amazon` of www.amazon.com
+# and of amazon.co.uk finds m.media-amazon.com and ssl-images-amazon.com; `etsy` finds
+# etsystatic.com). A brand shorter than `sister_brand_characters` is its own site's alone
+# (bn.com, go.com); an address (an IP) has none, and a host of one label is its own brand.
+# The value is given by one set alone (two refuse the merge); none, or 0, refuses the set.
+#
+# Readiness reads the same recognition of a page's own site (2026-12-08): its own site's
+# requests are judged by host and path, another site's by host (activity.yaml).
+#
+# Shared hosting counts as the site's own too (`shared_hosting`): a request whose host is one
+# of its domains, or under one (d1234.cloudfront.net under cloudfront.net), is sent by such a
+# page. Sites serve their own files from these general hosting domains, which hold no brand and
+# are often public suffixes themselves. Items of every set are merged; a domain is written once
+# across sets.
+#
+#   domain  a host name in lower case: it and every host under it
+#   why     whose hosting it is
+#
+# Only general hosting: never an anti-bot vendor's host (vendors.yaml says those), never a
+# library CDN that serves other parties' code under one name for all (cdnjs.cloudflare.com,
+# cdn.jsdelivr.net, unpkg.com). A wrong match only lets a request through. A domain that is not
+# a host name in lower case, or says no `why`, refuses the set.
+
+sister_brand_characters: 4
+
+shared_hosting:
+  - domain: cloudfront.net
+    why: "Amazon CloudFront: each distribution's own host (d1234.cloudfront.net)."
+  - domain: akamaized.net
+    why: "Akamai's delivery hosts named for each customer (site.akamaized.net)."
+  - domain: akamaihd.net
+    why: "Akamai's older delivery hosts named for each customer (site-a.akamaihd.net)."
+  - domain: azureedge.net
+    why: "Azure CDN: each endpoint's own host (site.azureedge.net)."
+  - domain: azurefd.net
+    why: "Azure Front Door: each endpoint's own host (site-abc.z01.azurefd.net)."
+  - domain: fastly.net
+    why: "Fastly: a customer's service on its shared hosts (site.global.ssl.fastly.net)."
+  - domain: b-cdn.net
+    why: "Bunny CDN: each pull zone's own host (site.b-cdn.net)."
+  - domain: kxcdn.com
+    why: "KeyCDN: each zone's own host (site-1a2b.kxcdn.com)."
+  - domain: cdn77.org
+    why: "CDN77: each resource's own host (1234567.rsc.cdn77.org)."
+  - domain: llnwd.net
+    why: "Edgio (Limelight): each customer's delivery host (site.vo.llnwd.net)."
 
 block:
   # Feedback and push prompts no list names; some are served from the site's own host.
@@ -69,8 +119,46 @@ block:
     why: "YouTube's video player: it plays the video, no page content."
     leaves: '#player.skeleton'
 
+  # An ad-recovery service on hosts it renames within the hour (N.fuel.glowingstream.com,
+  # N.bin.moosemist.com, N.cod.fairpatch.com, soup.rainviolet.com), each session a new path: no
+  # request goes to the same place twice, so none is a heartbeat, and the page never went quiet
+  # (apnews.com, 2026-12-07). A rule by its hosts was out of date the same hour; its session path
+  # keeps one shape: parts of three characters, the page's host, a part of three letters, a long
+  # token (/session/m56/9b4/kcs/apnews.com/tyo/qwhvi331...), a script or a data request. The
+  # scripts are blocked; data requests still go out and, named, no longer hold the page.
+  - id: ad-recovery-sessions
+    rule: '/\/session\/(?:[a-z0-9]{3}\/){2,6}[a-z0-9.-]+\.[a-z]{2,}\/[a-z]{3}\/[a-z0-9]{16,}/$script,xhr'
+    why: "An ad-recovery service's session scripts and requests on hosts it keeps renaming: they put back ads a blocker took out, no page content."
+
+  # A site's own analytics, sent as data requests that stay open: one held a loader the walk
+  # brought back in view until the page's time ran out (vimeo.com), others held each page 2 s
+  # after its walk (theverge.com, linear.app, 2026-12-07). The block lists name requests to other
+  # sites only.
+  - id: vimeo-event-log
+    rule: '||vimeo.com/wh/log$xhr'
+    why: "Vimeo's event log: what the visitor did, no page content."
+  - id: vox-send-event-data
+    rule: '/SendEventData^$xhr'
+    why: "Vox Media sites' event reports (theverge.com): what the visitor did, no page content."
+  - id: posthog-capture
+    rule: '/e/?ip=*&ver=$xhr'
+    why: "PostHog's event capture, often sent through a host of the site's own (e.linear.app): what the visitor did, no page content."
+
   # Video segments fetched as data; another page build shows a spinner while they fail.
   - id: youtube-video-segments
     media: '||googlevideo.com/videoplayback$xhr,media'
     why: "YouTube's video segments: the video's bytes, no page content."
     leaves: '#movie_player'
+
+  # A player's HLS stream: its manifest, fetched by script on any host. A live stream's player asks
+  # for it again and again, each a new request, and held a page open to its bound (ebay.com's home
+  # page, a live stream of live.us.shoplive.cloud, 2026-12-08). Its segments need no item: a player
+  # learns them from the manifest alone. A reply of media's type is no activity of the page's from
+  # its first bytes (activity.yaml's `media`); this item does what that does not (2026-12-08): it
+  # keeps the stream's bytes from being fetched at all (bloomberg.com's home page fetched 10 MB of
+  # segments in its first half second, 26 MB a visit), and it names a stream whose host answers
+  # with no media type (bloomberg's Fastly host answers its manifests and its segments
+  # application/octet-stream), whose segments no reply tells.
+  - id: hls-manifests
+    media: '.m3u8^$xhr,media'
+    why: "An HLS stream's manifest: the list of a video's or a live stream's segments, no page content."

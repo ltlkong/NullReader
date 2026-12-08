@@ -2,11 +2,8 @@
 
 mod seed;
 
-use std::sync::Arc;
-
-use arc_swap::ArcSwap;
-use nr_shared::model::{Action, Plan, SiteActions, TaskSpec};
-use nr_shared::seed::{self as seeds, HeldSet, SeedStore, Take};
+use nr_shared::model::{Action, Plan, Seeded, SiteActions, TaskSpec};
+use nr_shared::seed::Held;
 use regex::Regex;
 use serde::Deserialize;
 
@@ -43,18 +40,14 @@ impl Sites {
             }
             let site = Regex::new(&site)
                 .map_err(|e| format!("site actions {id:?}: its `site` is no pattern: {e}"))?;
-            checked(&steps).map_err(|why| format!("site actions {id:?}: {why}"))?;
+            Action::check_seeded(&steps, Seeded::Site)
+                .map_err(|why| format!("site actions {id:?}: {why}"))?;
             ready.push(Ready {
                 site,
                 actions: SiteActions { id, steps },
             });
         }
         Ok(Sites(ready))
-    }
-
-    /// How many site actions it holds.
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
     }
 
     /// The site actions stored for the address `url`: the first, in their order, whose `site` it
@@ -70,65 +63,16 @@ impl Sites {
     pub(crate) fn for_task(&self, spec: &TaskSpec, planned: Option<&Plan>) -> Option<SiteActions> {
         match planned {
             Some(plan) => plan.site_actions.clone(),
-            None if spec.actions.is_empty() => self.find(&spec.url).cloned(),
+            None if spec.actions.is_empty() => {
+                spec.url.as_deref().and_then(|url| self.find(url)).cloned()
+            }
             None => None,
         }
     }
 }
 
-/// Seeded steps: at least one, each well formed ([`Action::check`]), no `wait` and no `capture`.
-fn checked(steps: &[Action]) -> Result<(), String> {
-    if steps.is_empty() {
-        return Err("at least one step is written".into());
-    }
-    for (i, step) in steps.iter().enumerate() {
-        if matches!(step, Action::Wait { .. }) {
-            return Err(format!(
-                "step {i}: a seeded step does not wait a fixed time (wait_for an element instead)"
-            ));
-        }
-        if matches!(step, Action::Capture { .. }) {
-            return Err(format!(
-                "step {i}: a seeded step takes no snapshot (only a request's selectors read one)"
-            ));
-        }
-        step.check().map_err(|why| format!("step {i}: {why}"))?;
-    }
-    Ok(())
-}
-
 /// The site actions the planner gives by.
-#[derive(Debug, Clone)]
-pub(crate) struct HeldSites(Arc<ArcSwap<Sites>>);
-
-impl HeldSites {
-    /// The site actions stored now, and the taker that replaces them whenever the kind changes (one
-    /// of the process's seed takers, [`nr_shared::seed::follow`]).
-    pub(crate) async fn hold<S: SeedStore>(store: S) -> anyhow::Result<(Self, Box<dyn Take>)> {
-        let (sites, version) = seeds::load::<PlannerSeed>(&store).await?;
-        tracing::info!(sites = sites.len(), ?version, "site actions loaded");
-        let held = Self::new(sites);
-        let into = held.clone();
-        let taker =
-            HeldSet::<PlannerSeed, S>::new(store, version, move |sites| into.replace(sites));
-        Ok((held, Box::new(taker)))
-    }
-
-    /// Giving by `sites`.
-    pub(crate) fn new(sites: Sites) -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(sites)))
-    }
-
-    /// Give by `sites` from now on.
-    pub(crate) fn replace(&self, sites: Sites) {
-        self.0.store(Arc::new(sites));
-    }
-
-    /// The site actions now.
-    pub(crate) fn sites(&self) -> Arc<Sites> {
-        self.0.load_full()
-    }
-}
+pub(crate) type HeldSites = Held<PlannerSeed>;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/services/sites/mod.rs"]

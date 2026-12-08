@@ -23,9 +23,14 @@ pub(super) enum Did {
     Fetched,
     /// Refused unsent, by the request policy.
     Refused(Refused),
-    /// Held unanswered while the render lasts (a list's next part).
+    /// Held unanswered while the render lasts and nothing let it go: a list's next part no act let
+    /// go, or a request asked while the page was read that did not go on with the page.
     Held,
-    /// Answered from the resource store, nothing sent.
+    /// Held (a list's next part, or a request asked while the page was read), then let go and sent
+    /// through the step's session.
+    Released,
+    /// Answered in the network's place, nothing sent: from the resource store, or a style sheet the
+    /// document already loaded given again.
     Given,
     /// Sent through the step's session.
     Sent,
@@ -40,9 +45,11 @@ impl Did {
             Self::Refused(Refused::Blocked) => "blocked",
             Self::Refused(Refused::Media) => "failed as media",
             Self::Refused(Refused::Vendor) => "kept out, a vendor's",
+            Self::Refused(Refused::OtherSite) => "refused, another site's",
             Self::Refused(Refused::Unparsable) => "refused, unparsable",
             Self::Held => "held",
-            Self::Given => "given from the store",
+            Self::Released => "held, then sent",
+            Self::Given => "given, not sent",
             Self::Sent => "sent",
         }
     }

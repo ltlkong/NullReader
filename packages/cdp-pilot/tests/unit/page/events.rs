@@ -55,7 +55,13 @@ struct Told {
     navigated: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
     sent: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
     received: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
+    data: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
+    finished: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
     failed: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
+    elsewhere_received: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
+    elsewhere_data: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
+    elsewhere_finished: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
+    elsewhere_failed: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
     detached: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
     attached: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
     changed: mpsc::UnboundedSender<Arc<dyn chromey::cdp::Event>>,
@@ -79,8 +85,13 @@ fn told() -> (Told, Events) {
     let (navigated_tell, navigated) = channel();
     let (sent_tell, sent) = channel();
     let (received_tell, received) = channel();
+    let (data_tell, data) = channel();
     let (finished_tell, finished) = channel();
     let (failed_tell, failed) = channel();
+    let (elsewhere_received_tell, elsewhere_received) = channel();
+    let (elsewhere_data_tell, elsewhere_data) = channel();
+    let (elsewhere_finished_tell, elsewhere_finished) = channel();
+    let (elsewhere_failed_tell, elsewhere_failed) = channel();
     let (parsed_tell, parsed) = channel();
     let (loaded_tell, loaded) = channel();
     let (stopped_tell, stopped) = channel();
@@ -92,7 +103,13 @@ fn told() -> (Told, Events) {
         navigated: navigated_tell,
         sent: sent_tell,
         received: received_tell,
+        data: data_tell,
+        finished: finished_tell,
         failed: failed_tell,
+        elsewhere_received: elsewhere_received_tell,
+        elsewhere_data: elsewhere_data_tell,
+        elsewhere_finished: elsewhere_finished_tell,
+        elsewhere_failed: elsewhere_failed_tell,
         detached: detached_tell,
         attached: attached_tell,
         changed: changed_tell,
@@ -100,7 +117,6 @@ fn told() -> (Told, Events) {
         _others: vec![
             started_tell,
             requested_tell,
-            finished_tell,
             parsed_tell,
             loaded_tell,
             stopped_tell,
@@ -113,8 +129,13 @@ fn told() -> (Told, Events) {
         navigated,
         sent,
         received,
+        data,
         finished,
         failed,
+        elsewhere_received,
+        elsewhere_data,
+        elsewhere_finished,
+        elsewhere_failed,
         parsed,
         loaded,
         stopped,
@@ -125,6 +146,7 @@ fn told() -> (Told, Events) {
         cross_site: HashMap::new(),
         replies: Replies::default(),
         documents: HashMap::new(),
+        asked: HashSet::new(),
         queued: VecDeque::new(),
     };
     (told, events)
@@ -153,6 +175,22 @@ fn received(id: &str, url: &str, frame: &str, status: u16) -> Arc<dyn chromey::c
             "connectionId": 1.0, "encodedDataLength": 0.0, "securityState": "secure"
         },
         "hasExtraInfo": false, "frameId": frame
+    }))
+    .unwrap();
+    Arc::new(event)
+}
+
+fn data(id: &str) -> Arc<dyn chromey::cdp::Event> {
+    let event: EventDataReceived = serde_json::from_value(serde_json::json!({
+        "requestId": id, "timestamp": 1.5, "dataLength": 120, "encodedDataLength": 120
+    }))
+    .unwrap();
+    Arc::new(event)
+}
+
+fn finished(id: &str) -> Arc<dyn chromey::cdp::Event> {
+    let event: EventLoadingFinished = serde_json::from_value(serde_json::json!({
+        "requestId": id, "timestamp": 2.0, "encodedDataLength": 5339.0
     }))
     .unwrap();
     Arc::new(event)
@@ -404,4 +442,96 @@ fn where_a_frames_document_stands_is_told_as_it_goes_on() {
         .send(changed("CROSS", "iframe", "https://geo.example/"))
         .unwrap();
     assert!(now_told(&mut events).is_empty());
+}
+
+/// Chrome loads a dedicated worker's script for it: the page tells it sent, the worker's own
+/// session its reply and its end.
+#[test]
+fn a_request_the_page_sent_ends_where_the_browser_tells_its_end() {
+    let (tell, mut events) = told();
+    let script = "https://a.example/worker.js";
+    tell.sent.send(sent("W", script, MAIN)).unwrap();
+    assert_eq!(now_told(&mut events).len(), 1);
+    tell.elsewhere_received
+        .send(received("W", script, MAIN, 200))
+        .unwrap();
+    tell.elsewhere_finished.send(finished("W")).unwrap();
+    // Another page's worker, and the worker's own request, which the page never told sent.
+    tell.elsewhere_received
+        .send(received("OTHER", script, MAIN, 200))
+        .unwrap();
+    tell.elsewhere_finished.send(finished("OTHER")).unwrap();
+    tell.elsewhere_failed
+        .send(failed("OWN", "net::ERR_ABORTED"))
+        .unwrap();
+    assert_eq!(
+        now_told(&mut events),
+        [PageEvent::RequestEnded {
+            id: "W".into(),
+            status: Some(200),
+            headers: HeaderMap::new(),
+            error: None,
+        }]
+    );
+    // Ended, told again elsewhere: no more the page's.
+    tell.elsewhere_finished.send(finished("W")).unwrap();
+    assert!(now_told(&mut events).is_empty());
+}
+
+/// A stream's reply: its first bytes tell that it began, once, with its head; later bytes tell
+/// nothing, and its end is told as any end.
+#[test]
+fn a_reply_is_told_begun_once_with_its_first_bytes() {
+    let (tell, mut events) = told();
+    let url = "https://a.example/stream";
+    tell.sent.send(sent("S", url, MAIN)).unwrap();
+    assert_eq!(now_told(&mut events).len(), 1);
+    // Bytes with no reply told: nothing to tell.
+    tell.data.send(data("S")).unwrap();
+    assert!(now_told(&mut events).is_empty());
+    tell.received.send(received("S", url, MAIN, 200)).unwrap();
+    tell.data.send(data("S")).unwrap();
+    tell.data.send(data("S")).unwrap();
+    let began = PageEvent::ReplyBegan {
+        id: "S".into(),
+        status: Some(200),
+        headers: HeaderMap::new(),
+    };
+    assert_eq!(now_told(&mut events), [began]);
+    tell.data.send(data("S")).unwrap();
+    tell.finished.send(finished("S")).unwrap();
+    assert_eq!(
+        now_told(&mut events),
+        [PageEvent::RequestEnded {
+            id: "S".into(),
+            status: Some(200),
+            headers: HeaderMap::new(),
+            error: None,
+        }]
+    );
+}
+
+/// Bytes told elsewhere are the page's only for a request the page told sent.
+#[test]
+fn a_reply_told_elsewhere_begins_only_for_a_request_the_page_sent() {
+    let (tell, mut events) = told();
+    let script = "https://a.example/worker.js";
+    tell.sent.send(sent("W", script, MAIN)).unwrap();
+    assert_eq!(now_told(&mut events).len(), 1);
+    tell.elsewhere_received
+        .send(received("W", script, MAIN, 200))
+        .unwrap();
+    tell.elsewhere_received
+        .send(received("OWN", script, MAIN, 200))
+        .unwrap();
+    tell.elsewhere_data.send(data("OWN")).unwrap();
+    tell.elsewhere_data.send(data("W")).unwrap();
+    assert_eq!(
+        now_told(&mut events),
+        [PageEvent::ReplyBegan {
+            id: "W".into(),
+            status: Some(200),
+            headers: HeaderMap::new(),
+        }]
+    );
 }

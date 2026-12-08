@@ -8,38 +8,42 @@ use axum::response::Response;
 use futures::StreamExt as _;
 use nr_shared::api::{ArtifactView, BODY_LIMIT_BYTES, TaskView, paths};
 use nr_shared::model::TaskStatus;
-use nr_shared::storage_key;
+use nr_shared::{content, storage};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::services::forward::Upstream;
+use crate::services::Upstream;
 
 const RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const CHUNK_BYTES: usize = 24 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_WAIT_MS: u16 = 15_000;
 
 type ToolResult<T> = Result<T, Value>;
 
-pub(super) async fn create(
-    state: &AppState,
-    path: &str,
-    body: Value,
-    wait_ms: u16,
-) -> CallToolResult {
-    match request_json(&state.planner, path, Some(body)).await {
-        Ok(task) => task_result(&state.worker, task, wait_ms).await,
+/// Makes a task with the planner's request at `path`. A sync request is held by the planner until
+/// its task ends or its wait (the task's deadline, the deployment's time for its type) is out, so
+/// this is bounded by the planner's forward time alone, not by [`IO_TIMEOUT`]; a task still open
+/// then comes back pending, for `get_task`.
+pub(super) async fn create(state: &AppState, path: &str, body: Value) -> CallToolResult {
+    match task_of(request(&state.planner, path, Some(body)).await).await {
+        Ok(task) => task_result(&state.worker, task).await,
         Err(err) => CallToolResult::structured_error(err),
     }
 }
 
-pub(super) async fn get(worker: &Upstream, id: Uuid, wait_ms: u16) -> CallToolResult {
-    match request_json(worker, &paths::task(id), None).await {
-        Ok(task) => task_result(worker, task, wait_ms).await,
+/// The task as the worker holds it now.
+pub(super) async fn get(worker: &Upstream, id: Uuid) -> CallToolResult {
+    let read = timeout(IO_TIMEOUT, async {
+        task_of(request(worker, &paths::task(id), None).await).await
+    })
+    .await
+    .unwrap_or_else(|_| Err(timed_out()));
+    match read {
+        Ok(task) => task_result(worker, task).await,
         Err(err) => CallToolResult::structured_error(err),
     }
 }
@@ -51,23 +55,27 @@ pub(super) async fn capabilities(planner: &Upstream) -> CallToolResult {
     }
 }
 
-async fn task_result(worker: &Upstream, mut task: TaskView, wait_ms: u16) -> CallToolResult {
-    let mut metadata = json!({});
-    let deadline = Instant::now() + Duration::from_millis(u64::from(wait_ms.min(MAX_WAIT_MS)));
-    let path = paths::task(task.task_id);
-    let mut interval = Duration::from_millis(250);
-    while !task.status.is_terminal() && Instant::now() + interval < deadline {
-        sleep(interval).await;
-        match timeout_at(deadline, request_json(worker, &path, None)).await {
-            Ok(Ok(updated)) => task = updated,
-            Ok(Err(err)) => {
-                metadata["wait_error"] = err;
-                break;
-            }
-            Err(_) => break,
-        }
-        interval = (interval * 2).min(Duration::from_secs(1));
+/// A task's answer: its view, whatever the status it came with (a sync task that failed is
+/// answered with the failure's status and its view); else what the service said.
+async fn task_of(response: Response) -> ToolResult<TaskView> {
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), RESPONSE_BYTES)
+        .await
+        .map_err(|_| unreadable())?;
+    if let Ok(task) = serde_json::from_slice::<TaskView>(&bytes) {
+        return Ok(task);
     }
+    if status.is_success() {
+        return Err(unexpected());
+    }
+    Err(json!({
+        "code": "upstream_error", "http_status": status.as_u16(),
+        "response": serde_json::from_slice::<Value>(&bytes).ok(),
+    }))
+}
+
+async fn task_result(worker: &Upstream, task: TaskView) -> CallToolResult {
+    let mut metadata = json!({});
     metadata["task"] = json!(task);
     if task.status == TaskStatus::Failed {
         return CallToolResult::structured_error(metadata);
@@ -90,11 +98,7 @@ fn inline_artifact(task: &TaskView) -> Option<&ArtifactView> {
     }
     task.artifacts
         .iter()
-        .find(|artifact| artifact.format.as_str() == "markdown")
-        .or_else(|| match task.artifacts.as_slice() {
-            [artifact] if text_type(&artifact.content_type) => Some(artifact),
-            _ => None,
-        })
+        .find(|artifact| content::is_text(&artifact.content_type))
 }
 
 pub(super) async fn read(worker: &Upstream, key: &str, offset: u64) -> CallToolResult {
@@ -114,7 +118,7 @@ fn content(text: String, metadata: Value) -> CallToolResult {
 }
 
 async fn chunk(worker: &Upstream, key: &str, offset: u64) -> ToolResult<(String, Value)> {
-    if !storage_key::is_artifact(key) || !storage_key::is_valid(key) {
+    if !storage::key::is_artifact(key) || !storage::key::is_valid(key) {
         return Err(problem(
             "invalid_storage_key",
             "use a storage key returned by a task",
@@ -136,7 +140,7 @@ async fn read_chunk(worker: &Upstream, key: &str, offset: u64) -> ToolResult<(St
         .and_then(|header| header.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    if !text_type(&content_type) {
+    if !content::is_text(&content_type) {
         return Err(json!({
             "code": "binary_artifact", "message": "Download this artifact with the blob API.",
             "blob_path": paths::blob(key), "content_type": content_type,
@@ -186,11 +190,6 @@ async fn read_chunk(worker: &Upstream, key: &str, offset: u64) -> ToolResult<(St
     ))
 }
 
-fn text_type(content_type: &str) -> bool {
-    let media = content_type.split(';').next().unwrap_or_default().trim();
-    media.starts_with("text/") || media == "application/json" || media.ends_with("+json")
-}
-
 async fn request_json<T: DeserializeOwned>(
     upstream: &Upstream,
     path: &str,
@@ -203,26 +202,32 @@ async fn request_json<T: DeserializeOwned>(
         }
         let bytes = to_bytes(response.into_body(), RESPONSE_BYTES)
             .await
-            .map_err(|_| {
-                problem(
-                    "upstream_response_unreadable",
-                    "response exceeded the MCP limit or ended early",
-                )
-            })?;
-        serde_json::from_slice(&bytes).map_err(|_| {
-            problem(
-                "invalid_upstream_response",
-                "service returned unexpected JSON",
-            )
-        })
+            .map_err(|_| unreadable())?;
+        serde_json::from_slice(&bytes).map_err(|_| unexpected())
     })
     .await
-    .map_err(|_| {
-        problem(
-            "upstream_timeout",
-            "service did not answer within the MCP request budget",
-        )
-    })?
+    .map_err(|_| timed_out())?
+}
+
+fn unreadable() -> Value {
+    problem(
+        "upstream_response_unreadable",
+        "response exceeded the MCP limit or ended early",
+    )
+}
+
+fn unexpected() -> Value {
+    problem(
+        "invalid_upstream_response",
+        "service returned unexpected JSON",
+    )
+}
+
+fn timed_out() -> Value {
+    problem(
+        "upstream_timeout",
+        "service did not answer within the MCP request budget",
+    )
 }
 
 async fn request(upstream: &Upstream, path: &str, body: Option<Value>) -> Response {

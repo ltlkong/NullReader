@@ -101,6 +101,17 @@ fn a_page_event_is_the_engines() {
         failure.to_string(),
         "https://a.example/next: answered 403, net::ERR_HTTP_RESPONSE_CODE_FAILURE"
     );
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "text/event-stream".parse().unwrap());
+    let began = page_event(cdp_pilot::PageEvent::ReplyBegan {
+        id: "3".into(),
+        status: Some(200),
+        headers: headers.clone(),
+    });
+    assert!(
+        matches!(&began, PageEvent::ReplyBegan { id, status: Some(200), headers: told } if id == "3" && *told == headers),
+        "{began:?}"
+    );
 }
 
 #[test]
@@ -118,6 +129,6 @@ fn a_request_is_told_by_its_kind_and_an_untyped_one_is_other() {
     };
     assert_eq!(kind(Some(ResourceType::Xhr)), RequestKind::Data);
     assert_eq!(kind(Some(ResourceType::Stylesheet)), RequestKind::Style);
-    assert_eq!(kind(Some(ResourceType::EventSource)), RequestKind::Other);
+    assert_eq!(kind(Some(ResourceType::EventSource)), RequestKind::Data);
     assert_eq!(kind(None), RequestKind::Other);
 }

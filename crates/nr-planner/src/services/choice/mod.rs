@@ -1,39 +1,32 @@
 //! The route choice: everything learned about a site, reckoned in one place. Pure.
 //!
 //! A route is a scraper kind in a state (new visitor, with a session, on a warm page) through an exit.
-//! [`choose`] starts one route per pick: all routes, minus hard conditions, then the climb after a
-//! refusal, minus routes too long for the time left, narrowed by the preferences, ordered by the ranks.
+//! A pick reckons every route once ([`routes::all`]); [`choose`] starts one of them: all routes,
+//! minus hard conditions, then the climb after a refusal, minus routes too long for the time left,
+//! narrowed by the preferences, ordered by the ranks. Before them all, the page an earlier task
+//! stored that serves the task ([`Cached`]), while it was not found gone: no condition, preference,
+//! climb or rank reads it, since it goes out through no exit and is given no time (cache.md).
 
-pub(crate) mod climb;
 pub(crate) mod conditions;
 pub(crate) mod course;
-mod knowledge;
-mod late;
-mod learned;
-mod preferences;
 mod ranks;
 pub(crate) mod routes;
-/// Made-up kinds, seeds and learned rows for the planner's tests.
+/// Made-up kinds, seeds, learned rows and pooled sessions for the planner's tests.
 #[cfg(test)]
 #[path = "../../../tests/support/services/choice/mod.rs"]
 pub(crate) mod sample;
-/// Made-up pooled sessions for the planner's tests.
-#[cfg(test)]
-#[path = "../../../tests/support/services/choice/sessions.rs"]
-pub(crate) mod sessions;
 pub(crate) mod time;
-mod words;
 
 use std::sync::Arc;
 
 use nr_shared::learning::{Learned, State};
-use nr_shared::model::{EngineClass, ExitBinding, Route as StepRoute, ScraperKind};
+use nr_shared::model::{Country, EngineClass, GroupKey, ProxyRef, Route as StepRoute, ScraperKind};
 use nr_shared::proxy_pool::choice::{Exits, ProxyCandidate};
 use nr_shared::registry::WarmPage;
 use nr_shared::sessions::PooledSession;
+use nr_shared::tasks::cache::StoredPage;
 
-use self::climb::Refused;
-use self::course::{Course, UnderWay};
+use self::course::{Course, Refused, UnderWay};
 use self::routes::{Route, Through};
 use self::time::TimeLeft;
 
@@ -60,19 +53,47 @@ pub(crate) struct Kind {
     pub full: bool,
 }
 
+/// The page an earlier task's step stored that serves a task, found once as the task is taken
+/// (`planning`): the cached route.
+#[derive(Debug, Clone)]
+pub(crate) struct Cached {
+    /// The kind of the step that fetched it, which the route's step names.
+    pub scraper: ScraperKind,
+    /// That kind's class.
+    pub class: EngineClass,
+    /// The page, as its task's row holds it.
+    pub page: StoredPage,
+}
+
+impl Cached {
+    /// The cached route, chosen: its kind's step through no exit, capturing nothing, never late.
+    fn chosen(&self) -> Chosen {
+        Chosen {
+            scraper: self.scraper.clone(),
+            class: self.class,
+            route: StepRoute::Cached {
+                step: self.page.from,
+            },
+            exit: None,
+            capture_session: false,
+            late_after_ms: None,
+            exit_late_after_ms: None,
+            why: "a page an earlier task stored, before every route that fetches it".into(),
+        }
+    }
+}
+
 /// What the choice is made from; it reads nothing else.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Input<'a> {
     /// The kinds that serve the request (`planner.ladder` lists them).
     pub kinds: &'a [Kind],
-    /// The seeds the site may go out through, with their marks and use on it.
-    pub seeds: &'a [ProxyCandidate],
     /// Where the site may be reached from.
     pub exits: Exits,
     /// What was learned of the site in the country the task asked for.
     pub learned: &'a Learned,
     /// The country the task asked to come out in.
-    pub country: &'a str,
+    pub country: Country,
     /// `proxies.site_limit`.
     pub limit: u64,
     /// `proxies.seed_limit`.
@@ -81,7 +102,7 @@ pub(crate) struct Input<'a> {
     pub course: &'a Course,
     /// The task's routes still running.
     pub under_way: &'a [UnderWay],
-    /// The highest new visitor or warm route the site refused on the task (`climb::refused`), when
+    /// The highest new visitor or warm route the site refused on the task (`course::refused`), when
     /// it refused one.
     pub refused: Option<&'a Refused>,
     /// The lifetime measured for the site's sessions (0: they are not reusable), while it is known.
@@ -89,15 +110,19 @@ pub(crate) struct Input<'a> {
     /// The time a route is given: what the task has left less what it keeps back for its parse
     /// (`time`).
     pub left: TimeLeft<'a>,
+    /// The exit group of the late route the route is added beside, when it went out through a seed.
+    pub beside_late: Option<&'a GroupKey>,
+    /// The stored page that serves the task, when one was found as it was taken.
+    pub cached: Option<&'a Cached>,
 }
 
 /// The exit a chosen route goes out through.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Exit {
-    /// A seed, bound for the step when it is set.
+    /// A seed, bound for the step when it is set ([`nr_shared::proxy_pool::choice::ProxyPool::bind`]).
     Seed(ProxyCandidate),
     /// The exit a session was captured through, or a warm state was left on.
-    Kept(ExitBinding),
+    Kept(ProxyRef),
 }
 
 /// A route chosen, as its step makes it.
@@ -113,8 +138,10 @@ pub(crate) struct Chosen {
     pub exit: Option<Exit>,
     /// `Step::capture_session`.
     pub capture_session: bool,
-    /// `Step::late_after_ms` (`late`).
+    /// `Step::late_after_ms` ([`routes::late_after_ms`]).
     pub late_after_ms: Option<u64>,
+    /// `Step::exit_late_after_ms` ([`routes::exit_late_after_ms`]).
+    pub exit_late_after_ms: Option<u64>,
     /// Why the route is there, as `Plan::notes` says it.
     pub why: String,
 }
@@ -133,9 +160,14 @@ pub(crate) enum NoRoute {
     OutOfTime,
 }
 
-/// The route to start: the best by the climb, the preferences and the ranks.
-pub(crate) fn choose(input: &Input<'_>) -> Result<Chosen, NoRoute> {
-    let all = routes::all(input.kinds, input.seeds, input.exits, input.learned);
+/// The route to start of `all`, the routes of `input` ([`routes::all`]): the best by the climb, the
+/// preferences and the ranks.
+pub(crate) fn choose(input: &Input<'_>, all: &[Route<'_>]) -> Result<Chosen, NoRoute> {
+    if let Some(cached) = input.cached
+        && !input.course.cached_gone
+    {
+        return Ok(cached.chosen());
+    }
     let possible: Vec<&Route<'_>> = all
         .iter()
         .filter(|r| !conditions::excluded(r, input))
@@ -146,7 +178,7 @@ pub(crate) fn choose(input: &Input<'_>) -> Result<Chosen, NoRoute> {
     }
     // The site refused to the end, whatever time the task has left.
     if let Some(refused) = input.refused
-        && climb::up(&possible, refused, input.course).is_none()
+        && course::climb(&possible, refused, input.course).is_none()
     {
         return Err(NoRoute::Refused(refused.scraper.clone()));
     }
@@ -160,7 +192,9 @@ pub(crate) fn choose(input: &Input<'_>) -> Result<Chosen, NoRoute> {
         return Err(NoRoute::OutOfTime);
     }
     let climbed = match input.refused {
-        Some(refused) => Some(climb::up(&free, refused, input.course).ok_or(NoRoute::OutOfTime)?),
+        Some(refused) => {
+            Some(course::climb(&free, refused, input.course).ok_or(NoRoute::OutOfTime)?)
+        }
         None => None,
     };
     let free = match &climbed {
@@ -170,13 +204,13 @@ pub(crate) fn choose(input: &Input<'_>) -> Result<Chosen, NoRoute> {
             .collect(),
         None => free,
     };
-    let left = preferences::narrowed(free, input);
-    let seen = knowledge::site_seen(input.learned, input.kinds);
+    let left = conditions::narrowed(free, input);
+    let seen = ranks::site_seen(input.learned, input.kinds);
     let best = left
         .into_iter()
         .min_by(|a, b| ranks::order(a, b, seen))
         .ok_or(NoRoute::Left)?;
-    let expectation = words::expectation(best);
+    let expectation = ranks::expectation(best);
     let why = match (&climbed, input.refused) {
         (Some(climbed), Some(refused)) => climbed.because(refused, &expectation),
         _ => ranks::because(best, seen, &expectation),
@@ -203,7 +237,8 @@ fn chosen(route: &Route<'_>, why: String, input: &Input<'_>) -> Chosen {
         capture_session: captures(kind, &step_route, input.lifetime_ms),
         route: step_route,
         exit,
-        late_after_ms: late::after_ms(route),
+        late_after_ms: routes::late_after_ms(route),
+        exit_late_after_ms: routes::exit_late_after_ms(route),
         why,
     }
 }

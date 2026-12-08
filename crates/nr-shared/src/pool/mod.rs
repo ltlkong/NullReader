@@ -4,14 +4,16 @@
 #[path = "../../tests/support/pool/memory.rs"]
 mod memory;
 mod picker;
-mod store;
 
 #[cfg(test)]
 pub use memory::MemoryPoolStore;
 pub use picker::{Claim, PickerConfig, pick};
-pub use store::PoolStore;
+
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 use crate::model::ScraperKind;
+use crate::stores::{BusError, Hear};
 
 /// Pool of tasks, picked by planners: a new task, and a task handed back.
 pub const TASKS: &str = "tasks";
@@ -99,4 +101,21 @@ pub struct Picked<T> {
     pub work: T,
     /// When the picker claimed it (unix ms).
     pub claimed_at_ms: u64,
+}
+
+/// The storage of the work pools, beside the claims task management makes.
+#[async_trait]
+pub trait PoolStore: Send + Sync {
+    /// The claimer is done with the item (whatever the result), or its work is no longer wanted.
+    async fn complete(&self, pool: &str, id: &str) -> Result<(), BusError>;
+
+    /// Where each of `ids` stands now.
+    async fn states(&self, pool: &str, ids: &[String]) -> Result<Vec<ItemState>, BusError>;
+
+    /// How many items wait open in the pool at their real time (not set [`behind`] the others).
+    async fn waiting(&self, pool: &str) -> Result<u64, BusError>;
+
+    /// Tell `hear` each time something is set in the pool (offered, or offered again), until
+    /// `shutdown`.
+    fn follow(&self, pool: &str, shutdown: CancellationToken, hear: Hear<()>);
 }

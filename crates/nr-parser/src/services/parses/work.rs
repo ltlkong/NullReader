@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use nr_shared::clients::WorkerClient;
-use nr_shared::model::{Artifact, Failure, FailureReason, FormatSpec, ParseSpec, WaitedOn};
+use nr_shared::error::chain;
+use nr_shared::model::{Action, Artifact, Failure, FailureReason, FormatSpec, ParseSpec, WaitedOn};
 use nr_shared::producer::{OutputStore, file_channel};
+use nr_shared::storage::WorkerClient;
 use nr_shared::tasks::TaskContext;
 use nr_shared::time::Clock;
 use tokio_util::sync::CancellationToken;
@@ -20,7 +21,7 @@ use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
 use crate::interfaces::{
-    Asked, Document, ElementTraces, OutputSink, Outputs, ParseError, Snapshot, Stop,
+    Asked, Document, ElementTraces, OutputSink, Outputs, ParseError, Sheet, Snapshot, Stop,
 };
 use crate::page::Pages;
 use crate::parsers::Parsers;
@@ -94,7 +95,12 @@ impl Pipeline {
         cancel: CancellationToken,
     ) -> Result<Vec<Artifact>, PipelineError> {
         let (specs, asked) = self.fits(parse, context)?;
-        let url = Url::parse(&parse.url)
+        // A file uploaded has no address.
+        let url = parse
+            .url
+            .as_deref()
+            .map(Url::parse)
+            .transpose()
             .map_err(|e| PipelineError::Unfit(format!("page address: {e}")))?;
         let stop = cancel.child_token();
         let _stop_once_left = stop.clone().drop_guard();
@@ -116,11 +122,16 @@ impl Pipeline {
         parse: &ParseSpec,
         specs: Vec<FormatSpec>,
         asked: Asked,
-        url: Url,
+        url: Option<Url>,
         stop: Stop,
     ) -> Result<Vec<Artifact>, PipelineError> {
-        let (body, snapshots) =
-            tokio::try_join!(self.read(&parse.storage_key), self.snapshots(parse, &asked))?;
+        // The sheets the page links to are read only for a format made by reading how it looks.
+        let looks = specs.iter().any(|spec| spec.looks);
+        let (body, snapshots, sheets) = tokio::try_join!(
+            self.read(&parse.storage_key),
+            self.snapshots(parse, &asked),
+            self.sheets(parse, looks),
+        )?;
 
         // One store per format, started before the conversion so outputs flow to storage while they
         // are produced.
@@ -138,21 +149,22 @@ impl Pipeline {
 
         let doc = Document {
             url,
+            kind: parse.content.clone(),
             charset: parse.charset.clone(),
             formats: parse.formats.clone(),
             body,
             snapshots,
+            sheets,
             pages: self.pages.clone(),
             asked: Arc::new(asked),
             element_traces: self.element_traces.clone(),
             stop,
         };
         let parsers = self.parsers.clone();
-        let kind = parse.content.clone();
         let converter_outputs = outputs.clone();
         // Aborted when this is dropped (the parse cancelled or past its deadline).
         let convert = AbortOnDropHandle::new(tokio::spawn(async move {
-            parsers.convert(&kind, doc, converter_outputs).await
+            parsers.convert(doc, converter_outputs).await
         }));
         let converted = match convert.await {
             Ok(done) => done,
@@ -165,21 +177,24 @@ impl Pipeline {
         match converted {
             Ok(()) => {}
             // An output closed under the converter: its store failed, and the store's error is what
-            // happened.
+            // happened. While every other output is held open, its store is the first to end
+            // (another store ends only once its output is finished or dropped, then saying it was
+            // aborted).
             Err(ParseError::OutputClosed) => {
-                drop(outputs);
-                for store in stores {
-                    if let Ok(Err(err)) = store.await {
-                        return Err(PipelineError::Storage(err.to_string()));
-                    }
-                }
-                return Err(PipelineError::Storage(
-                    "an output closed before it was stored".into(),
-                ));
+                let (ended, _, _) = futures::future::select_all(stores).await;
+                return Err(PipelineError::Storage(match ended {
+                    Ok(Err(err)) => chain(&err).to_string(),
+                    Ok(Ok(_)) => "an output closed before it was stored".into(),
+                    Err(join) => join.to_string(),
+                }));
             }
-            Err(ParseError::TooLarge(err)) => return Err(PipelineError::TooLarge(err)),
+            Err(err @ ParseError::TooLarge(_)) => {
+                return Err(PipelineError::TooLarge(chain(&err).to_string()));
+            }
             Err(ParseError::Canceled) => return Err(PipelineError::Canceled),
-            Err(ParseError::Convert(err)) => return Err(PipelineError::Convert(err)),
+            Err(err @ ParseError::Convert(_)) => {
+                return Err(PipelineError::Convert(chain(&err).to_string()));
+            }
         }
         outputs.finish().await;
         drop(outputs);
@@ -192,7 +207,7 @@ impl Pipeline {
                 store
                     .await
                     .map_err(|e| PipelineError::Storage(e.to_string()))?
-                    .map_err(|e| PipelineError::Storage(e.to_string()))?,
+                    .map_err(|e| PipelineError::Storage(chain(&e).to_string()))?,
             );
         }
         Ok(artifacts)
@@ -205,11 +220,11 @@ impl Pipeline {
             .worker
             .get_blob(storage_key)
             .await
-            .map_err(|e| PipelineError::Document(nr_shared::error::chain(&e).to_string()))?;
+            .map_err(|e| PipelineError::Document(chain(&e).to_string()))?;
         reply
             .bytes()
             .await
-            .map_err(|e| PipelineError::Document(nr_shared::error::chain(&e).to_string()))
+            .map_err(|e| PipelineError::Document(chain(&e).to_string()))
     }
 
     /// The snapshots of `parse`'s page its task's selectors name, each read whole, all at once.
@@ -228,6 +243,23 @@ impl Pipeline {
             let body = self.read(&snapshot.storage_key).await?;
             Ok(Snapshot {
                 name: snapshot.name.clone(),
+                body,
+            })
+        }))
+        .await
+    }
+
+    /// The style sheets `parse`'s page links to, each read whole, all at once, when a format asked
+    /// of it is made by reading how the page `looks`; else none. A sheet not read fails the parse,
+    /// as its document would: the step stored it for this parse.
+    async fn sheets(&self, parse: &ParseSpec, looks: bool) -> Result<Vec<Sheet>, PipelineError> {
+        if !looks {
+            return Ok(Vec::new());
+        }
+        futures::future::try_join_all(parse.sheets.iter().map(|sheet| async move {
+            let body = self.read(&sheet.storage_key).await?;
+            Ok(Sheet {
+                url: sheet.url.clone(),
                 body,
             })
         }))
@@ -273,13 +305,16 @@ impl Pipeline {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let site = context
-            .site()
-            .ok_or_else(|| PipelineError::Unfit(format!("task {} has no plan", parse.task_id)))?;
         let asked = Asked {
             url: context.url.clone(),
-            site: site.clone(),
+            // A file uploaded has no plan, so no site.
+            site: context.site().cloned(),
             selectors: context.selectors.clone(),
+            looped: Action::captures(&context.actions)
+                .into_iter()
+                .filter(|capture| capture.looped.is_some())
+                .map(|capture| capture.name.to_string())
+                .collect(),
         };
         Ok((specs, asked))
     }

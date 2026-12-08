@@ -20,7 +20,7 @@ pub(crate) fn built_in() -> Arc<BrowserIdentity> {
 /// `state` as captured by the built-in identity, no hints asked.
 pub(crate) fn captured(state: SessionState) -> SessionCapture {
     SessionCapture {
-        identity: (*crate::engine::light::built_in_identity()).clone(),
+        identity: (*built_in()).clone(),
         asked_hints: BTreeMap::default(),
         state,
     }

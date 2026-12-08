@@ -51,8 +51,9 @@
 #   means   what the reply is, the strongest first: challenged, address-denied, blocked,
 #           rate-limited, refused, not-found, sent-home, error, incomplete. Without it the
 #           rule only names its vendor. address-denied: the site says it denies the address
-#           the visit came from (its country, its network), which through a seed is the
-#           exit refused on the site; any other denial is blocked, the site's.
+#           the visit came from (its country, its network), or its denial was measured to
+#           follow that address alone, which through a seed is the exit refused on the site;
+#           any other denial is blocked, the site's.
 #   check   with `challenged` (which names one) or `incomplete` only: the kind of check,
 #           by how it behaves and what it asks of a visitor, one checks.yaml declares
 #   of      own-request: the conditions are read, not of the page's reply and document, but
@@ -88,7 +89,8 @@
 #                                               (`next`, `continue`): the address asked, or
 #                                               its path on its site
 #             final_url: { matches: <pattern> } the address the reply finally came from
-#             asked_url: { matches: <pattern> } the address asked
+#             asked_url: { matches: <pattern> } the address asked (either pattern may be
+#                                               one of conditions.yaml, `$<id>`, below)
 #             live: true | false                the reply is (or is not) a live page: one a
 #                                               scraper runs (a browser's page, a renderer's)
 #                                               and measures as it loads. Whether it is still
@@ -105,7 +107,7 @@
 #                                               percent_of: <fact>, read once the document
 #                                               ended
 #             seen: <selector> [+ a count]      elements the selector finds (or the selector
-#                                               list lists.yaml writes, { list: <id> }),
+#                                               list lists.yaml writes, { list: <id> }, below),
 #                                               counted as the
 #                                               document streams: one at least, or at_least,
 #                                               at_most, is: <n>. A selector of an element by
@@ -119,13 +121,15 @@
 #                                               (unframed: true counts only those outside the
 #                                               page's frame, lists.yaml: page-frame)
 #             empty: <selector> [+ a count]     elements such a selector finds (of an element
-#                                               by itself) that show nothing: no shown text in
-#                                               them (a drawing's aside), nothing drawn; with
+#                                               by itself; or a list, as `seen` reads one)
+#                                               that show nothing: no shown text in them (a
+#                                               drawing's aside), nothing drawn; with
 #                                               holding: <selector>, only those that hold an
 #                                               element that other selector finds
-#             named: <pattern> [+ a count]      elements the pattern names: found in its
-#                                               class, its id, its tag name when a custom
-#                                               element's, or the symbol an svg `use` draws
+#             named: <pattern> [+ a count]      elements the pattern (or `$<id>`, below)
+#                                               names: found in its class, its id, its tag
+#                                               name when a custom element's, or the symbol
+#                                               an svg `use` draws
 #             body: { matches: <pattern> }      found somewhere in the document's text (read
 #                                               by the charset its reply named, as UTF-8),
 #                                               once it is whole
@@ -149,11 +153,23 @@
 #             not: <condition>                  it does not hold
 #
 # Patterns are the `regex` crate's (linear time: no lookaround, no backreference), found
-# anywhere in the text unless anchored; flags inline, `(?i)` for any case.
+# anywhere in the text unless anchored; flags inline, `(?i)` for any case. A pattern (a fact's
+# `matches`, `final_url`'s, `asked_url`'s, `named`, `body`'s) may name a pattern of
+# conditions.yaml instead, `$<id>` (a condition written as one string): words a rule reads
+# twice, in its sign and in its xpath as its decision, are written once there, by the name
+# both read, and the set compiles them once, as the xpath's matches() reads them (`\b` a word
+# boundary of ASCII); `body` and the fact `source`, which read bytes, from the same string as
+# a pattern of bytes (2026-12-08: logic fix). A part of a page that a rule's sign and its
+# decision both find is written once the same way: a selector list of lists.yaml, read by
+# `seen` or `empty` as { list: <id> } and by the xpath as list('<id>').
 #
 # Page facts and their tests (bounds in nr_scraper::judge's facts; a body that is no HTML
-# has none but `source`). "Shown": outside script, style, noscript, template, nav, select
-# and what the markup hides (lists.yaml: hiding-markup, unshown-content). Texts are squeezed (each run of white space one space, trimmed).
+# has none but `source`). "Shown": outside script, style, noscript, a template kept for later
+# and what the markup hides (lists.yaml: hiding-markup, unshown-content), read from the markup
+# alone: what a style sheet hides is shown to every fact. So a rule that refuses a page by what
+# it says (its title, headings or texts) takes those facts as its sign and decides by what the
+# parsed page shows (conditions.yaml: what a page says; 2026-12-07). Texts are squeezed
+# (each run of white space one space, trimmed).
 # Counts and flags are of the whole document; texts and lists of its first 64 KiB, the
 # content of its scripts and style sheets and what a tag carries beyond its first KiB not
 # counted, but noscripts, of the whole document.
@@ -323,10 +339,12 @@
         - { fact: prose_paragraphs, at_most: 1 }
         - { fact: declares_product, is: false }
     - any:
-        - &check-heading { fact: title, matches: '(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&''’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&''’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:(?:please\s+)?(?:robot check|robot or human|are you (?:a )?(?:human|robot)|just a moment|verify (?:that )?you(?: are|(?:''|’)re) (?:a )?human|human verification|captcha|security check|access to this page has been denied|pardon our interruption|attention required|安全验证|人机验证|请完成验证|验证码|вы не робот|проверка безопасности|подтвердите, что вы (?:не робот|человек))(?:\s+[\p{L}\p{N}]+)?[\s\p{P}]*(?:[|–—-].{0,40})?$)' }
-        - { fact: headings, matches: '(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&''’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&''’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:(?:please\s+)?(?:robot check|robot or human|are you (?:a )?(?:human|robot)|just a moment|verify (?:that )?you(?: are|(?:''|’)re) (?:a )?human|human verification|captcha|security check|access to this page has been denied|pardon our interruption|attention required|安全验证|人机验证|请完成验证|验证码|вы не робот|проверка безопасности|подтвердите, что вы (?:не робот|человек))(?:\s+[\p{L}\p{N}]+)?[\s\p{P}]*(?:[|–—-].{0,40})?$)' }
-        - { fact: title, matches: &verifying-words '(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&''’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&''’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?verifying (?:your |the )?(?:request|device|browser|connection)(?:\s+[\p{L}\p{N}]+)?[\s\p{P}]*(?:[|–—-].{0,40})?$' }
-        - { fact: headings, matches: *verifying-words }
+        - { fact: title, matches: $check-words }
+        - { fact: headings, matches: $check-words }
+        - { fact: title, matches: $verifying-words }
+        - { fact: headings, matches: $verifying-words }
+    - xpath: >-
+        ($titles[1] | $any-level-headings)[matches(squeeze(.), $check-words) or matches(squeeze(.), $verifying-words)]
 # Such a check often has no heading: a text it shows says it is verifying the visit, or
 # begins by saying the visitor may go on in a few seconds, on a page that shows little else.
 - id: challenge-text
@@ -337,8 +355,10 @@
     - *says-little
     - &shows-little { fact: shown_text, at_most: 2000 }
     - any:
-        - { fact: texts, matches: *verifying-words }
-        - { fact: texts, matches: '(?i)^\s*you(?:''|’)ll be able to continue in a few seconds\b' }
+        - { fact: texts, matches: $verifying-words }
+        - { fact: texts, matches: $continue-in-seconds }
+    - xpath: >-
+        $said-texts[matches(squeeze(.), $verifying-words) or matches(squeeze(.), $continue-in-seconds)]
 # A form that posts to a check: a challenge, a checkpoint or a captcha's address, on a page
 # that shows little.
 - id: check-form
@@ -423,9 +443,25 @@
     - *says-little
     - *nothing-to-fill
     - any:
-        - { fact: text, matches: '(?i)slide to (?:verify|complete|unlock)|drag the slider|slide the (?:puzzle|slider)|拖动滑块|向右滑动|滑动验证|сдвиньте ползун|передвиньте ползун|rotate the (?:image|picture|object)|turn the (?:image|picture)|旋转(?:图片|至正确)|поверните (?:изображение|картинку)|(?:click|tap) (?:on )?(?:all|each|the following|in order)|select all (?:images|squares)|请依次点击|点击下图|нажмите (?:на|по) (?:все|изображени)|(?:solve|answer|what is|calculate)\s+\d+\s*[+\-x×*÷/]\s*\d+|请计算|решите пример|сколько будет \d' }
+        - all:
+            - { fact: text, matches: $captcha-asks }
+            - xpath: matches(shown-text(/html/body), $captcha-asks)
         - { fact: shown_names, matches: '(?i)captcha.*audio|audio.*captcha' }
     - not: &captcha-vendor-scripts { fact: script_srcs, matches: *captcha-vendor-addresses }
+# A captcha the page draws in a frame over itself, at the punish page a call of its own was
+# answered with in place of its data (`/_____tmd_____/punish`, under the call's own path): the
+# page's own data is kept from the visitor, however much the page shows. aliexpress.us's home
+# page on a renderer, 2026-12-07: its feed's call answered so, the page drew the captcha's frame
+# over itself, at the end of its body (past what `frame_srcs` lists), and left the feed's one
+# loader standing. The punish follows the exit's address, not the visitor, so it denies the
+# address (2026-12-08: stock Linux Chrome, nothing paused, was punished through evomi-1/2/3 6 of
+# 6, a datacenter exit 2 of 2 and decodo-5 1 of 1, and through decodo-1/2/3/6/7 0 of 8; blocking
+# Baxia's own scripts, and asking again with the first visit's cookies, changed nothing). Read as
+# a captcha it marked no exit, and every route went on through evomi.
+- id: captcha-punish-frame
+  means: address-denied
+  when:
+    - seen: 'iframe[src*="/_____tmd_____/punish"]'
 # A 4xx whose whole reply is "Forbidden" denies access whatever its status (a 456, say): its
 # title, its first line shown, or the start of its body.
 - id: forbidden-title
@@ -433,14 +469,15 @@
   when:
     - status: [400, 499]
     - *site
-    - { fact: title, matches: '(?i)^forbidden\b' }
+    - { fact: title, matches: $forbidden-words }
 - id: forbidden-first-line
   means: blocked
   when:
     - status: [400, 499]
     - *site
     - *shows-little
-    - { fact: first_text, matches: '(?i)^forbidden\b' }
+    - { fact: first_text, matches: $forbidden-words }
+    - xpath: $said-texts[1][matches(squeeze(.), $forbidden-words)]
 - id: forbidden-start
   means: blocked
   when:
@@ -453,14 +490,30 @@
   means: error
   when:
     - *site
-    - &crash-headings { fact: headings, matches: '^Application error: a client-side exception has occurred' }
+    # A script shell as sent, a 2xx document that shows little and has scripts to run,
+    # refuses nothing by what it says (2026-12-07): its words may be those its scripts
+    # keep for later, hidden by a style sheet the markup does not hold (soundcloud.com's "update
+    # your browser" and network-error messages). It is incomplete (empty-shell) and judged as
+    # its scripts draw it. A challenge is never drawn, so the rules of a check read it as sent;
+    # a reply of another status is not drawn either.
+    - not: &shell-to-draw
+        all:
+          - status: [200, 299]
+          - &script-shell
+            all:
+              - { document: sent }
+              - *shows-little
+              - { fact: scripts, at_least: 1 }
+    - { fact: headings, matches: $crash-words }
+    - xpath: $crash-headings
 - id: rate-limit-heading
   means: rate-limited
   when:
     - *site
     - *says-little
-    - not: *crash-headings
-    - &rate-limit-headings { fact: top_headings, matches: '(?i)unusual traffic|too many requests|experiencing (?:unusually )?(?:high|heavy) (?:demand|traffic|volume)|no connections (?:are )?available|all (?:available )?connections\b.{0,60}\bin use' }
+    - not: *shell-to-draw
+    - { fact: top_headings, matches: $rate-limit-words }
+    - xpath: $rate-limit-headings and not($crash-headings)
 # Such a page often has no heading: a text it shows begins by saying so.
 - id: rate-limit-text
   means: rate-limited
@@ -468,8 +521,11 @@
     - *site
     - *says-little
     - *shows-little
-    - not: *crash-headings
-    - { fact: texts, matches: '(?i)^\s*(?:sorry[,!.]?\s+)?(?:we(?: are|(?:''|’)re)\s+(?:currently\s+)?)?(?:unusual traffic|too many requests|experiencing (?:unusually )?(?:high|heavy) (?:demand|traffic|volume))' }
+    - not: *shell-to-draw
+    - { fact: texts, matches: $rate-limit-said }
+    - xpath: >-
+        $said-texts[matches(squeeze(.), $rate-limit-said)]
+        and not($crash-headings)
 # A notice that the site is down for maintenance said by one of its first three texts, the
 # notice and nothing more.
 - id: maintenance-text
@@ -478,16 +534,19 @@
     - *site
     - *says-little
     - *shows-little
-    - not: *crash-headings
-    - { fact: first_texts, matches: &maintenance-notice '(?i)^(?:.{1,40}?[|:–—-]\s*)?(?:(?:sorry|oops)[,!.]*\s+)?(?:(?:(?:the|our|this)\s+)?(?:site|website|store|shop|system)\s+(?:is\s+)?(?:currently\s+)?(?:under|down for|undergoing)\s+(?:scheduled\s+)?maintenance\b|(?:we(?:''|’)re|we are)\s+(?:currently\s+)?(?:down for|undergoing|performing)\s+(?:scheduled\s+)?maintenance\b|(?:(?:scheduled|planned|system|site)\s+)?maintenance\s+(?:is\s+)?(?:in progress|under\s?way)[\s\p{P}]*$)' }
+    - not: *shell-to-draw
+    - { fact: first_texts, matches: $maintenance-notice }
+    - xpath: $said-texts[position() <= 3][matches(squeeze(.), $maintenance-notice)] and not($crash-headings)
 - id: access-denied-heading
   means: blocked
   when:
     - *site
     - *says-little
-    - not: *crash-headings
-    - not: *rate-limit-headings
-    - { fact: top_headings, matches: '(?i)\b(?:access (?:denied|restricted|blocked|refused)\b|(?:sorry[,!.]?\s+)?you(?: have|(?:''|’)ve) been blocked\b|(?:your )?connection has been suspended\b)' }
+    - not: *shell-to-draw
+    - { fact: top_headings, matches: $access-denied-words }
+    - xpath: >-
+        $top-headings[matches(squeeze(.), $access-denied-words)]
+        and not($crash-headings) and not($rate-limit-headings)
 # Such a page often has no heading: a text it shows begins by turning the visitor away.
 - id: access-denied-text
   means: blocked
@@ -495,9 +554,11 @@
     - *site
     - *says-little
     - *shows-little
-    - not: *crash-headings
-    - not: *rate-limit-headings
-    - { fact: texts, matches: '(?i)^\s*(?:access (?:denied|restricted|blocked|refused)\b|(?:sorry[,!.]?\s+)?you(?: have|(?:''|’)ve) been blocked\b|(?:your )?connection has been suspended\b)' }
+    - not: *shell-to-draw
+    - { fact: texts, matches: $access-denied-said }
+    - xpath: >-
+        $said-texts[matches(squeeze(.), $access-denied-said)]
+        and not($crash-headings) and not($rate-limit-headings)
 # A notice in place of the page that a robot's visit is not allowed, the site's own words,
 # with no field to fill: the visitor was turned away, whatever status it came with.
 - id: automated-access-denied
@@ -507,9 +568,11 @@
     - *says-little
     - *shows-little
     - *nothing-to-fill
-    - not: *crash-headings
-    - not: *rate-limit-headings
-    - { fact: texts, matches: '(?i)\bunauthori[sz]ed (?:(?:ai|automated|automatic) )?(?:agents?|bots?|robots?|crawlers?|scrapers?|scraping|crawling|automated access)\b|\b(?:ai agents?|bots?|robots?|crawlers?|scrapers?|automated (?:access|traffic|requests?|means|tools?|programs?|software))\b[^.]{0,60}?\b(?:(?:is|are) (?:not (?:allowed|permitted|authori[sz]ed)|prohibited|forbidden)|violates?\b|violating\b)' }
+    - not: *shell-to-draw
+    - { fact: texts, matches: $automated-access-words }
+    - xpath: >-
+        $said-texts[matches(squeeze(.), $automated-access-words)]
+        and not($crash-headings) and not($rate-limit-headings)
 # Sent from the page asked to a sign-in page (a path that names logging or signing in, which
 # the address asked did not) that says it asks for it because of bots.
 - id: sign-in-against-bots
@@ -517,9 +580,11 @@
   when:
     - *site
     - *shows-little
+    - not: *shell-to-draw
     - final_url: { matches: &sign-in-path '(?i)^[a-z][a-z0-9+.-]*://[^/?#]+/(?:[^?#]*/)?(?:log-?in|sign-?in)[^/?#]*(?:[/?#]|$)' }
     - not: { asked_url: { matches: *sign-in-path } }
-    - { fact: texts, matches: '(?i)\b(?:bots|bot traffic|scrapers|crawlers|automated (?:traffic|requests|access))\b' }
+    - { fact: texts, matches: $against-bots-words }
+    - xpath: $said-texts[matches(squeeze(.), $against-bots-words)]
 # Sent off the page asked to a sign-in page that carries the way back to it
 # (/accounts/login/?next=/someone/): the site turns the visitor away until it signs in,
 # whatever the page says. A sign-in page asked for itself is the page asked.
@@ -540,62 +605,70 @@
     - *says-little
     - *shows-little
     - any:
-        - { fact: title, matches: &not-in-region '(?i)\b(?:not available|unavailable) in your (?:region|country|location|area)\b' }
-        - { fact: headings, matches: *not-in-region }
+        - all:
+            - not: *shell-to-draw
+            - any:
+                - { fact: title, matches: $not-in-region }
+                - { fact: headings, matches: $not-in-region }
+            - xpath: >-
+                ($titles[1] | $any-level-headings)[matches(squeeze(.), $not-in-region)]
         - final_url: { matches: '(?i)^[a-z][a-z0-9+.-]*://[^/?#]+/(?:[^?#]*/)?[^/?#]*geo-?block' }
 # A failure is read where an error page puts its heading. "Not found" is the site's reply,
-# and is read before an error: "Error Page" headed "Page Not Found" is not found.
+# and is read before an error: "Error Page" headed "Page Not Found" is not found
+# (conditions.yaml: not-found-headings, read with what a failure's heading shows).
 - id: server-error-heading
   means: error
   when:
     - *site
     - *says-little
-    - not: &not-found-headings
-        any:
-          - { fact: error_headings, matches: '(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&''’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&''’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:(?:http\s*)?(?:error|status)\s*(?:code\s*)?:?\s*404(?:[^\p{L}\p{N}]|$)|404[\s\p{P}]*(?:(?:page )?not found|error\b|page\b|页面|找不到|错误|(?:seite )?nicht gefunden|(?:page )?introuvable)|(?:page|product|item) not found|not found\b|(?:this|the) page (?:doesn(?:''|’)t|does not|could not|cannot) (?:exist|be found)|we can(?:''|’)?t find (?:that|the|this) page)' }
-          - { fact: error_headings, matches: '(?i)^(?:.{1,40}?[|:–—-]\s*)?404[\s\p{P}]*(?:[|–—-].{0,40})?$' }
-    - &server-error-headings
-      any:
-        - { fact: error_headings, matches: '(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&''’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&''’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:(?:http\s*)?(?:error|status)\s*(?:code\s*)?:?\s*5\d\d(?:[^\p{L}\p{N}]|$)|5\d\d[\s\p{P}]*(?:internal server error|server error|bad gateway|gateway time-?out|service (?:temporarily )?unavailable|error\b|错误|服务器|内部|fehler|erreur)|internal server error|bad gateway|gateway time-?out|service (?:temporarily )?unavailable|temporarily unavailable|(?:we(?:''|’)ll be|be) right back|we(?:''|’)ll be back soon|backend fetch failed|error: the request could not be satisfied)' }
-        - { fact: error_headings, matches: *maintenance-notice }
-        - { fact: error_headings, matches: '(?i)^(?:.{1,40}?[|:–—-]\s*)?5\d\d[\s\p{P}]*(?:[|–—-].{0,40})?$' }
-        - { fact: error_headings, matches: '(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&''’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&''’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:(?:(?:unexpected )?application error|unhandled (?:runtime )?error)(?:[\s\p{P}]*(?:[|–—-].{0,40})?$|\s*:)|a client-side exception has occurred|(?:the )?app(?:lication)? (?:has )?crashed\b|chunkloaderror\b)' }
+    - not: *shell-to-draw
+    - any:
+        - { fact: error_headings, matches: $server-error-words }
+        - { fact: error_headings, matches: $maintenance-notice }
+        - { fact: error_headings, matches: $server-error-code }
+        - { fact: error_headings, matches: $app-error-words }
+    - xpath: $server-error-headings and not($not-found-headings)
 # A search or a listing that found nothing is the site's reply too, whole, though it may begin
 # by being sorry ("We're sorry. We were not able to find a match."): read before an error, as
-# not found is (conditions.yaml: no-results-said, read in the tree once the rest holds).
+# not found is (conditions.yaml: no-results-said).
 - id: error-page-heading
   means: error
   when:
     - *site
     - *says-little
-    - not: *not-found-headings
-    - &error-page-headings { fact: error_headings, matches: '(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&''’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&''’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:error(?:\s+page)?[\s\p{P}]*(?:[|–—-].{0,40})?$|something went wrong|oops\b|we(?:''|’)re sorry\b|sorry[,!.]?\s+something|ein fehler ist aufgetreten|une erreur (?:est survenue|s(?:''|’)est produite)|se ha producido un error|ha ocurrido un error|si è verificato un errore|ocorreu um erro|aplica(?:ção|cao) inexistente|(?:a )?página (?:não existe|inexistente)|er is (?:een fout opgetreden|iets misgegaan)|エラーが発生しました|出错了|發生錯誤|发生错误|(?:(?:es )?tut uns leid|(?:nous sommes )?désolée?s?|lo sentimos|(?:siamo )?spiacenti|desculpe|lamentamos|申し訳(?:ございません|ありません)|抱歉)[\s\p{P}]*(?:[|–—-].{0,40})?$)' }
-    - not: { xpath: $no-results-said }
+    - not: *shell-to-draw
+    - { fact: error_headings, matches: $error-page-words }
+    - xpath: $error-page-headings and not($not-found-headings) and not($no-results-said)
 # Sent to a consent address (a path that names consent, a privacy gate or a cookie wall,
 # the way back to the page in a parameter): a browser is to answer it.
 - id: consent-wall-needs-browser
   means: incomplete
   when:
     - *site
-    - final_url: { matches: '(?i)^[a-z][a-z0-9+.-]*://[^/?#]+/(?:[^?#]*/)?(?:consent|privacy-?gate|cookie-?wall)(?:[/?#]|$)' }
-    - final_url: { matches: '(?i)[?&][^=&#]*=(?:https?(?::|%3A)|%2F%2F)' }
+    - &consent-address
+      all:
+        - final_url: { matches: '(?i)^[a-z][a-z0-9+.-]*://[^/?#]+/(?:[^?#]*/)?(?:consent|privacy-?gate|cookie-?wall)(?:[/?#]|$)' }
+        - final_url: { matches: '(?i)[?&][^=&#]*=(?:https?(?::|%3A)|%2F%2F)' }
 # A notice in place of the page that it will not serve this browser, which another browser
-# may be shown.
+# may be shown; not a page that says little and heads a limit on traffic or a failure.
 - id: unsupported-browser
   means: blocked
   when:
     - *site
     - *shows-little
-    - not: *crash-headings
+    - not: *shell-to-draw
     - not:
         all:
           - { fact: prose_paragraphs, at_most: 1 }
           - { fact: declares_product, is: false }
-          - any: [*rate-limit-headings, *not-found-headings, *server-error-headings, *error-page-headings]
+          - xpath: $rate-limit-headings or $failure-headings
     - any:
-        - { fact: top_headings, matches: &unsupported-browser-words '(?i)\b(?:(?:upgrade|update) your (?:web )?browser|unsupported browser|browser (?:is )?(?:not supported|unsupported|out of date|outdated)|your browser is (?:too old|no longer supported)|(?:this|your) browser (?:is no longer|isn(?:''|’)t|is not) supported|browser not supported|(?:can|may) only be accessed (?:through|with|using|from|on) (?:a )?supported (?:web )?browsers?|please use a supported (?:web )?browser)\b' }
-        - { fact: headings, matches: *unsupported-browser-words }
-        - { fact: texts, matches: *unsupported-browser-words }
+        - { fact: top_headings, matches: $unsupported-browser-words }
+        - { fact: headings, matches: $unsupported-browser-words }
+        - { fact: texts, matches: $unsupported-browser-words }
+    - xpath: >-
+        ($titles[1] | $any-level-headings | $said-texts)[matches(squeeze(.), $unsupported-browser-words)]
+        and not($crash-headings)
 
 # --- Whether the page's content is all there: each rule is evidence that content is
 # missing, which a JavaScript engine is to draw (the light scraper renders the page, when it
@@ -613,14 +686,13 @@
         - all:
             - *shows-little
             - xpath: $consent-notices and shown-length(/html/body, $consent-notices) < 50
-# A document as sent showing little is its frame alone, a shell its scripts fill; one with no
-# script is all it will be, unless it shows nothing.
+# A document as sent showing little is its frame alone, a shell its scripts fill (a script
+# shell, which says nothing that refuses it: app-crashed); one with no script is all it will
+# be, unless it shows nothing.
 - id: empty-shell
   means: incomplete
   when:
-    - document: sent
-    - *shows-little
-    - any: [{ fact: scripts, at_least: 1 }, { fact: shown_text, is: 0 }]
+    - any: [*script-shell, { all: [{ document: sent }, { fact: shown_text, is: 0 }] }]
 # A page as sent that shows at most 300 characters and sends the visitor on: a refresh to an
 # address within 10 seconds, or an inline script that sets its location to one.
 - id: redirect-stub
@@ -648,7 +720,8 @@
   when:
     - *site
     - *says-little
-    - &content-failed-headings { fact: headings, matches: '(?i)^(?:(?:sorry|oops)[,!.]*\s+)?(?:(?:we(?:''|’)re|we are|we were|we)\s+)?(?:(?:currently|temporarily|now)\s+)?(?:unable to|not able to|can(?:not|(?:''|’)t)|could(?: not|n(?:''|’)t))\s+(?:display|show|load|retrieve|fetch|get)\b.{0,60}?\b(?:at (?:the|this) (?:moment|time)|right now)\b|^(?:(?:sorry|oops)[,!.]*\s+)?something went wrong (?:while |when )?(?:loading|retrieving|fetching|getting)\b' }
+    - &content-failed-headings { fact: headings, matches: $content-failed-words }
+    - xpath: $content-failed-headings
 # The same, while a data request to its own site was refused or reset and not answered since:
 # its content is kept from this visitor. A refusal alone is no evidence; the heading is. Only
 # a live page has its requests measured.
@@ -659,6 +732,7 @@
     - *says-little
     - { fact: own_data_refused, at_least: 1 }
     - *content-failed-headings
+    - xpath: $content-failed-headings
 # A page that is nothing but a captcha a vendor's script is still to draw needs its scripts.
 # As sent only: on a drawn page the script ran and drew its check.
 - id: captcha-unshown
@@ -684,7 +758,9 @@
 
 # A page that asks the visitor to choose a country or market first, in a browser: it shows
 # little but the choice, and its address, title, a heading or one of its first texts says so;
-# or a language first: its choices are languages and it holds next to nothing else.
+# or a language first: its choices are languages and it holds next to nothing else. Not one
+# that heads a crash, a limit on traffic or a failure, as it shows them (conditions.yaml:
+# chooser-page).
 - id: country-chooser
   means: challenged
   check: choose-market
@@ -698,24 +774,23 @@
         # settings the markup shows though a style sheet hides them: some 4,200 on a
         # language chooser measured.
         - { fact: unframed_shown_text, at_most: 5000 }
-        - not: { any: [*rate-limit-headings, *not-found-headings, *server-error-headings, *error-page-headings] }
         - any:
-            - final_url: { matches: '(?i)^[a-z][a-z0-9+.-]*://[^/?#]+/(?:[^?#]*/)?(?:(?:select|choose)-?(?:your-?)?(?:country|region|location|market)|country-?(?:selector|select|chooser|picker))(?:[/?#.]|$)' }
+            - final_url: { matches: $chooser-address }
             # Its title, a heading or one of its first texts says so (as the pass read
             # them: the first 32 headings and 64 texts of the window).
-            - { fact: title, matches: &chooser-words '(?i)\b(?:choose|select|pick)\s+(?:a\s+|an\s+|your\s+)?(?:country|region|location|market|shipping (?:country|destination))\b' }
-            - { fact: headings, matches: *chooser-words }
-            - { fact: texts, matches: *chooser-words }
+            - { fact: title, matches: $chooser-words }
+            - { fact: headings, matches: $chooser-words }
+            - { fact: texts, matches: $chooser-words }
             # Or it is a choice of languages (conditions.yaml: language-chooser): it says
             # so there, or an element carries a language as the pass reads one element by
             # itself: an hreflang (a link to the page in another language), a lang on a
             # choice. A choice told only by its address, its value or its text has no such
             # sign and is not asked.
-            - { fact: title, matches: &language-chooser-words '(?i)\b(?:choose|select|pick)\s+(?:a\s+|your\s+|the\s+)?(?:preferred\s+)?language\b' }
-            - { fact: headings, matches: *language-chooser-words }
-            - { fact: texts, matches: *language-chooser-words }
+            - { fact: title, matches: $language-chooser-words }
+            - { fact: headings, matches: $language-chooser-words }
+            - { fact: texts, matches: $language-chooser-words }
             - seen: '[hreflang], a[lang], button[lang], option[lang]'
-    - xpath: $chooser-is-page and not($crash-headings) and $chooser-said
+    - xpath: $chooser-page
     - xpath: $at-rest
 # The same page as a document no browser ran: the choice is a browser's to make.
 - id: country-chooser-needs-browser
@@ -725,7 +800,7 @@
     - live: false
     - *site
     - *chooser-shows-little
-    - xpath: $chooser-is-page and not($crash-headings) and $chooser-said
+    - xpath: $chooser-page
 # A consent platform's notice stands as a dialog over a live page that shows next to nothing
 # beside it, or the visitor was sent to a consent address with the way back in a parameter.
 - id: consent-wall
@@ -735,9 +810,7 @@
     - live: true
     - *site
     - any:
-        - all:
-            - final_url: { matches: '(?i)^[a-z][a-z0-9+.-]*://[^/?#]+/(?:[^?#]*/)?(?:consent|privacy-?gate|cookie-?wall)(?:[/?#]|$)' }
-            - final_url: { matches: '(?i)[?&][^=&#]*=(?:https?(?::|%3A)|%2F%2F)' }
+        - *consent-address
         - xpath: $consent-notice-over-nothing
 # Loaders brought back stand in a live page's view and the site refused the page's own data
 # requests: what they stand for will not come.
@@ -787,7 +860,7 @@
     - document: sent
     - *has-main
     - any:
-        - { named: &loader-names '(?i)skeleton|spinner|shimmer|loader|loading', at_least: 20 }
+        - { named: $loader-names, at_least: 20 }
         - &declared-loaders { seen: { list: declared-loaders } }
     - xpath: >-
         count($main-empty-loaders) >= 20
@@ -798,7 +871,7 @@
   when:
     - document: sent
     - &no-main { seen: { list: main-content }, is: 0 }
-    - { named: &skeleton-names '(?i)skeleton|shimmer', at_least: 3 }
+    - { named: $skeleton-names, at_least: 3 }
     - xpath: not(list('main-content'))
     - xpath: count($skeleton-loaders[not(ancestor-or-self::svg)][not(matches(., '\S'))]) >= 3
 # The main content as sent holds a blank skeleton or shimmer (one named so that holds no text
@@ -810,10 +883,24 @@
   when:
     - document: sent
     - *has-main
-    - { named: *skeleton-names }
+    - { named: $skeleton-names }
     - xpath: >-
         $skeleton-loaders[not(matches(., '\S'))][not(drawn(.))][not(ancestor-or-self::svg)]
         [ancestor-or-self::*[$is-main-content]]
+# Five items or more of one list in the main content as sent are copies of one placeholder: each
+# is or holds an element named a placeholder, skeleton, shimmer or loading, and all hold one same
+# text (a title the scripts write over, a "Loading..." for screen readers). The list its scripts
+# are still to fill, as `main-placeholder` says of a blank one. Items that hold different texts
+# are the list itself, whatever their names say (a gallery's `lazy-loading` items). A false call
+# as sent costs the light route one render (2026-12-08: logic fix, businessinsider's and target's
+# home pages as sent were judged whole and delivered with their placeholders).
+- id: list-placeholder-copies
+  means: incomplete
+  when:
+    - document: sent
+    - *has-main
+    - { named: $placeholder-names, at_least: 5 }
+    - xpath: copied-items(list('main-content'), $placeholders-named) >= 5
 # Values as sent still to be written by the page's scripts: three elements or more left empty
 # whose attribute holds the template a script fills (`${price.display.from}`), the place of a
 # price, a credit or a count. As sent, and on a renderer's page at rest, whose scripts may not
@@ -826,6 +913,22 @@
   when:
     - not: { runs: browser }
     - { empty: '[data-product-template*="${"]', at_least: 3 }
+# A rating or review count in the page content is a link with no destination, and the
+# document has no visible review body. Let the page's scripts draw the review section.
+# As sent only: sites can keep their reviews behind a control even after rendering.
+- id: review-preview-undrawn
+  means: incomplete
+  when:
+    - document: sent
+    - { fact: has_h1, is: true }
+    - { fact: scripts, at_least: 1 }
+    - seen: { list: review-count-links }
+    - xpath: >-
+        list('review-count-links')
+        [not(ancestor::*[$is-page-frame])][matches(shown-text(.), '[1-9]')]
+        and not(css('[itemprop~="reviewBody" i], [itemprop~="review" i] p,
+        section[id*="review" i] p, [role=region][id*="review" i] p')
+        [not(ancestor::*[$is-page-frame])][shown-length(.) > 0])
 # The main content as sent shows little (51 to 1,000 characters), at most a fifth of what the
 # page shows.
 - id: main-thin
@@ -846,10 +949,9 @@
   when:
     - document: sent
     - *has-main
-    - seen: '[src*="after=" i], [src*="before=" i], [src*="cursor=" i], [src*="offset=" i], [src*="page=" i]'
+    - seen: { list: next-part-sources }
     - xpath: >-
-        list('main-content')//*[@src][contains(local-name(), '-')]
-        [matches(@src, '[?&](after|before|cursor|offset|page)=', 'i')]
+        list('next-part-sources')[contains(local-name(), '-')][ancestor::*[$is-main-content]]
 # A component in the main content as sent that loads its content from an address shows
 # nothing yet and holds only loaders.
 - id: part-still-loading
@@ -858,7 +960,7 @@
     - document: sent
     - *has-main
     - empty: '[src]:not(script):not(iframe):not(frame):not(img):not(video):not(audio):not(source):not(track):not(embed):not(input)'
-    - any: [{ named: *loader-names }, *declared-loaders]
+    - any: [{ named: $loader-names }, *declared-loaders]
     - xpath: >-
         list('main-content')//*[@src][contains(local-name(), '-')]
         [not(@loading = 'lazy')][shown-length(., css('svg')) = 0]
@@ -928,8 +1030,7 @@
     - { fact: main_hidden_text, at_least: 200 }
     - xpath: $main-content-length <= 50
     - xpath: >-
-        word-count(joined-text(list('main-content'), css('script') | css('style') | css('noscript')
-        | css('template') | css('svg'))) >= 200
+        word-count(joined-text(list('main-content'), list('no-text-to-read') | css('svg'))) >= 200
 # A page as sent keeps 50 words or more in templates and hidden parts of its body, at least
 # half as many as it shows. Its sign: 50 characters of text kept in such places (lists.yaml:
 # parked-content), a tenth of what is shown (words to characters, with room).
@@ -956,12 +1057,12 @@
   means: incomplete
   when:
     - document: sent
-    - seen: 'template[for], div[hidden][id^="S:"]'
+    - seen: { list: streamed-parts }
     - xpath: >-
         word-count(joined-text(
-        css('template[for]')[not(@shadowrootmode or @shadowroot)][not(ancestor::template)]
+        list('streamed-parts')[self::template][not(@shadowrootmode or @shadowroot)][not(ancestor::template)]
         [@for = css('[id]')/@id]
-        | css('div[hidden][id^="S:"]')[concat('B:', substring-after(@id, 'S:')) = css('template[id^="B:"]')/@id],
+        | list('streamed-parts')[self::div][concat('B:', substring-after(@id, 'S:')) = css('template[id^="B:"]')/@id],
         css('script') | css('style'))) >= 50
 # The page's data as sent holds sentences the page does not show: five times the words it
 # shows.
@@ -972,7 +1073,7 @@
   when:
     - document: sent
     - *shows-little
-    - &data-scripts-seen { seen: 'script[type*="json" i]:not([src]):not([type*="ld+json" i])' }
+    - seen: { list: data-scripts }
     - xpath: >-
         $data-words-not-shown > 0
         and $data-words-not-shown >= 5 * distinct-word-count(shown-text(/html/body))
@@ -985,7 +1086,7 @@
     - document: sent
     - *shows-little
     - { fact: scripts, at_least: 1 }
-    - body: { matches: '\.(?:innerHTML|outerHTML|insertAdjacentHTML|append|appendChild|prepend|before|after|replaceWith|html|text)\s*\(|\.innerHTML\s*=|document\.write' }
+    - body: { matches: $html-writing-calls }
     - xpath: most-script-prose-words($html-writing-scripts) >= $script-words-needed
     - xpath: word-count(words-not-in(script-prose($html-writing-scripts), shown-text(/html/body))) >= $script-words-needed
 # Components as sent that carry their data and draw nothing: two at least, three for every
@@ -994,7 +1095,7 @@
   means: incomplete
   when:
     - document: sent
-    - &components-seen { seen: '[props], [data-props], [data-react-props]', at_least: 2 }
+    - &components-seen { seen: { list: prop-components }, at_least: 2 }
     - xpath: count($empty-components) >= 2
     - xpath: count($empty-components) >= 1.5 * count($components[matches(., '\S') or drawn(.)])
 - id: components-none-drawn
@@ -1020,7 +1121,7 @@
   when:
     - *no-browser
     - *has-main
-    - any: [{ named: *loader-names, at_least: 10 }, *declared-loaders]
+    - any: [{ named: $loader-names, at_least: 10 }, *declared-loaders]
     - xpath: $loading-list
 # Five items or more of a list in the main content came with a part still a blank skeleton.
 - id: list-partly-loading
@@ -1028,7 +1129,7 @@
   when:
     - *no-browser
     - *has-main
-    - { named: *skeleton-names, at_least: 5 }
+    - { named: $skeleton-names, at_least: 5 }
     - xpath: $partly-loading-list
 # Such a list, and the site refused the page's own data requests: its items will not come.
 - id: list-loading-data-refused
@@ -1037,25 +1138,48 @@
     - *no-browser
     - { fact: own_data_refused, at_least: 1 }
     - *has-main
-    - any: [{ named: *loader-names, at_least: 5 }, *declared-loaders]
+    - any: [{ named: $loader-names, at_least: 5 }, *declared-loaders]
     - xpath: $loading-list or $partly-loading-list
-# Ten blank placeholders stand alone where a list in the main content goes.
+# Ten blank placeholders stand alone where a list in the main content goes, not in the page's frame.
 - id: list-placeholders
   means: incomplete
   when:
     - *no-browser
     - *has-main
-    - any: [{ named: '(?i)skeleton|spinner|shimmer|loader|loading|animate-pulse', at_least: 10 }, *declared-loaders]
-    - xpath: placeholder-rows(list('main-content'), $placeholder-blocks) >= 10
+    - any: [{ named: $loader-names, at_least: 10 }, *declared-loaders]
+    - xpath: placeholder-rows(list('main-content'), $placeholder-blocks[not(ancestor::*[$is-page-frame])]) >= 10
 # A list as sent holds a template for its rows and shows nothing.
 # Its sign: a list that shows nothing and holds a template.
 - id: list-unstamped
   means: incomplete
   when:
     - document: sent
-    - { empty: 'table, tbody, ul, ol', holding: template }
+    - { empty: { list: list-containers }, holding: template }
     - xpath: >-
-        css('table, tbody, ul, ol')[template[not(@shadowrootmode or @shadowroot)][*]][shown-length(.) = 0]
+        list('list-containers')[template[not(@shadowrootmode or @shadowroot)][*]][shown-length(.) = 0]
+# A table as sent has an id and visible column headings, but no body rows. If the
+# page has scripts to run, let it populate the table before judging the result.
+- id: table-rows-undrawn
+  means: incomplete
+  when:
+    - document: sent
+    - { fact: scripts, at_least: 1 }
+    - seen: { list: tables-with-ids }
+    - xpath: >-
+        list('tables-with-ids')[not(ancestor::*[$is-page-frame])]
+        [count(thead/tr/th[shown-length(.) > 0]) >= 2][not(tbody/tr or tr)]
+# A chart mount point or a figure with a no-script image is empty as sent. Let the
+# page draw it before the usual readiness checks decide what is available.
+- id: figure-undrawn
+  means: incomplete
+  when:
+    - document: sent
+    - { fact: scripts, at_least: 1 }
+    - seen: { list: figure-mounts }
+    - xpath: >-
+        (list('figure-mounts')[self::div][@id] |
+        list('figure-mounts')[self::figure][.//noscript[contains(., '<img') or .//img]])
+        [not(ancestor::*[$is-page-frame])][shown-length(., .//figcaption) = 0][not(drawn(.))]
 # A list the page's JSON-LD as sent declares names 15 items the page does not show, three
 # for each one it shows.
 # Its sign is the rule's own measure read without the tree: the names the JSON-LD lists
@@ -1078,7 +1202,7 @@
     - document: sent
     - { fact: data_lists_ids, is: true }
     - xpath: >-
-        undrawn-listed-ids(css('script:not([src])[type*="json" i]:not([type*="ld+json" i])'), 1) >= 10
+        undrawn-listed-ids(list('data-scripts'), 1) >= 10
 # The tab a page as sent opens has an empty panel.
 # A tab in the page's frame is a menu's.
 - id: open-tab-empty
@@ -1086,12 +1210,12 @@
   when:
     - document: sent
     - live: false
-    - { seen: '[role=tab][aria-selected=true]', unframed: true }
-    - empty: '[role=tabpanel]'
+    - { seen: { list: open-tabs }, unframed: true }
+    - empty: { list: tab-panels }
     - xpath: >-
-        css('[role=tab][aria-selected=true]')
+        list('open-tabs')
         [not(ancestor::*[$is-page-frame])]/@aria-controls
-        = css('[role=tabpanel]')[not(matches(., '\S'))][not(drawn(.))]/@id
+        = list('tab-panels')[not(matches(., '\S'))][not(drawn(.))]/@id
 # The page says a part of it failed to load, beside a button to try again.
 # No cheap sign tells it (its words are found by a pattern over the bytes): as sent, asked
 # only of a page that shows little.
@@ -1099,7 +1223,7 @@
   means: incomplete
   when:
     - &drawn-or-shows-little { any: [{ document: drawn }, *shows-little] }
-    - body: { matches: '(?i:retry|try again)\s*<|(?:П|п)овторить\s*<|(?:П|п)опробовать (?:ещё|еще) раз\s*<' }
+    - body: { matches: $retry-words }
     - xpath: >-
-        css('button, [role=button]')[matches(squeeze(.), '^(?:retry|try again|повторить|попробовать (?:ещё|еще) раз)$', 'i')]
+        css('button, [role=button]')[matches(squeeze(.), $retry-words)]
         [matches(shown-text(..), "\b(?:failed to (?:load|fetch)|(?:could not|couldn['’]t|unable to|cannot|can['’]t) load|error loading)\b|не удалось загрузить", 'i')]

@@ -1,5 +1,7 @@
+use axum::http::StatusCode;
 use nr_shared::model::{EngineClass, Feature, FormatSpec};
 use nr_shared::registry::{Ladder, RegisteredParser, WarmPage};
+use strum::VariantArray as _;
 
 use super::*;
 use nr_testing::formats::{PAGE, SHEET};
@@ -50,7 +52,7 @@ fn snapshot(with_browser: bool, with_parser: bool) -> Snapshot {
                 vec![PAGE],
                 vec![DOC, PICTURE],
             )
-            .acting(&Verb::ALL),
+            .acting(Verb::VARIANTS),
         );
     }
     if with_parser {
@@ -223,9 +225,14 @@ fn only_the_kinds_the_ladder_lists_serve_a_request() {
     // A ladder none of whose kinds is registered serves nothing.
     let err = check(&s, Rungs::Ladder(&Ladder(vec![heavy_b()])), &[f(DOC)], &[]).unwrap_err();
     assert_eq!(err.code, "no_scrapers");
-    assert_eq!(
-        err.message,
-        "no scraper planner.ladder names is currently available"
+    assert!(
+        err.message.starts_with(
+            "no live scraper planner.ladder lists can serve a request; live scrapers: ["
+        ) && err
+            .message
+            .ends_with(&format!("planner.ladder: [{}]", heavy_b())),
+        "{}",
+        err.message
     );
     let err = check(
         &s,
@@ -234,8 +241,45 @@ fn only_the_kinds_the_ladder_lists_serve_a_request() {
         &[],
     )
     .unwrap_err();
-    assert_eq!(
-        err.message,
-        "no scraper planner.files_kind names is currently available"
+    assert!(
+        err.message.starts_with(&format!(
+            "planner.files_kind, {}, is not live or cannot serve a request; live scrapers: [",
+            heavy_b()
+        )),
+        "{}",
+        err.message
     );
+}
+
+#[test]
+fn an_uploaded_file_is_parsed_by_the_parsers_that_make_its_formats_of_its_kind() {
+    let s = snapshot(false, true);
+    let made = check_file(&s, &SHEET, &[f(TABLE_A)]).unwrap();
+    assert_eq!(made.len(), 1);
+    assert_eq!(
+        (made[0].parser.as_str(), &made[0].content, &made[0].formats),
+        ("parser-b", &SHEET, &vec![f(TABLE_A)])
+    );
+    // A format a parser makes, but not of this kind: the request's.
+    let refused = check_file(&s, &SHEET, &[f(TABLE_A), f(TEXT_A)]).unwrap_err();
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.code, "invalid_formats");
+    assert_eq!(
+        refused.message,
+        format!("text-a is not made of a file of the kind {SHEET}")
+    );
+    // A format no running producer makes at all: as a scrape's, naming those of the kind.
+    let unavailable = check_file(&s, &SHEET, &[f(WORDS)]).unwrap_err();
+    assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unavailable.code, "format_unavailable");
+    assert_eq!(
+        unavailable.message,
+        format!(
+            "no running service can currently produce: words-a; formats available now of a file \
+             of the kind {SHEET}: table-a"
+        )
+    );
+    // A scraper's own file is made of no upload.
+    let refused = check_file(&s, &PAGE, &[f(DOC)]).unwrap_err();
+    assert_eq!(refused.code, "invalid_formats");
 }

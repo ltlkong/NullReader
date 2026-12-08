@@ -12,12 +12,17 @@ pub enum NetError {
     Timeout,
     /// The host's name could not be resolved.
     Dns,
-    /// TCP connect to the origin failed.
+    /// TCP connect to the origin failed, or the proxy did not reach it (a tunnel it did not open for
+    /// another reason than its own refusal: [`crate::interfaces::client::tunnel_answer`]).
     Connect,
     /// The proxy itself could not be used.
     ProxyUnavailable,
-    /// The proxy answered but did not open the tunnel to this destination.
+    /// The proxy refused, by its own word, to open the tunnel to this destination: its provider's
+    /// rule for the site ([`crate::interfaces::client::tunnel_answer`]).
     ProxyConnect,
+    /// The proxy gave the tunnel up with its own server error: the destination not reached, the
+    /// step held up at its exit ([`crate::interfaces::client::tunnel_answer`]).
+    TunnelGaveUp,
     /// TLS failed: its handshake, or the certificate.
     Tls,
     /// Connection reset or closed mid-exchange.
@@ -32,6 +37,10 @@ pub enum NetError {
     Credentials,
     /// No request can be made of what was asked (its address builds none).
     Request,
+    /// A request that may go out only on a connection already open found none: the proxy or the
+    /// site closed the one kept, and nothing was sent
+    /// ([`crate::interfaces::tool::HttpRequest::kept_only`]).
+    NotKept,
     /// What the tool said tells none of these: its message is reported as it said it.
     Unknown,
 }
@@ -43,7 +52,9 @@ pub fn network(kind: NetError, message: &str, at: Attempt) -> Failure {
         NetError::ProxyConnect => FailureReason::ProxyConnect,
         NetError::Dns if at.used_proxy => FailureReason::ExitDns,
         NetError::Dns => FailureReason::NoSuchHost,
-        NetError::Connect | NetError::Reset | NetError::Body => FailureReason::Connect,
+        NetError::Connect | NetError::TunnelGaveUp | NetError::Reset | NetError::Body => {
+            FailureReason::Connect
+        }
         // The handshake is end to end with the origin even through a tunnel;
         // origins that reject a TLS fingerprint fail exactly here.
         NetError::Tls => FailureReason::Tls,
@@ -53,10 +64,13 @@ pub fn network(kind: NetError, message: &str, at: Attempt) -> Failure {
         // The site's answer, as a status that is no page would be.
         NetError::Redirects | NetError::Credentials => FailureReason::HttpStatus,
         NetError::Request => FailureReason::BadAddress,
+        // A warm route's kept connection is gone: never run on a new one in its place.
+        NetError::NotKept => FailureReason::NoParkedPage,
     };
     let failure = Failure::new(reason, message);
-    match reason {
-        FailureReason::Timeout => failure.waiting_on(WaitedOn::Site),
+    match (kind, reason) {
+        (NetError::TunnelGaveUp, _) => failure.waiting_on(WaitedOn::Exit),
+        (_, FailureReason::Timeout) => failure.waiting_on(WaitedOn::Site),
         _ => failure,
     }
 }

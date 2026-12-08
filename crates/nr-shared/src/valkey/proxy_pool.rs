@@ -12,23 +12,45 @@ use super::conn::Kv;
 use super::keys;
 use super::lua;
 use super::signals::{self, fields};
-use crate::bus::{BusError, Hear};
-use crate::model::{ExitBinding, GroupKey, ProxyKind, ProxySeed, ScraperKind};
+use crate::model::{GroupKey, ProxyKind, ProxyRef, ProxySeed, ScraperKind, SiteToken};
 use crate::proxy_pool::{
-    DOWN_MS, ExitBound, FIRST_REFUSED_MS, FIRST_SLOW_MS, LEFT_OUT_MS, MOST_REFUSED_MS,
-    MOST_SLOW_MS, MarkChange, MarkSet, ProxyState, ProxyStore, REFUSED_REMEMBERED_MS,
-    SLOW_REMEMBERED_MS, SeedMarks, SeedUsage, SeedWritten, SiteMark, USAGE_WINDOW_MS, ranked_speed,
-    usage_window,
+    DOWN_MS, ExitAddress, ExitBound, FIRST_REFUSED_MS, FIRST_SLOW_MS, LEFT_OUT_MS, Limits,
+    MOST_REFUSED_MS, MOST_SLOW_MS, MarkChange, MarkSet, Probe, ProxyState, ProxyStore,
+    REFUSED_REMEMBERED_MS, SLOW_REMEMBERED_MS, SeedMarks, SeedUsage, SeedWritten, SiteMark,
+    SiteTokens, TokenDrop, TokenTake, USAGE_WINDOW_MS, fresh_token, ranked_speed, usage_window,
 };
+use crate::stores::{BusError, Hear};
 
-static FASTEST_SCRIPT: LazyLock<Script> =
-    LazyLock::new(|| lua::script(&[include_str!("scripts/proxy_fastest.lua")]));
+static HEALTHY_SCRIPT: LazyLock<Script> =
+    LazyLock::new(|| lua::script(&[include_str!("scripts/proxy_healthy.lua")]));
 static LOAD_ONCE_SCRIPT: LazyLock<Script> =
     LazyLock::new(|| lua::script(&[include_str!("scripts/proxy_load_once.lua")]));
 pub(crate) static DOUBLING_SCRIPT: LazyLock<Script> =
     LazyLock::new(|| lua::script(&[include_str!("scripts/proxy_mark_doubling.lua")]));
 pub(crate) static FORGET_SCRIPT: LazyLock<Script> =
     LazyLock::new(|| lua::script(&[include_str!("scripts/proxy_marks_forget.lua")]));
+pub(crate) static LEFT_OUT_FORGET_SCRIPT: LazyLock<Script> =
+    LazyLock::new(|| lua::script(&[include_str!("scripts/proxy_left_out_forget.lua")]));
+static WRITE_SCRIPT: LazyLock<Script> =
+    LazyLock::new(|| lua::script(&[include_str!("scripts/proxy_write.lua")]));
+static DELETE_SCRIPT: LazyLock<Script> =
+    LazyLock::new(|| lua::script(&[include_str!("scripts/proxy_delete.lua")]));
+static USAGE_SCRIPT: LazyLock<Script> =
+    LazyLock::new(|| site_token_script(include_str!("scripts/proxy_usage.lua")));
+static TOKEN_TAKE_SCRIPT: LazyLock<Script> =
+    LazyLock::new(|| site_token_script(include_str!("scripts/site_token_take.lua")));
+pub(crate) static TOKEN_DROP_SCRIPT: LazyLock<Script> =
+    LazyLock::new(|| site_token_script(include_str!("scripts/site_token_drop.lua")));
+
+/// A script that reads or writes the site's tokens: the Lua they share, then `own`.
+fn site_token_script(own: &str) -> Script {
+    lua::script(&[
+        lua::EXIT_ADDRESS,
+        lua::ADDRESS_RUNNING,
+        lua::SITE_TOKEN,
+        own,
+    ])
+}
 
 /// The proxy pool's state in Valkey.
 #[derive(Debug, Clone)]
@@ -42,55 +64,32 @@ impl ValkeyProxyStore {
         Self { kv }
     }
 
-    /// The first `limit` ranked seeds, every one for 0.
-    async fn ranked(&self, limit: i64) -> Result<Vec<ProxyState>, BusError> {
-        let keys = [keys::PROXY_RANK.to_string(), keys::PROXY_SEEDS.to_string()];
-        let raw: Vec<Option<String>> = lua::call(&FASTEST_SCRIPT, &keys, &json!({"limit": limit}))
+    /// Write `state` in one step with its ranking and what its followers hear; when it was made from
+    /// the state read as `was`, only while the seed is stored so. Whether it was written.
+    async fn write(&self, state: &ProxyState, was: Option<&str>) -> Result<bool, BusError> {
+        let keys = [keys::PROXY_SEEDS.to_string(), keys::PROXY_RANK.to_string()];
+        let mut cfg = json!({
+            "id": state.seed.id,
+            "state": serde_json::to_string(state)?,
+            "speed": ranked_speed(state).map_or_else(String::new, |speed| speed.to_string()),
+        });
+        if let Some(was) = was {
+            cfg["was"] = was.into();
+        }
+        let written: u8 = lua::call(&WRITE_SCRIPT, &keys, &cfg)
             .invoke_async(&mut self.kv.conn())
             .await?;
-        raw.into_iter()
-            .flatten()
-            .map(|json| state_of(&json, "a ranked seed"))
-            .collect()
+        Ok(written == 1)
     }
 
-    /// Forget every mark on a deleted seed, and on the group of its own (the [`GroupKey`] of a seed
-    /// without a group).
-    async fn forget(&self, id: &str, own_group: &GroupKey) -> Result<(), BusError> {
-        let origins = self.marked_origins(None).await?;
-        let mut pipe = redis::pipe();
-        removed(&mut pipe, keys::PROXY_DOWN, id);
-        for origin in &origins {
-            removed(&mut pipe, &keys::proxy_origin_slowed(origin), id);
-            pipe.hdel(keys::proxy_origin_slow_wait(origin), id).ignore();
-            removed(&mut pipe, &keys::proxy_origin_refused(origin), id);
-            pipe.hdel(keys::proxy_origin_refused_wait(origin), id)
-                .ignore();
-            removed(
-                &mut pipe,
-                &keys::proxy_origin_left_out(origin),
-                own_group.as_str(),
-            );
-        }
-        let _: () = pipe.query_async(&mut self.kv.conn()).await?;
-        Ok(())
-    }
-
-    /// The sites with marks; with `now_ms`, only those with a mark that has not ended.
-    async fn marked_origins(&self, now_ms: Option<u64>) -> Result<Vec<String>, BusError> {
-        let mut conn = self.kv.conn();
-        let origins: Vec<String> = match now_ms {
-            Some(now) => {
-                let (origins,): (Vec<String>,) = redis::pipe()
-                    .zrembyscore(keys::PROXY_MARKED_ORIGINS, "-inf", now)
-                    .ignore()
-                    .zrangebyscore(keys::PROXY_MARKED_ORIGINS, format!("({now}"), "+inf")
-                    .query_async(&mut conn)
-                    .await?;
-                origins
-            }
-            None => conn.zrange(keys::PROXY_MARKED_ORIGINS, 0, -1).await?,
-        };
+    /// The sites with a mark that has not ended by `now_ms`; those ended are dropped.
+    async fn marked_origins(&self, now_ms: u64) -> Result<Vec<String>, BusError> {
+        let (origins,): (Vec<String>,) = redis::pipe()
+            .zrembyscore(keys::PROXY_MARKED_ORIGINS, "-inf", now_ms)
+            .ignore()
+            .zrangebyscore(keys::PROXY_MARKED_ORIGINS, format!("({now_ms}"), "+inf")
+            .query_async(&mut self.kv.conn())
+            .await?;
         Ok(origins)
     }
 }
@@ -115,18 +114,28 @@ impl ProxyStore for ValkeyProxyStore {
     }
 
     async fn put(&self, state: &ProxyState) -> Result<(), BusError> {
-        let json = serde_json::to_string(state)?;
-        let mut pipe = redis::pipe();
-        pipe.hset(keys::PROXY_SEEDS, &state.seed.id, &json).ignore();
-        match ranked_speed(state) {
-            Some(speed) => pipe.zadd(keys::PROXY_RANK, &state.seed.id, speed).ignore(),
-            None => pipe.zrem(keys::PROXY_RANK, &state.seed.id).ignore(),
-        };
-        pipe.publish(keys::CH_HELD_SEEDS, format!("{}\t{json}", state.seed.id))
-            .ignore();
-        let mut conn = self.kv.conn();
-        let _: () = pipe.query_async(&mut conn).await?;
+        self.write(state, None).await?;
         Ok(())
+    }
+
+    /// The state is read, the check folded into it here, and written only while the seed is
+    /// stored as read.
+    async fn checked(
+        &self,
+        probed: &ProxySeed,
+        check: Result<Probe, String>,
+        now_ms: u64,
+    ) -> Result<Option<ProxyState>, BusError> {
+        let raw: Option<String> = self.kv.conn().hget(keys::PROXY_SEEDS, &probed.id).await?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let stored = state_of(&raw, &probed.id)?;
+        if stored.seed != *probed {
+            return Ok(None);
+        }
+        let checked = stored.checked(check, now_ms);
+        Ok(self.write(&checked, Some(&raw)).await?.then_some(checked))
     }
 
     async fn put_if_absent(&self, state: &ProxyState) -> Result<bool, BusError> {
@@ -165,41 +174,50 @@ impl ProxyStore for ValkeyProxyStore {
     }
 
     async fn delete(&self, id: &str) -> Result<bool, BusError> {
-        let mut conn = self.kv.conn();
-        let (removed,): (u64,) = redis::pipe()
-            .hdel(keys::PROXY_SEEDS, id)
-            .zrem(keys::PROXY_RANK, id)
-            .ignore()
-            .hdel(keys::PROXY_LAST_USED, id)
-            .ignore()
-            .publish(keys::CH_HELD_SEEDS, id)
-            .ignore()
-            .query_async(&mut conn)
+        let keys = [
+            keys::PROXY_SEEDS.to_string(),
+            keys::PROXY_RANK.to_string(),
+            keys::PROXY_LAST_USED.to_string(),
+            keys::PROXY_DOWN.to_string(),
+            keys::PROXY_MARKED_ORIGINS.to_string(),
+            keys::PROXY_HELD_UP.to_string(),
+            keys::PROXY_HELD_UP_WAIT.to_string(),
+        ];
+        let cfg = json!({
+            "id": id,
+            "group": GroupKey::of(id, None).as_str(),
+            "slowed": keys::proxy_origin_slowed(""),
+            "slow_wait": keys::proxy_origin_slow_wait(""),
+            "refused": keys::proxy_origin_refused(""),
+            "refused_wait": keys::proxy_origin_refused_wait(""),
+            "left_out": keys::proxy_origin_left_out(""),
+        });
+        let removed: u8 = lua::call(&DELETE_SCRIPT, &keys, &cfg)
+            .invoke_async(&mut self.kv.conn())
             .await?;
-        self.forget(id, &GroupKey::of(id, None)).await?;
-        Ok(removed > 0)
-    }
-
-    async fn fastest(&self, limit: usize) -> Result<Vec<ProxyState>, BusError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        self.ranked(limit as i64).await
+        Ok(removed == 1)
     }
 
     async fn healthy(&self) -> Result<Vec<ProxyState>, BusError> {
-        self.ranked(0).await
+        let keys = [keys::PROXY_RANK.to_string(), keys::PROXY_SEEDS.to_string()];
+        let raw: Vec<Option<String>> = lua::call(&HEALTHY_SCRIPT, &keys, &json!({}))
+            .invoke_async(&mut self.kv.conn())
+            .await?;
+        raw.into_iter()
+            .flatten()
+            .map(|json| state_of(&json, "a ranked seed"))
+            .collect()
     }
 
     async fn record_use(
         &self,
-        id: &str,
+        address: &ExitAddress,
         group: &GroupKey,
         origin: &str,
         now_ms: u64,
     ) -> Result<(), BusError> {
         let mut pipe = redis::pipe();
-        count_use(&mut pipe, id, group, origin, now_ms);
+        count_use(&mut pipe, address, group, origin, now_ms);
         let mut conn = self.kv.conn();
         let _: () = pipe.query_async(&mut conn).await?;
         Ok(())
@@ -209,61 +227,42 @@ impl ProxyStore for ValkeyProxyStore {
         &self,
         seeds: &[&ProxySeed],
         origin: &str,
+        limits: Limits,
         now_ms: u64,
     ) -> Result<Vec<SeedUsage>, BusError> {
         if seeds.is_empty() {
             return Ok(Vec::new());
         }
         let window = usage_window(now_ms);
-        let mut counters: Vec<String> = seeds
+        let listed: Vec<serde_json::Value> = seeds
             .iter()
-            .map(|s| keys::proxy_usage(&s.id, origin, window))
+            .map(|seed| {
+                let group = seed.group_key();
+                json!({
+                    "id": seed.id,
+                    "window": seed.window_ms().map(|ms| ms.to_string()),
+                    "group": group
+                        .named()
+                        .then(|| keys::proxy_group_usage(&group, origin, window)),
+                })
+            })
             .collect();
-        let groups: Vec<GroupKey> = seeds.iter().map(|s| s.group_key()).collect();
-        counters.extend(
-            groups
-                .iter()
-                .filter(|g| g.named())
-                .map(|g| keys::proxy_group_usage(g, origin, window)),
-        );
-        let ids: Vec<&str> = seeds.iter().map(|s| s.id.as_str()).collect();
-        let mut pipe = redis::pipe();
-        // Explicit MGET / HMGET: the client sends GET / HGET for a single key, whose nil would not
-        // decode as one entry.
-        pipe.cmd("MGET")
-            .arg(&counters)
-            .cmd("HMGET")
-            .arg(keys::PROXY_LAST_USED)
-            .arg(&ids);
-        // The steps running through each seed: those whose lease is not over.
-        let after_now = format!("({now_ms}");
-        for id in &ids {
-            pipe.zcount(keys::proxy_running(id), &after_now, "+inf");
-        }
-        let replies: Vec<redis::Value> = pipe.query_async(&mut self.kv.conn()).await?;
-        let mut replies = replies.into_iter();
-        let counts: Vec<Option<u64>> = reply(&mut replies, "the usage counters")?;
-        let last_used: Vec<Option<u64>> = reply(&mut replies, keys::PROXY_LAST_USED)?;
-        let (own, of_groups) = counts.split_at(seeds.len().min(counts.len()));
-        let mut of_groups = of_groups.iter();
-        let mut usage = Vec::with_capacity(seeds.len());
-        for (((seed, group), used), last_used_ms) in
-            seeds.iter().zip(&groups).zip(own).zip(last_used)
-        {
-            let used = used.unwrap_or_default();
-            let group_used = if group.named() {
-                of_groups.next().copied().flatten().unwrap_or_default()
-            } else {
-                used
-            };
-            usage.push(SeedUsage {
+        let mut cfg = token_cfg(origin, limits, now_ms);
+        cfg["seeds"] = listed.into();
+        let key = keys::site_tokens(origin);
+        let read: Vec<(u64, u64, u64, i64)> =
+            lua::call(&USAGE_SCRIPT, std::slice::from_ref(&key), &cfg)
+                .invoke_async(&mut self.kv.conn())
+                .await?;
+        Ok(read
+            .into_iter()
+            .map(|(used, group_used, running, last_used)| SeedUsage {
                 used,
                 group_used,
-                last_used_at_ms: last_used_ms,
-                running: reply(&mut replies, &keys::proxy_running(&seed.id))?,
-            });
-        }
-        Ok(usage)
+                last_used_at_ms: u64::try_from(last_used).ok(),
+                running,
+            })
+            .collect())
     }
 
     async fn slow(
@@ -280,6 +279,48 @@ impl ProxyStore for ValkeyProxyStore {
 
     async fn refuse(&self, id: &str, origin: &str, now_ms: u64) -> Result<u64, BusError> {
         Ok(refuse_call(id, origin, now_ms)
+            .invoke_async(&mut self.kv.conn())
+            .await?)
+    }
+
+    async fn take_token(&self, take: &TokenTake<'_>, now_ms: u64) -> Result<SiteToken, BusError> {
+        let key = keys::site_tokens(take.origin);
+        let mut cfg = token_cfg(take.origin, take.limits, now_ms);
+        cfg["seed"] = take.seed.into();
+        cfg["window"] = take.window_ms.to_string().into();
+        cfg["needs"] = take.needs_until_ms.to_string().into();
+        cfg["avoid"] = take
+            .avoid
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .into();
+        cfg["fresh"] = fresh_token().into();
+        cfg["ends"] = now_ms.saturating_add(take.window_ms).to_string().into();
+        let (token, given_at_ms): (String, u64) =
+            lua::call(&TOKEN_TAKE_SCRIPT, std::slice::from_ref(&key), &cfg)
+                .invoke_async(&mut self.kv.conn())
+                .await?;
+        Ok(SiteToken { token, given_at_ms })
+    }
+
+    async fn drop_token(&self, drop: &TokenDrop) -> Result<bool, BusError> {
+        let dropped: u8 = drop_token_call(drop)
+            .invoke_async(&mut self.kv.conn())
+            .await?;
+        Ok(dropped == 1)
+    }
+
+    /// The tokens whose window ended are gone: each field expires with its window.
+    async fn site_tokens(&self, origin: &str) -> Result<SiteTokens, BusError> {
+        let addresses: Vec<String> = self.kv.conn().hkeys(keys::site_tokens(origin)).await?;
+        Ok(SiteTokens(
+            addresses.iter().map(|a| ExitAddress::from_key(a)).collect(),
+        ))
+    }
+
+    async fn held_up(&self, id: &str, now_ms: u64) -> Result<u64, BusError> {
+        Ok(held_up_call(id, now_ms)
             .invoke_async(&mut self.kv.conn())
             .await?)
     }
@@ -309,6 +350,13 @@ impl ProxyStore for ValkeyProxyStore {
         Ok(())
     }
 
+    async fn forget_left_out(&self, group: &GroupKey, origin: &str) -> Result<bool, BusError> {
+        let forgot: u8 = forget_left_out_call(group, origin)
+            .invoke_async(&mut self.kv.conn())
+            .await?;
+        Ok(forgot == 1)
+    }
+
     async fn marks(&self, sets: &[MarkSet]) -> Result<Vec<HashMap<String, u64>>, BusError> {
         let mut pipe = redis::pipe();
         for set in sets {
@@ -326,11 +374,16 @@ impl ProxyStore for ValkeyProxyStore {
         if seeds.is_empty() {
             return Ok(Vec::new());
         }
-        let origins = self.marked_origins(Some(now_ms)).await?;
+        let origins = self.marked_origins(now_ms).await?;
         let ids: Vec<&str> = seeds.iter().map(|(id, _)| *id).collect();
         let groups: Vec<&str> = seeds.iter().map(|(_, group)| group.as_str()).collect();
         let mut pipe = redis::pipe();
-        pipe.cmd("HMGET").arg(keys::PROXY_DOWN).arg(&ids);
+        pipe.cmd("HMGET")
+            .arg(keys::PROXY_DOWN)
+            .arg(&ids)
+            .cmd("HMGET")
+            .arg(keys::PROXY_HELD_UP)
+            .arg(&ids);
         for origin in &origins {
             pipe.cmd("HMGET")
                 .arg(keys::proxy_origin_slowed(origin))
@@ -346,13 +399,15 @@ impl ProxyStore for ValkeyProxyStore {
         let lists: Vec<Vec<Option<u64>>> = pipe.query_async(&mut conn).await?;
         let mut marks: Vec<SeedMarks> = lists[0]
             .iter()
-            .map(|down| SeedMarks {
+            .zip(&lists[1])
+            .map(|(down, held_up)| SeedMarks {
                 down_ends_at_ms: *down,
+                held_up_ends_at_ms: *held_up,
                 ..SeedMarks::default()
             })
             .collect();
         for (origin, [slowed, refused, left_out]) in
-            origins.iter().zip(lists[1..].as_chunks::<3>().0)
+            origins.iter().zip(lists[2..].as_chunks::<3>().0)
         {
             for (i, m) in marks.iter_mut().enumerate() {
                 if let Some(ends_at_ms) = slowed[i] {
@@ -387,7 +442,7 @@ impl ProxyStore for ValkeyProxyStore {
         &self,
         kind: &ScraperKind,
         origin: &str,
-    ) -> Result<Option<(ExitBinding, Option<u64>)>, BusError> {
+    ) -> Result<Option<(ProxyRef, Option<u64>)>, BusError> {
         let key = keys::exit_of_origin(kind, origin);
         let (value, left): (Option<String>, i64) = redis::pipe()
             .get(&key)
@@ -406,7 +461,7 @@ impl ProxyStore for ValkeyProxyStore {
         &self,
         kind: &ScraperKind,
         origin: &str,
-        binding: &ExitBinding,
+        binding: &ProxyRef,
         ttl_ms: u64,
     ) -> Result<(), BusError> {
         let mut pipe = redis::pipe();
@@ -438,11 +493,27 @@ impl ProxyStore for ValkeyProxyStore {
 /// How long a usage counter is kept: two windows.
 pub(crate) const USAGE_KEPT_MS: u64 = USAGE_WINDOW_MS * 2;
 
-/// The counters one use of seed `id` (in `group`) against `origin` increments, each kept
-/// [`USAGE_KEPT_MS`].
-pub(crate) fn usage_counters(id: &str, group: &GroupKey, origin: &str, now_ms: u64) -> Vec<String> {
+/// What the scripts that choose a site's token read of an address's use against `origin` now: the
+/// counters' start this window and the limits.
+fn token_cfg(origin: &str, limits: Limits, now_ms: u64) -> serde_json::Value {
+    json!({
+        "uses_on": keys::proxy_usage_on(origin, usage_window(now_ms)),
+        "site_limit": limits.site.to_string(),
+        "running_limit": limits.running.to_string(),
+        "now": now_ms.to_string(),
+    })
+}
+
+/// The counters one use of an exit's address (of a seed in `group`) against `origin` increments,
+/// each kept [`USAGE_KEPT_MS`].
+pub(crate) fn usage_counters(
+    address: &ExitAddress,
+    group: &GroupKey,
+    origin: &str,
+    now_ms: u64,
+) -> Vec<String> {
     let window = usage_window(now_ms);
-    std::iter::once(keys::proxy_usage(id, origin, window))
+    std::iter::once(keys::proxy_usage(address, origin, window))
         .chain(
             group
                 .named()
@@ -452,14 +523,21 @@ pub(crate) fn usage_counters(id: &str, group: &GroupKey, origin: &str, now_ms: u
 }
 
 /// The commands of [`ProxyStore::record_use`], added to `pipe`.
-fn count_use(pipe: &mut redis::Pipeline, id: &str, group: &GroupKey, origin: &str, now_ms: u64) {
-    for key in usage_counters(id, group, origin, now_ms) {
+fn count_use(
+    pipe: &mut redis::Pipeline,
+    address: &ExitAddress,
+    group: &GroupKey,
+    origin: &str,
+    now_ms: u64,
+) {
+    for key in usage_counters(address, group, origin, now_ms) {
         pipe.incr(&key, 1)
             .ignore()
             .pexpire(&key, USAGE_KEPT_MS as i64)
             .ignore();
     }
-    pipe.hset(keys::PROXY_LAST_USED, id, now_ms).ignore();
+    pipe.hset(keys::PROXY_LAST_USED, address.seed(), now_ms)
+        .ignore();
 }
 
 /// A mark that doubles, as [`DOUBLING_SCRIPT`] sets it.
@@ -472,17 +550,19 @@ struct Doubling {
     never_on: Option<ProxyKind>,
 }
 
-/// A slowing: a site's rate limit, on any seed.
+/// A slowing: a site's rate limit, on any seed but a rotating one, whose site token is dropped
+/// instead (`tasks::ends::Row::drops_site_token`).
 const SLOWING: Doubling = Doubling {
     mark: keys::proxy_origin_slowed,
     last: keys::proxy_origin_slow_wait,
     first_ms: FIRST_SLOW_MS,
     most_ms: MOST_SLOW_MS,
     remembered_ms: SLOW_REMEMBERED_MS,
-    never_on: None,
+    never_on: Some(ProxyKind::Rotating),
 };
 
-/// A refusal: a site refused the seed, blaming the exit.
+/// A refusal: a site denied the seed's address; never on a rotating seed, whose site token is
+/// dropped instead.
 const REFUSAL: Doubling = Doubling {
     mark: keys::proxy_origin_refused,
     last: keys::proxy_origin_refused_wait,
@@ -492,9 +572,30 @@ const REFUSAL: Doubling = Doubling {
     never_on: Some(ProxyKind::Rotating),
 };
 
+/// A seed held up: its proxy held a step up on the way to a site, any site. Marked on every site,
+/// so on no origin of its own.
+const HELD_UP: Doubling = Doubling {
+    mark: held_up_hash,
+    last: held_up_wait_hash,
+    first_ms: FIRST_SLOW_MS,
+    most_ms: MOST_SLOW_MS,
+    remembered_ms: SLOW_REMEMBERED_MS,
+    never_on: None,
+};
+
+/// The hash of the seeds held up, on every site whatever the origin.
+fn held_up_hash(_: &str) -> String {
+    keys::PROXY_HELD_UP.to_string()
+}
+
+/// The hash of the held-up marks' last lengths, on every site whatever the origin.
+fn held_up_wait_hash(_: &str) -> String {
+    keys::PROXY_HELD_UP_WAIT.to_string()
+}
+
 impl Doubling {
-    /// One call of [`DOUBLING_SCRIPT`] that sets it on seed `id` on `origin` for the length the
-    /// site said, if it said one.
+    /// One call of [`DOUBLING_SCRIPT`] that sets it on seed `id` on `origin` (`""`: every site)
+    /// for the length the site said, if it said one.
     fn call(
         &self,
         id: &str,
@@ -538,7 +639,14 @@ pub(crate) fn refuse_call(id: &str, origin: &str, now_ms: u64) -> ScriptInvocati
     REFUSAL.call(id, origin, None, now_ms)
 }
 
-/// [`ProxyStore::passed`] as one call of [`FORGET_SCRIPT`], over every mark that doubles.
+/// [`ProxyStore::held_up`] as one call of [`DOUBLING_SCRIPT`]: replies how long the mark is set
+/// for.
+pub(crate) fn held_up_call(id: &str, now_ms: u64) -> ScriptInvocation<'static> {
+    HELD_UP.call(id, "", None, now_ms)
+}
+
+/// [`ProxyStore::passed`] as one call of [`FORGET_SCRIPT`], over every mark that doubles on the site
+/// (a seed held up stays so).
 pub(crate) fn passed_call(id: &str, origin: &str, started_at_ms: u64) -> ScriptInvocation<'static> {
     let keys: Vec<String> = [SLOWING, REFUSAL]
         .iter()
@@ -548,12 +656,12 @@ pub(crate) fn passed_call(id: &str, origin: &str, started_at_ms: u64) -> ScriptI
     lua::call(&FORGET_SCRIPT, &keys, &cfg)
 }
 
-/// The commands of [`ProxyStore::down`].
+/// The commands of [`ProxyStore::down`], one transaction.
 pub(crate) fn down_cmds(id: &str, now_ms: u64) -> Vec<Cmd> {
-    set_for(keys::PROXY_DOWN, id, DOWN_MS, now_ms)
+    transaction(set_for(keys::PROXY_DOWN, id, DOWN_MS, now_ms))
 }
 
-/// The commands of [`ProxyStore::leave_out`].
+/// The commands of [`ProxyStore::leave_out`], one transaction.
 pub(crate) fn left_out_cmds(group: &GroupKey, origin: &str, now_ms: u64) -> Vec<Cmd> {
     let mut cmds = set_for(
         &keys::proxy_origin_left_out(origin),
@@ -574,14 +682,30 @@ pub(crate) fn left_out_cmds(group: &GroupKey, origin: &str, now_ms: u64) -> Vec<
         .arg(now_ms);
     cmds.push(marked);
     cmds.push(ended);
-    cmds
+    transaction(cmds)
 }
 
-/// The commands of [`ProxyStore::bind_origin`].
+/// [`ProxyStore::forget_left_out`] as one call of [`LEFT_OUT_FORGET_SCRIPT`]: replies 1 when the
+/// group was left out on the site.
+pub(crate) fn forget_left_out_call(group: &GroupKey, origin: &str) -> ScriptInvocation<'static> {
+    let keys = [keys::proxy_origin_left_out(origin)];
+    let cfg = json!({"group": group.as_str()});
+    lua::call(&LEFT_OUT_FORGET_SCRIPT, &keys, &cfg)
+}
+
+/// [`ProxyStore::drop_token`] as one call of [`TOKEN_DROP_SCRIPT`]: replies 1 when it was the
+/// site's.
+pub(crate) fn drop_token_call(drop: &TokenDrop) -> ScriptInvocation<'static> {
+    let keys = [keys::site_tokens(&drop.origin)];
+    let cfg = json!({"address": drop.address.to_string()});
+    lua::call(&TOKEN_DROP_SCRIPT, &keys, &cfg)
+}
+
+/// The commands of [`ProxyStore::bind_origin`], one transaction.
 pub(crate) fn bind_cmds(
     kind: &ScraperKind,
     origin: &str,
-    binding: &ExitBinding,
+    binding: &ProxyRef,
     ttl_ms: u64,
 ) -> Result<Vec<Cmd>, BusError> {
     let key = keys::exit_of_origin(kind, origin);
@@ -592,21 +716,17 @@ pub(crate) fn bind_cmds(
     publish
         .arg(keys::CH_HELD_EXITS)
         .arg(format!("{key}\t{ttl_ms}\t{value}"));
-    Ok(vec![set, publish])
+    Ok(transaction(vec![set, publish]))
 }
 
-/// The next of a pipeline's `replies` as `T`.
-fn reply<T: redis::FromRedisValue>(
-    replies: &mut impl Iterator<Item = redis::Value>,
-    of: &str,
-) -> Result<T, BusError> {
-    redis::from_redis_value(replies.next().unwrap_or(redis::Value::Nil)).map_err(|err| {
-        BusError::Decode {
-            key: of.to_string(),
-            what: "not the reply it should be".into(),
-            source: Some(err.into()),
-        }
-    })
+/// `cmds`, a write and what says it, as one transaction (`MULTI` ... `EXEC`): sent alone or among
+/// other commands, no other client's write of the same comes between, so the followers hear the
+/// writes in the order they were made and keep what is stored.
+fn transaction(cmds: Vec<Cmd>) -> Vec<Cmd> {
+    std::iter::once(redis::cmd("MULTI"))
+        .chain(cmds)
+        .chain(std::iter::once(redis::cmd("EXEC")))
+        .collect()
 }
 
 /// The hash a set of marks is kept in.
@@ -614,6 +734,7 @@ fn hash(set: &MarkSet) -> String {
     match set {
         MarkSet::LeftOut(origin) => keys::proxy_origin_left_out(origin),
         MarkSet::Down => keys::PROXY_DOWN.to_string(),
+        MarkSet::HeldUp => keys::PROXY_HELD_UP.to_string(),
         MarkSet::Slowed(origin) => keys::proxy_origin_slowed(origin),
         MarkSet::Refused(origin) => keys::proxy_origin_refused(origin),
     }
@@ -623,6 +744,8 @@ fn hash(set: &MarkSet) -> String {
 fn set_of(hash: &str) -> Option<MarkSet> {
     if hash == keys::PROXY_DOWN {
         Some(MarkSet::Down)
+    } else if hash == keys::PROXY_HELD_UP {
+        Some(MarkSet::HeldUp)
     } else if let Some(origin) = hash.strip_prefix(&keys::proxy_origin_slowed("")) {
         Some(MarkSet::Slowed(origin.to_string()))
     } else if let Some(origin) = hash.strip_prefix(&keys::proxy_origin_refused("")) {
@@ -651,25 +774,14 @@ fn set_for(hash: &str, field: &str, for_ms: u64, now_ms: u64) -> Vec<Cmd> {
     vec![set, publish]
 }
 
-/// Remove `field` of `hash`, and say so.
-fn removed(pipe: &mut redis::Pipeline, hash: &str, field: &str) {
-    pipe.hdel(hash, field)
-        .ignore()
-        .publish(keys::CH_HELD_MARKS, format!("{hash}\t{field}"))
-        .ignore();
-}
-
 /// A binding read or heard: its JSON, and the ms it has left; none when gone.
-fn kept(
-    value: &str,
-    left_ms: i64,
-) -> Result<Option<(ExitBinding, Option<u64>)>, serde_json::Error> {
+fn kept(value: &str, left_ms: i64) -> Result<Option<(ProxyRef, Option<u64>)>, serde_json::Error> {
     let left = match left_ms {
         ..-1 => return Ok(None),
         -1 => None,
         left => Some(left as u64),
     };
-    let binding = serde_json::from_str::<ExitBinding>(value)?;
+    let binding = serde_json::from_str::<ProxyRef>(value)?;
     Ok(Some((binding, left)))
 }
 

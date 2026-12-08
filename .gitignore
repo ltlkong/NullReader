@@ -5,3 +5,5 @@
 .DS_Store
 config.yaml
 /seed/proxies.yaml
+# TypeScript's incremental build state.
+/frontend/studio/tsconfig.tsbuildinfo

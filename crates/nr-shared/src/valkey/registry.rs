@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use super::conn::Kv;
 use super::keys;
 use super::signals;
-use crate::bus::{BusError, Hear};
 use crate::registry::{Loaded, Registration, RegistryStore, Said};
+use crate::stores::{BusError, Hear};
 
 /// The registrations in Valkey.
 #[derive(Debug, Clone)]

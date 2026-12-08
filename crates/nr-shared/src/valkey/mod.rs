@@ -19,7 +19,7 @@ mod tasks;
 mod templates;
 
 pub use conn::{Counts, Kv, KvConn, Traffic};
-pub use counts::ValkeyHourCountStore;
+pub use counts::ValkeyMinuteCountStore;
 pub use element_traces::ValkeyElementTraceStore;
 pub use learning::ValkeyLearningStore;
 pub use lease::ValkeyLeaseStore;

@@ -6,11 +6,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use nr_shared::sched::Failed;
-use nr_shared::storage_key;
 use nr_shared::tasks::SyncDue;
+use nr_testing::machine::places;
 use object_store::path::Path;
 use object_store::{Attribute, Attributes, ObjectStore, ObjectStoreExt, PutOptions};
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::memory::{REMOTE, Refusing, artifact, fixture, holds, memory};
@@ -51,7 +50,7 @@ async fn read(blob: super::service::OpenBlob) -> String {
 #[tokio::test]
 async fn a_tasks_artifacts_all_land_on_the_store_its_id_picks() {
     let fx = fixture(&["l1", "l2", "l3"], false);
-    let task = Uuid::now_v7();
+    let task = nr_shared::time::Clock::Wall.new_id();
     let first = fx.put(&artifact(task, 1), "one").await;
     for step in 2..8 {
         assert_eq!(fx.put(&artifact(task, step), "more").await, first);
@@ -68,7 +67,7 @@ async fn placement_depends_only_on_the_key_and_the_ids_and_uses_every_store() {
     let other = fixture(&["l1", "l2", "l3"], false);
     let mut used = BTreeSet::new();
     for _ in 0..64 {
-        let task = Uuid::now_v7();
+        let task = nr_shared::time::Clock::Wall.new_id();
         let key = artifact(task, 1);
         let a = one.put(&key, "x").await;
         assert_eq!(a, other.put(&key, "x").await, "same ids, same place");
@@ -78,7 +77,7 @@ async fn placement_depends_only_on_the_key_and_the_ids_and_uses_every_store() {
     assert_eq!(used.len(), 3, "tasks are spread over all the local stores");
 
     // A key with no task (a session bundle) is placed by the key itself.
-    let bundle = storage_key::session(NOON);
+    let bundle = nr_shared::storage::key::session(NOON);
     let at = one.put(&bundle, "bundle").await;
     assert_eq!(at, one.storage.storages().pick_local(bundle.as_bytes()));
     assert_eq!(at, other.put(&bundle, "bundle").await);
@@ -88,7 +87,9 @@ async fn placement_depends_only_on_the_key_and_the_ids_and_uses_every_store() {
 async fn placement_never_picks_the_remote_store() {
     let fx = fixture(&["l1", "l2"], true);
     for _ in 0..32 {
-        let store = fx.put(&artifact(Uuid::now_v7(), 1), "x").await;
+        let store = fx
+            .put(&artifact(nr_shared::time::Clock::Wall.new_id(), 1), "x")
+            .await;
         assert!(store == "l1" || store == "l2");
     }
     assert!(keys_in(&fx.remote).await.is_empty());
@@ -125,13 +126,13 @@ fn a_store_that_did_not_answer_is_not_reached_and_an_unknown_one_is_a_fault() {
 #[tokio::test]
 async fn an_object_is_read_where_its_key_places_it_with_its_content_type() {
     let fx = fixture(&["l1", "l2", "l3"], true);
-    let key = artifact(Uuid::now_v7(), 1);
+    let key = artifact(nr_shared::time::Clock::Wall.new_id(), 1);
     fx.put(&key, "from staging").await;
     let blob = fx.storage.open(&key).await.unwrap().expect("found");
     assert_eq!((blob.size, blob.content_type.as_str()), (12, "text/plain"));
     assert_eq!(read(blob).await, "from staging");
 
-    let bundle = storage_key::session(NOON);
+    let bundle = nr_shared::storage::key::session(NOON);
     fx.storage
         .put(
             &bundle,
@@ -143,7 +144,7 @@ async fn an_object_is_read_where_its_key_places_it_with_its_content_type() {
     let blob = fx.storage.open(&bundle).await.unwrap().expect("found");
     assert_eq!(blob.content_type, SESSION_TYPE);
 
-    let resource = storage_key::resource(&"ab".repeat(32), NOON);
+    let resource = nr_shared::storage::key::resource(&"ab".repeat(32), NOON);
     fx.storage
         .put(
             &resource,
@@ -160,7 +161,7 @@ async fn an_object_is_read_where_its_key_places_it_with_its_content_type() {
 #[tokio::test]
 async fn an_object_stored_without_a_content_type_is_an_error_not_octet_stream() {
     let fx = fixture(&["l1"], false);
-    let key = artifact(Uuid::now_v7(), 1);
+    let key = artifact(nr_shared::time::Clock::Wall.new_id(), 1);
     fx.local("l1")
         .put(&Path::from(key.as_str()), "untyped".into())
         .await
@@ -175,7 +176,7 @@ async fn an_object_stored_without_a_content_type_is_an_error_not_octet_stream() 
 #[tokio::test]
 async fn a_read_falls_back_to_the_remote_store_once_the_object_moved() {
     let fx = fixture(&["l1", "l2"], true);
-    let key = artifact(Uuid::now_v7(), 1);
+    let key = artifact(nr_shared::time::Clock::Wall.new_id(), 1);
     let staged = fx.put(&key, "body").await;
     move_one(&fx.storage, &staged, REMOTE, &key).await.unwrap();
     assert!(!holds(fx.local(&staged), &key).await);
@@ -193,45 +194,28 @@ async fn a_read_falls_back_to_the_remote_store_once_the_object_moved() {
 
     // Held on both (copied, not yet deleted): the staging store answers.
     put_into(fx.local(&staged), &key, "staged").await;
-    let blob = fx
-        .storage
-        .open_staged(&key, &staged)
-        .await
-        .unwrap()
-        .unwrap();
+    let blob = fx.storage.open(&key).await.unwrap().unwrap();
     assert_eq!(read(blob).await, "staged");
 
-    // Another local store is never asked.
-    let elsewhere = artifact(Uuid::now_v7(), 1);
-    let other = if staged == "l1" { "l2" } else { "l1" };
+    // A local store its key does not place it on is never asked.
+    let elsewhere = artifact(nr_shared::time::Clock::Wall.new_id(), 1);
+    let other = if fx.storage.placed(&elsewhere) == "l1" {
+        "l2"
+    } else {
+        "l1"
+    };
     fx.local(other)
         .put(&Path::from(elsewhere.as_str()), Bytes::from("x").into())
         .await
         .unwrap();
-    assert!(
-        fx.storage
-            .open_staged(&elsewhere, &staged)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(fx.storage.open(&elsewhere).await.unwrap().is_none());
 }
 
 #[tokio::test]
-async fn an_object_nowhere_is_none_and_without_a_remote_only_staging_is_asked() {
+async fn an_object_nowhere_is_none() {
     let fx = fixture(&["l1"], false);
-    let key = artifact(Uuid::now_v7(), 1);
-    assert!(fx.storage.open_staged(&key, "l1").await.unwrap().is_none());
-    // A staging store the worker no longer knows is skipped, not an error.
-    let gone = fixture(&["l1"], true);
-    put_into(&gone.remote, &key, "r").await;
-    let blob = gone
-        .storage
-        .open_staged(&key, "retired")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(read(blob).await, "r");
+    let key = artifact(nr_shared::time::Clock::Wall.new_id(), 1);
+    assert!(fx.storage.open(&key).await.unwrap().is_none());
 }
 
 // ---- sync to the remote store ---------------------------------------------------
@@ -241,7 +225,7 @@ const NOON: u64 = 1_796_126_400_000;
 
 /// Task `task`'s file `name`, under its one prefix.
 fn stored_in(task: Uuid, name: &str) -> String {
-    format!("{}{name}", storage_key::task_prefix(task))
+    format!("{}{name}", nr_shared::storage::key::task_prefix(task))
 }
 
 /// The remote sync's entry of task `task`.
@@ -253,7 +237,10 @@ fn due(task: Uuid) -> SyncDue {
 #[tokio::test]
 async fn a_stored_tasks_files_move_from_the_local_stores_and_nothing_else() {
     let fx = fixture(&["l1", "l2"], true);
-    let (task, other) = (Uuid::now_v7(), Uuid::now_v7());
+    let (task, other) = (
+        nr_shared::time::Clock::Wall.new_id(),
+        nr_shared::time::Clock::Wall.new_id(),
+    );
     let its = [
         stored_in(task, "1/text-a.txt"),
         stored_in(task, "1/doc-a.html"),
@@ -269,12 +256,12 @@ async fn a_stored_tasks_files_move_from_the_local_stores_and_nothing_else() {
     put_into(fx.local(elsewhere), &moved_before, "body").await;
     let theirs = stored_in(other, "1/text-a.txt");
     let theirs_on = fx.put(&theirs, "body").await;
-    let bundle = storage_key::session(NOON);
+    let bundle = nr_shared::storage::key::session(NOON);
     let bundle_on = fx.put(&bundle, "bundle").await;
-    let resource = storage_key::resource(&"cd".repeat(32), NOON);
+    let resource = nr_shared::storage::key::resource(&"cd".repeat(32), NOON);
     let resource_on = fx.put(&resource, "js").await;
 
-    let moves = Semaphore::new(1);
+    let moves = places(1);
     assert_eq!(sync_task(&fx.storage, &moves, &due(task)).await.unwrap(), 4);
     let mut moved = BTreeSet::from(its.clone());
     moved.insert(moved_before.clone());
@@ -301,10 +288,10 @@ async fn a_stored_tasks_files_move_from_the_local_stores_and_nothing_else() {
 #[tokio::test]
 async fn without_a_remote_nothing_is_moved() {
     let fx = fixture(&["l1"], false);
-    let task = Uuid::now_v7();
+    let task = nr_shared::time::Clock::Wall.new_id();
     let key = stored_in(task, "1/text-a.txt");
     fx.put(&key, "body").await;
-    let moves = Semaphore::new(1);
+    let moves = places(1);
     assert_eq!(sync_task(&fx.storage, &moves, &due(task)).await.unwrap(), 0);
     assert!(holds(fx.local("l1"), &key).await);
 }
@@ -323,10 +310,10 @@ async fn a_move_the_remote_did_not_answer_runs_again() {
     )
     .unwrap();
     let storage = StorageService::new(stores);
-    let task = Uuid::now_v7();
+    let task = nr_shared::time::Clock::Wall.new_id();
     let key = stored_in(task, "1/text-a.txt");
     put_into(&local, &key, "body").await;
-    let moves = Semaphore::new(1);
+    let moves = places(1);
     let failed = sync_task(&storage, &moves, &due(task)).await;
     assert!(matches!(failed, Err(Failed::Unreached(_))), "{failed:?}");
     assert!(holds(&local, &key).await, "the original stays");
@@ -335,7 +322,7 @@ async fn a_move_the_remote_did_not_answer_runs_again() {
 #[tokio::test]
 async fn a_move_finishes_a_copy_that_was_interrupted_and_one_already_made_is_done() {
     let fx = fixture(&["l1"], true);
-    let key = artifact(Uuid::now_v7(), 1);
+    let key = artifact(nr_shared::time::Clock::Wall.new_id(), 1);
     fx.put(&key, "body").await;
     // An earlier move copied it and stopped before deleting the original.
     fx.storage
@@ -350,28 +337,23 @@ async fn a_move_finishes_a_copy_that_was_interrupted_and_one_already_made_is_don
     assert!(keys_in(fx.local("l1")).await.is_empty());
 }
 
-// ---- a bundle after the local stores changed --------------------------------
+// ---- reads ask the placed store and the remote alone --------------------------
 
 #[tokio::test]
-async fn an_object_staged_before_the_local_stores_changed_is_still_found() {
-    // It is looked for where its key places it, then on the other local stores.
+async fn an_object_on_a_local_store_its_key_does_not_place_it_on_is_not_read() {
+    // No other local store is asked: a read goes to where the key places it, then the remote.
     let fx = fixture(&["l1", "l2", "l3"], false);
-    let bundle = storage_key::session(NOON);
+    let bundle = nr_shared::storage::key::session(NOON);
     let placed = fx.storage.placed(&bundle).to_string();
     let elsewhere = ["l1", "l2", "l3"]
         .into_iter()
         .find(|id| *id != placed)
         .unwrap();
     put_into(fx.local(elsewhere), &bundle, "bundle").await;
+    assert!(fx.storage.open(&bundle).await.unwrap().is_none());
+    put_into(fx.local(&placed), &bundle, "placed").await;
     let blob = fx.storage.open(&bundle).await.unwrap().expect("found");
-    assert_eq!(read(blob).await, "bundle");
-    assert!(
-        fx.storage
-            .open(&storage_key::session(NOON))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(read(blob).await, "placed");
 }
 
 /// A copy to a store that refuses the write fails, saying so, and does not abort a writer its
@@ -388,7 +370,7 @@ async fn a_copy_its_destination_refuses_fails_without_a_panic() {
     )
     .unwrap();
     let storage = StorageService::new(stores);
-    let key = artifact(Uuid::now_v7(), 1);
+    let key = artifact(nr_shared::time::Clock::Wall.new_id(), 1);
     put_into(&local, &key, "body").await;
     let copied = storage.copy(&Path::from(key.as_str()), "l1", REMOTE).await;
     assert!(copied.is_err(), "refused");

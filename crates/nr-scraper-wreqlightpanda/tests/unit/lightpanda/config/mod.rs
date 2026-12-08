@@ -10,7 +10,7 @@ fn example_file_parses() {
         .lines()
         .skip_while(|line| *line != "# lightpanda:")
         .take_while(|line| !line.is_empty())
-        .map(|line| format!("{}\n", line.strip_prefix("# ").unwrap_or(line)))
+        .flat_map(|line| [line.strip_prefix("# ").unwrap_or(line), "\n"])
         .collect();
     assert!(!section.is_empty(), "example lacks `lightpanda`");
     let file = ConfigFile::from_text("config.example.yaml", &section);
@@ -30,4 +30,23 @@ fn absent_section_disables_lightpanda() {
     let file = ConfigFile::from_text("config.yaml", "lightpanda: {}\n");
     let err = file.optional_section::<Config>().unwrap_err();
     assert!(err.to_string().contains("cdp_url"), "{err}");
+}
+
+#[test]
+fn cdp_url_is_checked_as_the_file_loads() {
+    let load = |url: &str| {
+        let text = format!("lightpanda:\n  cdp_url: {url:?}\n");
+        ConfigFile::from_text("config.yaml", &text)
+            .optional_section::<Config>()
+            .map(|cfg| cfg.unwrap().cdp_url)
+    };
+    assert_eq!(
+        load("ws://lightpanda:9222/").unwrap(),
+        "ws://lightpanda:9222/"
+    );
+    assert!(load("wss://lightpanda.internal/").is_ok());
+    for bad in ["http://lightpanda:9222", "lightpanda:9222", "ws://", ""] {
+        let err = load(bad).unwrap_err();
+        assert!(err.to_string().contains("ws:// or wss://"), "{bad}: {err}");
+    }
 }

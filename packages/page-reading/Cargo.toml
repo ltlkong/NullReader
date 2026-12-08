@@ -11,6 +11,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-html-markdown.workspace = true
+doc-markdown.workspace = true
 scraper.workspace = true
 url.workspace = true

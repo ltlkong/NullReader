@@ -1,6 +1,6 @@
 //! An element of a page the package parsed, as the page parts read it.
 
-use html_markdown::{Element, ElementId, Selector};
+use doc_markdown::{Element, ElementId, Selector};
 
 use super::parts::PartSelector;
 

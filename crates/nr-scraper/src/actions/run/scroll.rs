@@ -1,12 +1,13 @@
 //! The walk down a page ([`Walk`]), used for a request's `scroll` and for the engine's default
 //! walk.
 
-use std::time::Duration;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::time::Instant;
 
-use crate::actions::page::{Page, PageError};
+use super::pace;
+use crate::actions::page::{Acts, Page, PageError};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/actions/run/scroll.rs"]
@@ -14,15 +15,6 @@ mod tests;
 
 /// Default walk length: eight screens.
 pub const WALK_SCREENS: u32 = 8;
-
-/// A notch of the wheel, CSS pixels: what a browser on Linux scrolls for one.
-const NOTCH_PX: f64 = 120.0;
-
-/// About how long the hand takes to turn the wheel a screen.
-const SCREEN_MS: f64 = 50.0;
-
-/// How far each gap between two notches may fall short of its even share: a hand is not a clock.
-const GAP_JITTER: f64 = 0.3;
 
 /// How far loaders standing in the view are taken out of it before they are brought back, in
 /// screens.
@@ -116,6 +108,9 @@ pub trait Sight: Send {
     async fn brought_back(&mut self, page: &dyn Page) -> Result<(), PageError>;
     /// Wait while the page is active.
     async fn rest(&mut self, page: &dyn Page, until: Instant) -> Result<bool, PageError>;
+    /// Returns once the check the page shows is past its bound (the judge's readiness rules,
+    /// [`crate::judge::seed::ReadyRules::check_over_at`]); never while it shows none.
+    async fn check_over(&mut self);
 }
 
 /// What a step of the walk does.
@@ -172,10 +167,11 @@ pub struct Walk {
     seen_to: f64,
     /// It looked back.
     looked_back: bool,
-    /// Where the pointer was brought onto the page.
-    pointer: Option<(f64, f64)>,
     /// The walk moved the window.
     moved: bool,
+    /// Told as each screen the wheel turns down begins: a request's own `scroll`; none, the default
+    /// walk, whose screens are no acts.
+    acts: Option<Arc<dyn Acts>>,
 }
 
 impl Walk {
@@ -190,9 +186,17 @@ impl Walk {
             scripted: false,
             seen_to: 0.0,
             looked_back: false,
-            pointer: None,
             moved: false,
+            acts: None,
         }
+    }
+
+    /// The walk of a request's own `scroll`: each screen the wheel turns down is an act, told to
+    /// `acts` as it begins.
+    #[must_use]
+    pub fn acting(mut self, acts: Arc<dyn Acts>) -> Self {
+        self.acts = Some(acts);
+        self
     }
 
     /// The next step on the way down from where the window stands (`at`), with what was seen of the
@@ -338,7 +342,13 @@ impl Walk {
                     seen = Some(sight.sight(page).await?);
                     continue;
                 }
-                Step::Wheel(by) => self.turn(page, &at, by).await?,
+                Step::Wheel(by) => {
+                    if let Some(acts) = &self.acts {
+                        acts.begin();
+                    }
+                    self.turn(page, &at, by).await?
+                }
+                // The screen the wheel did not move: no other act.
                 Step::Script(by) => scroll_by(page, by).await?,
             };
             self.moved |= at.top != before;
@@ -396,15 +406,6 @@ impl Walk {
         self.to(page, start).await
     }
 
-    /// Take the window's top to `top`, CSS pixels down the page, the way [`Walk::back`] goes.
-    ///
-    /// # Errors
-    /// [`PageError`] of the first operation on `page` that fails (a script of the walk that fails,
-    /// or a page with no root element to measure, is [`PageError::Tool`]).
-    pub async fn window_to(page: &dyn Page, top: f64) -> Result<(), PageError> {
-        Walk::new(0).to(page, top).await
-    }
-
     /// Take the window's top to `top`.
     async fn to(&mut self, page: &dyn Page, top: f64) -> Result<(), PageError> {
         let at = stand(page).await?;
@@ -419,51 +420,13 @@ impl Walk {
     }
 
     /// The wheel turned by `by` pixels from where `at` stands, the pointer brought onto the page
-    /// first.
+    /// first, at the hand's pace ([`super::pace`]).
     async fn turn(&mut self, page: &dyn Page, at: &Stand, by: f64) -> Result<Stand, PageError> {
-        let (x, y) = if let Some(point) = self.pointer {
-            point
-        } else {
-            let point = (in_the_middle(at.width), in_the_middle(at.view));
-            page.pointer_move(point.0, point.1).await?;
-            self.pointer = Some(point);
-            point
-        };
+        let point = pace::onto(page, (at.width, at.view)).await?;
         read(page, ARM).await?;
-        let started = Instant::now();
-        let notches = notches(by);
-        let notch = by.signum() * NOTCH_PX;
-        let gap = SCREEN_MS * by.abs() / at.view.max(1.0) / f64::from(notches);
-        let sent = (0..notches).map(|n| async move {
-            // The hand's pace: a person's input, not a wait for the page.
-            if n > 0 {
-                let due = (f64::from(n) - random() * GAP_JITTER) * gap;
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "a notch of the wheel sent at a person's pace (about 50 ms a screen): input as a hand gives it, no wait for the page, whose scroll is waited for by `scrollend` or two frames at rest"
-                )]
-                tokio::time::sleep_until(started + Duration::from_secs_f64(due / 1000.0)).await;
-            }
-            page.wheel(x, y, 0.0, notch).await
-        });
-        futures::future::try_join_all(sent).await?;
+        pace::wheel(page, point, by, at.view).await?;
         stand_of(&read(page, AT_REST).await?)
     }
-}
-
-/// How many notches turn the wheel `by` pixels: at least one.
-fn notches(by: f64) -> u32 {
-    ((by.abs() / NOTCH_PX).round() as u32).max(1)
-}
-
-/// A point between three and seven tenths of a side.
-fn in_the_middle(side: f64) -> f64 {
-    (side * (0.3 + 0.4 * random())).round()
-}
-
-/// A number in [0, 1).
-fn random() -> f64 {
-    fastrand::f64()
 }
 
 /// Where the window stands, as `[top, width, view, height]`.

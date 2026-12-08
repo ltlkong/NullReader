@@ -9,6 +9,7 @@ use crate::app::AppState;
 #[utoipa::path(
     get,
     path = paths::CAPABILITIES,
+    operation_id = "get_capabilities",
     tag = "Capabilities",
     summary = "What can be requested right now",
     description = "Lists what each running scraper and parser declares (what it accepts and \

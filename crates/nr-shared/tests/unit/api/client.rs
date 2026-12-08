@@ -16,14 +16,7 @@ async fn serve(app: Router) -> GatewayClient {
 }
 
 fn body(url: &str) -> ScrapeRequest {
-    ScrapeRequest {
-        url: url.into(),
-        formats: vec![Format::from_static("fmt-a")],
-        sync: true,
-        country: None,
-        actions: Vec::new(),
-        selectors: std::collections::BTreeMap::new(),
-    }
+    ScrapeRequest::new(url, vec![Format::from_static("fmt-a")])
 }
 
 #[test]
@@ -101,4 +94,42 @@ async fn a_list_is_asked_a_page_at_a_time_and_a_blob_by_its_key() {
         client.blob("a/missing").await,
         Err(ClientError::Api { status: 404, .. })
     ));
+}
+
+#[tokio::test]
+async fn a_key_or_an_id_that_would_alter_the_path_is_not_sent() {
+    // No gateway listens: a call that were sent would fail as a transport's.
+    let client = GatewayClient::new("http://127.0.0.1:9", "test").unwrap();
+    for key in ["", "/a", "a/../b", "a?x", "a#b", "a b"] {
+        assert!(
+            matches!(
+                client.blob(key).await,
+                Err(ClientError::Argument {
+                    what: "storage key",
+                    ..
+                })
+            ),
+            "{key:?}"
+        );
+    }
+    let long = "a".repeat(129);
+    for id in ["", ".", "..", "a/b", "a?b", "a b", long.as_str()] {
+        assert!(
+            matches!(
+                client.proxy(id).await,
+                Err(ClientError::Argument {
+                    what: "proxy id",
+                    ..
+                })
+            ),
+            "{id:?}"
+        );
+        assert!(
+            matches!(
+                client.remove_proxy(id).await,
+                Err(ClientError::Argument { .. })
+            ),
+            "{id:?}"
+        );
+    }
 }

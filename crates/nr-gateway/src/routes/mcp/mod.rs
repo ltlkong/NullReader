@@ -36,5 +36,5 @@ pub(super) fn router(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/routes/mcp.rs"]
+#[path = "../../../tests/unit/routes/mcp/mod.rs"]
 mod tests;

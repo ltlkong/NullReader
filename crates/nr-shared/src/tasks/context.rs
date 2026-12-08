@@ -1,7 +1,7 @@
 //! What a producer (a scraper or a parser) reads of its task, by the standard producer contract
 //! ([`crate::producer`]).
 
-use crate::model::{Format, Plan, Selectors, SiteKeys, StepId, TaskId, TaskSpec};
+use crate::model::{Action, Format, Plan, Selectors, SiteKeys, StepId, TaskId, TaskSpec};
 use crate::producer::Assignment;
 
 /// What a step reads of its task before it works.
@@ -38,8 +38,11 @@ pub struct TaskContext {
     pub formats: Vec<Format>,
     /// The values the request reads off its page, by name: its selectors.
     pub selectors: Selectors,
-    /// The address the task fetches (normalized): the one its plan's template was matched to.
-    pub url: String,
+    /// The request's actions, whose captures its selectors may read.
+    pub actions: Vec<Action>,
+    /// The address the task fetches (normalized): the one its plan's template was matched to; none
+    /// for a file uploaded to be parsed, which has no address.
+    pub url: Option<String>,
     /// The task's plan, once the planner set it: which scraper kind runs each step.
     plan: Option<Plan>,
 }
@@ -61,6 +64,7 @@ impl TaskContext {
         Self {
             formats: spec.formats.clone(),
             selectors: spec.selectors.clone(),
+            actions: spec.actions.clone(),
             url: spec.url.clone(),
             plan,
         }

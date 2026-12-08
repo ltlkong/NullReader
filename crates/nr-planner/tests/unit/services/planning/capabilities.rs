@@ -1,6 +1,8 @@
+use nr_shared::model::Country;
 use nr_shared::model::{Action, ContentKind, CountryChoice, FormatSpec, TaskSpec};
 use nr_shared::producer::Declaration;
 use nr_shared::registry::RegisteredParser;
+use strum::VariantArray as _;
 use uuid::Uuid;
 
 use super::*;
@@ -56,11 +58,11 @@ fn spec(actions: bool) -> TaskSpec {
 fn acting(actions: Vec<Action>) -> TaskSpec {
     TaskSpec {
         id: Uuid::nil(),
-        url: "https://a.example/".into(),
-        original_url: "https://a.example/".into(),
-        origin: "https://a.example".into(),
+        url: Some("https://a.example/".into()),
+        original_url: Some("https://a.example/".into()),
+        origin: Some("https://a.example".into()),
         formats: vec![TEXT_A.format],
-        country: "US".into(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions,
         selectors: std::collections::BTreeMap::new(),
@@ -70,6 +72,7 @@ fn acting(actions: Vec<Action>) -> TaskSpec {
         type_spec: nr_shared::model::TaskTypeSpec::Scrape,
         parent: None,
         traffic_limit_bytes: nr_shared::tasks::TRAFFIC_LIMIT_BYTES,
+        max_age_ms: 0,
     }
 }
 
@@ -85,7 +88,7 @@ fn both() -> [Registered<'static>; 2] {
             heavy_a(),
             EngineClass::Heavy,
             &[Feature::Render],
-            &Verb::ALL,
+            Verb::VARIANTS,
         ),
     ]
 }
@@ -144,7 +147,7 @@ fn the_listed_kinds_of_both_classes_serve_a_plain_task_each_at_its_place() {
 fn a_new_kind_is_planned_and_ordered_by_the_ladder_and_one_not_listed_serves_nothing() {
     let newcomer = ScraperKind::parse("heavy-zz").unwrap();
     let mut registered = both().to_vec();
-    registered.push((newcomer.clone(), EngineClass::Heavy, &[], &Verb::ALL));
+    registered.push((newcomer.clone(), EngineClass::Heavy, &[], Verb::VARIANTS));
     let s = snap(&registered, &[TEXT_A]);
     let task = spec(false);
     assert_eq!(
@@ -209,6 +212,36 @@ fn a_parser_serves_the_kinds_that_may_output_what_it_accepts() {
     // The reply as it came needs no parser at all.
     text.formats = vec![DOC.format];
     assert_eq!(kinds(plain(&s, &text)), vec![light_a(), heavy_a()]);
+}
+
+/// A made-up parser that makes text-b of a page and of a PDF, and text-a of a page alone: where
+/// every scraper's reply is a PDF, text-b is served and text-a is refused, each output by the kinds
+/// it is made of.
+#[test]
+fn a_format_is_served_only_where_it_is_made_of_a_kind_a_scraper_outputs() {
+    use nr_shared::producer::Accepts;
+    const PDF: ContentKind = ContentKind::from_static("pdf");
+    let mut s = snap(&both(), &[]);
+    for declaration in s.scrapers.values_mut() {
+        if let Accepts::Step { kinds, .. } = &mut declaration.accepts {
+            *kinds = vec![PDF];
+        }
+    }
+    s.parsers.insert(
+        "p".into(),
+        RegisteredParser {
+            declaration: Declaration::parser([
+                (nr_testing::formats::PAGE, vec![TEXT_A, TEXT_B]),
+                (PDF, vec![TEXT_B]),
+            ]),
+        },
+    );
+    let mut asked = spec(false);
+    asked.formats = vec![TEXT_B.format];
+    assert_eq!(kinds(plain(&s, &asked)), vec![light_a(), heavy_a()]);
+    asked.formats = vec![TEXT_A.format];
+    let err = plain(&s, &asked).unwrap_err();
+    assert!(err.message.contains("text-a"), "{}", err.message);
 }
 
 #[test]
@@ -281,6 +314,8 @@ fn only_proxy_routing_engines_serve_a_site_that_may_not_go_direct() {
     );
     let failure = through(&s, &spec(true), &on_ladder(), Exits::Proxies).unwrap_err();
     assert!(failure.message.contains("proxies.use_local is false"));
+    // No live scraper can serve it: unavailable, as every other such end, not the engine's fault.
+    assert_eq!(failure.reason, FailureReason::Unavailable);
     // The listed heavy kind cannot route through a proxy.
     let mut registered = both().to_vec();
     registered.push((heavy_b(), EngineClass::Heavy, &[Feature::Proxy], &[]));

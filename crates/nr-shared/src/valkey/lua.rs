@@ -6,6 +6,7 @@ use redis::{Script, ScriptInvocation};
 
 use super::keys;
 use super::sessions::PROVEN;
+use crate::learning::{Of, VENDOR_FIELD};
 use crate::model::LiveState;
 use crate::tasks::{SYNC_TIMETABLE, TIMETABLE, fields};
 use crate::templates::VERSION_FIELD;
@@ -16,11 +17,19 @@ pub(crate) const POOL_ITEMS: &str = include_str!("scripts/pool_items.lua");
 pub(crate) const POOL_CLAIM: &str = include_str!("scripts/pool_claim.lua");
 /// The Lua that adds an entry to a timetable (`due_add`).
 pub(crate) const SCHED_ADD: &str = include_str!("scripts/sched_add.lua");
-/// The Lua of the steps running through each seed (`running_add`, `running_remove`, `job_ended`).
-pub(crate) const SEED_RUNNING: &str = include_str!("scripts/seed_running.lua");
+/// The Lua of an exit's address as the store keys it (`token_address`, `exit_address`,
+/// `token_of`).
+pub(crate) const EXIT_ADDRESS: &str = include_str!("scripts/exit_address.lua");
+/// The Lua of the steps running through each exit's address (`running_add`, `running_remove`,
+/// `running_count`, `job_ended`), after [`EXIT_ADDRESS`].
+pub(crate) const ADDRESS_RUNNING: &str = include_str!("scripts/address_running.lua");
+/// The Lua of the site's tokens of the rotating seeds (`site_token_standing`, `drop_site_token`),
+/// after [`EXIT_ADDRESS`] and [`ADDRESS_RUNNING`].
+pub(crate) const SITE_TOKEN: &str = include_str!("scripts/site_token.lua");
 /// The Lua that drops a session from its origin's pool (`discard_session`).
 pub(crate) const SESSION_COMMON: &str = include_str!("scripts/session_common.lua");
-/// The Lua every write of a task shares, after [`POOL_ITEMS`], [`SCHED_ADD`] and [`SEED_RUNNING`].
+/// The Lua every write of a task shares, after [`POOL_ITEMS`], [`SCHED_ADD`] and
+/// [`ADDRESS_RUNNING`].
 pub(crate) const TASK_COMMON: &str = include_str!("scripts/task_common.lua");
 
 /// The script of the Lua `parts`, in order ([`source`]).
@@ -53,8 +62,11 @@ pub(crate) static NAMES: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|
         ("$DUE_KEY", keys::timetable(TIMETABLE)),
         ("$SYNC_KEY", keys::timetable(SYNC_TIMETABLE)),
         ("$LAST_USED", keys::PROXY_LAST_USED.to_string()),
-        ("$SEED_RUNNING", keys::proxy_running("")),
+        ("$ADDRESS_RUNNING", keys::PROXY_RUNNING.to_string()),
         ("$SESSIONS_KEY", keys::sessions("")),
+        // An anti-bot vendor's learned rows, its name to follow.
+        ("$LEARN_VENDOR", keys::learning(&Of::Vendor(String::new()))),
+        ("$VENDOR_FIELD", VENDOR_FIELD.to_string()),
         // In a Lua string: a tab, which no storage key holds.
         ("$PROVEN", PROVEN.replace('\t', "\\t")),
         ("$TEMPLATE_VERSION", VERSION_FIELD.to_string()),
@@ -70,6 +82,7 @@ pub(crate) static NAMES: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|
         ("$HELD_SESSIONS", keys::CH_HELD_SESSIONS.to_string()),
         ("$HELD_TEMPLATES", keys::CH_HELD_TEMPLATES.to_string()),
         ("$HELD_MARKS", keys::CH_HELD_MARKS.to_string()),
+        ("$HELD_SEEDS", keys::CH_HELD_SEEDS.to_string()),
         ("$HELD_LEARNING", keys::CH_HELD_LEARNING.to_string()),
         ("$SEED_CHANNEL", keys::CH_SEED.to_string()),
         // The task's fields.
@@ -92,10 +105,6 @@ pub(crate) static NAMES: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|
         ("$F_PARENT_STATE", fields::PARENT_STATE.to_string()),
         ("$F_CHILDREN_ENDED", fields::CHILDREN_ENDED.to_string()),
         ("$F_CHILD_END", fields::CHILD_END.to_string()),
-        ("$F_LEADER", fields::LEADER.to_string()),
-        ("$F_LEADER_DEADLINE", fields::LEADER_DEADLINE.to_string()),
-        ("$F_FOLLOWER", fields::FOLLOWER.to_string()),
-        ("$F_REPLIED", fields::REPLIED.to_string()),
         // The task's states.
         ("$TODO", LiveState::Todo.as_str().to_string()),
         ("$RUNNING", LiveState::Running.as_str().to_string()),

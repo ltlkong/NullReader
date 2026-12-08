@@ -1,7 +1,5 @@
 //! `POST /v1/scrape`.
 
-use std::time::Instant;
-
 use axum::extract::State;
 use axum::response::Response;
 use nr_shared::api::ScrapeRequest;
@@ -19,7 +17,6 @@ pub(super) async fn create(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<ScrapeRequest>,
 ) -> Result<Response, ApiError> {
-    let started = Instant::now();
     let req = validation::validate(
         req,
         &state.cfg.limits,
@@ -32,5 +29,5 @@ pub(super) async fn create(
         &req.formats,
         &Verb::of(&req.actions),
     )?;
-    answer(&state, req, started).await
+    answer(&state, req).await
 }

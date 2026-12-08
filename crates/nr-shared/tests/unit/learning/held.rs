@@ -4,9 +4,9 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use super::*;
-use crate::bus::{Hear, Heard};
 use crate::learning::{Counter, Row, State, VENDOR_FIELD};
 use crate::model::made_up_kinds::light_a;
+use crate::stores::{Hear, Heard};
 
 const TODAY: u64 = 20_000;
 
@@ -83,7 +83,7 @@ async fn what_is_learned_is_read_once_and_kept_by_what_counts_say() {
     );
     Follow::read(&view).await.unwrap();
     let learned = view
-        .learned(Some("DE"), &site(Some("tpl_1")))
+        .learned(Some(Country::from_static("DE")), &site(Some("tpl_1")))
         .await
         .unwrap();
     assert_eq!(learned.site[&kind_row()].passed, 2.0);
@@ -95,19 +95,22 @@ async fn what_is_learned_is_read_once_and_kept_by_what_counts_say() {
         "the site's levels, then its vendor's"
     );
 
-    view.apply(Changed {
-        of: origin.clone(),
-        field: today(Counter::Passed),
-        value: "1".into(),
-    });
+    // A count's change carries its field's total, so hearing it twice changes nothing.
+    for _ in 0..2 {
+        view.apply(Changed {
+            of: origin.clone(),
+            field: today(Counter::Passed),
+            value: "3".into(),
+        });
+    }
     let learned = view
-        .learned(Some("de"), &site(Some("tpl_1")))
+        .learned(Some(Country::from_static("DE")), &site(Some("tpl_1")))
         .await
         .unwrap();
     assert_eq!(
         learned.site[&kind_row()].passed,
         3.0,
-        "kept by the count heard"
+        "kept by the count heard, once whatever it is heard"
     );
     assert_eq!(store.reads.lock().unwrap().len(), 2, "held");
 
@@ -125,7 +128,7 @@ async fn what_is_learned_is_read_once_and_kept_by_what_counts_say() {
         .unwrap()
         .insert("not a day field".into(), "1".into());
     let err = view
-        .learned(Some("de"), &site(Some("tpl_1")))
+        .learned(Some(Country::from_static("DE")), &site(Some("tpl_1")))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("`not a day field`"), "{err}");

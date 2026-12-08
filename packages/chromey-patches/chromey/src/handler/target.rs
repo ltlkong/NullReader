@@ -29,8 +29,12 @@ use crate::{page::Page, ArcHttpRequest};
 use chromey_cdp::cdp::browser_protocol::{
     browser::BrowserContextId,
     log as cdplog,
+    network::EnableParams,
     page::{FrameId, GetFrameTreeParams},
-    target::{AttachToTargetParams, SessionId, SetAutoAttachParams, TargetId, TargetInfo},
+    target::{
+        AttachToTargetParams, EventAttachedToTarget, SessionId, SetAutoAttachParams, TargetId,
+        TargetInfo,
+    },
 };
 use chromey_cdp::cdp::events::CdpEvent;
 use chromey_cdp::cdp::js_protocol::runtime::{
@@ -180,6 +184,9 @@ pub struct Target {
     wait_for_network_almost_idle: Vec<Sender<ArcHttpRequest>>,
     /// The sender who requested the page.
     initiator: Option<Sender<Result<Page>>>,
+    /// Where the page's cross-site frames are handed over, when its caller
+    /// runs them (`Page::take_cross_site_frames`).
+    cross_site_frames: Option<tokio::sync::mpsc::UnboundedSender<EventAttachedToTarget>>,
 }
 
 impl Target {
@@ -270,6 +277,7 @@ impl Target {
             queued_events: Default::default(),
             event_listeners: Default::default(),
             initiator: None,
+            cross_site_frames: None,
             browser_context,
         }
     }
@@ -487,7 +495,28 @@ impl Target {
             }
             // `Target` events
             CdpEvent::TargetAttachedToTarget(ev) => {
-                if ev.waiting_for_debugger {
+                // Chrome loads a dedicated worker's script for it and tells
+                // the script's reply and end on the worker's own session
+                // alone (its sending, on the page's): its `Network` domain
+                // is enabled while the worker still waits, or they are
+                // never told. They come as events of a session this handler
+                // does not know, which go to the browser's listeners.
+                if ev.waiting_for_debugger && ev.target_info.r#type == "worker" {
+                    let enable_network = EnableParams::default();
+                    self.queued_events.push_back(TargetEvent::Request(Request {
+                        method: enable_network.identifier(),
+                        session_id: Some(ev.session_id.clone().into()),
+                        params: serde_json::to_value(enable_network).unwrap_or_default(),
+                    }));
+                }
+                // A cross-site frame is handed to the page's caller when it
+                // runs them: it waits until the caller sent it what it must
+                // have before its first script (a page's emulation, such as
+                // its time zone, is not a frame's of another process) and
+                // runs it. Every other target is run here at once.
+                let handed_over =
+                    ev.target_info.r#type == "iframe" && self.hand_over_cross_site_frame(ev);
+                if ev.waiting_for_debugger && !handed_over {
                     let runtime_cmd = ATTACH_TARGET.clone();
 
                     self.queued_events.push_back(TargetEvent::Request(Request {
@@ -535,6 +564,19 @@ impl Target {
            |ev| self.event_listeners.start_send(ev),
            |json| { let _ = self.event_listeners.try_send_custom(&method, json);}
         });
+    }
+
+    /// `frame` handed to the page's caller; false when it does not run the
+    /// page's cross-site frames (any more: the receiver went).
+    fn hand_over_cross_site_frame(&mut self, frame: &EventAttachedToTarget) -> bool {
+        let Some(frames) = &self.cross_site_frames else {
+            return false;
+        };
+        if frames.send(frame.clone()).is_ok() {
+            return true;
+        }
+        self.cross_site_frames = None;
+        false
     }
 
     /// Called when a init command timed out
@@ -911,6 +953,9 @@ impl Target {
                             // if interception is enabled disable the user facing handling.
                             self.network_manager.user_request_interception_enabled = !enabled;
                         }
+                        TargetMessage::CrossSiteFrames(frames) => {
+                            self.cross_site_frames = Some(frames);
+                        }
                     }
                 }
             }
@@ -1127,6 +1172,9 @@ impl Target {
             }
             TargetMessage::EnableInterception(enabled) => {
                 self.network_manager.user_request_interception_enabled = !enabled;
+            }
+            TargetMessage::CrossSiteFrames(frames) => {
+                self.cross_site_frames = Some(frames);
             }
         }
     }
@@ -1703,6 +1751,9 @@ pub enum TargetMessage {
     BlockNetwork(bool),
     /// Enable/Disable internal request paused interception
     EnableInterception(bool),
+    /// Hand the page's cross-site frames over to its caller from now on,
+    /// each as it attaches, and leave them waiting for it to run them
+    CrossSiteFrames(tokio::sync::mpsc::UnboundedSender<EventAttachedToTarget>),
 }
 
 #[cfg(test)]

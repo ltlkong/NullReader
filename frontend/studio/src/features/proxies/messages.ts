@@ -1,0 +1,97 @@
+import type { Translation } from "@/shared/lib";
+
+const en = {
+  add: {
+    id: "Id",
+    kind: "Kind",
+    url: "Proxy URL",
+    market: "Market",
+    marketHint: "ISO country code of its exits",
+    group: "Group",
+    groupHint: "seeds a site judges together",
+    sticky: "Sticky (minutes)",
+    stickyHint: "how long a session keeps its exit",
+    adding: "Adding",
+    submit: "Add seed",
+  },
+  columns: {
+    seed: "Seed",
+    kind: "Kind",
+    market: "Market",
+    health: "Health",
+    exit: "Exit",
+    speed: "Speed",
+    marks: "Marks",
+    checked: "Checked",
+  },
+  group: "group {{group}}",
+  healthy: "Healthy",
+  failing: "Failing",
+  checks: "{{passed}} passed, {{failed}} failed",
+  never: "never",
+  empty: "No proxy seed: add one.",
+  delete: {
+    label: "Delete {{id}}",
+    title: "Delete the seed {{id}}?",
+    body: "The seed and what its checks measured are removed; routes stop going out through it.",
+    action: "Delete",
+  },
+  marks: {
+    none: "none",
+    downUntil: "down until {{time}}",
+    slowed_one: "{{count}} site slowed",
+    slowed_other: "{{count}} sites slowed",
+    refused_one: "{{count}} site refused",
+    refused_other: "{{count}} sites refused",
+    leftOut_one: "{{count}} site left out",
+    leftOut_other: "{{count}} sites left out",
+  },
+};
+
+const zh: Translation<typeof en> = {
+  add: {
+    id: "ID",
+    kind: "类型",
+    url: "代理 URL",
+    market: "市场",
+    marketHint: "出口所在国家的 ISO 代码",
+    group: "分组",
+    groupHint: "站点会一并评判同组的种子",
+    sticky: "粘性时长（分钟）",
+    stickyHint: "一个会话保持同一出口的时长",
+    adding: "添加中",
+    submit: "添加种子",
+  },
+  columns: {
+    seed: "种子",
+    kind: "类型",
+    market: "市场",
+    health: "健康",
+    exit: "出口",
+    speed: "速度",
+    marks: "标记",
+    checked: "检查时间",
+  },
+  group: "分组 {{group}}",
+  healthy: "健康",
+  failing: "异常",
+  checks: "{{passed}} 次通过，{{failed}} 次失败",
+  never: "从未",
+  empty: "还没有代理种子：添加一个。",
+  delete: {
+    label: "删除 {{id}}",
+    title: "删除种子 {{id}}？",
+    body: "种子及其检查测得的数据将被移除，路由不再经由它发出。",
+    action: "删除",
+  },
+  marks: {
+    none: "无",
+    downUntil: "停用至 {{time}}",
+    slowed_other: "在 {{count}} 个站点被限速",
+    refused_other: "在 {{count}} 个站点被拒绝",
+    leftOut_other: "在 {{count}} 个站点被排除",
+  },
+};
+
+/** This module's texts, in English and in Chinese. */
+export const messages = { en, zh };

@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use super::model::{KnownLifetime, PooledSession, SiteSessions};
-use crate::bus::{BusError, Hear};
+use crate::model::Country;
+use crate::stores::{BusError, Hear};
 
 /// A change of what the store holds under one origin.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,8 +35,8 @@ pub enum Change {
     Lifetime {
         /// The origin it is of.
         origin: String,
-        /// The country it is for (ISO code, upper case).
-        country: String,
+        /// The country it is for.
+        country: Country,
         /// The lifetime set; `None`: it is no longer known.
         lifetime: Option<KnownLifetime>,
     },
@@ -65,12 +66,11 @@ pub trait SessionStore: Send + Sync {
     /// The seed is gone, or goes out elsewhere: every session captured through it leaves.
     async fn exit_gone(&self, seed_id: &str) -> Result<usize, BusError>;
 
-    /// Set, or forget, how long the sessions of `origin` live for the tasks of `country` (ISO code,
-    /// upper case).
+    /// Set, or forget, how long the sessions of `origin` live for the tasks of `country`.
     async fn set_lifetime(
         &self,
         origin: &str,
-        country: &str,
+        country: Country,
         lifetime: Option<KnownLifetime>,
     ) -> Result<(), BusError>;
 

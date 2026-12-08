@@ -1,5 +1,6 @@
 //! Which of a live page's requests and scripts are an anti-bot vendor's, by the seed's vendors.
 
+use nr_shared::site::is_on_or_under;
 use regex::bytes::{RegexSet as BytesSet, RegexSetBuilder as BytesSetBuilder};
 use regex::{RegexSet, RegexSetBuilder};
 use url::Url;
@@ -67,11 +68,7 @@ impl Vendors {
         let host = host.to_ascii_lowercase();
         let path = url.path();
         self.hosts.iter().any(|(vendor, under)| {
-            let on = host == *vendor
-                || host
-                    .strip_suffix(vendor.as_str())
-                    .is_some_and(|rest| rest.ends_with('.'));
-            on && path.starts_with(under.as_str())
+            is_on_or_under(&host, vendor) && path.starts_with(under.as_str())
         }) || self.paths.is_match(path)
     }
 

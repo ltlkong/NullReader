@@ -4,7 +4,6 @@
 
 mod app;
 mod config;
-mod middleware;
 mod routes;
 mod services;
 

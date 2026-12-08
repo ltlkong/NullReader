@@ -4,11 +4,10 @@
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
 use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use nr_shared::model::StoredBlob;
-use nr_shared::storage_key;
+use nr_shared::storage::StoredBlob;
 
 use super::not_stored;
 use crate::services::storage::StorageService;
@@ -21,7 +20,7 @@ pub(super) async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<StoredBlob>, ApiError> {
-    if !storage_key::is_valid(&key) {
+    if !nr_shared::storage::key::is_valid(&key) {
         return Err(invalid_key());
     }
     let content_type = headers
@@ -48,13 +47,28 @@ pub(super) async fn download(
     State(storage): State<StorageService>,
     Path(key): Path<String>,
 ) -> Result<Response, ApiError> {
-    if !storage_key::is_valid(&key) {
+    if !nr_shared::storage::key::is_valid(&key) {
         return Err(invalid_key());
     }
     streamed(&storage, &key)
         .await
         .map_err(|err| ApiError::failed(&*err))?
         .ok_or_else(no_object)
+}
+
+/// Whether an object is stored under a key, for the services: its metadata alone, no body.
+pub(super) async fn present(
+    State(storage): State<StorageService>,
+    Path(key): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !nr_shared::storage::key::is_valid(&key) {
+        return Err(invalid_key());
+    }
+    match storage.present(&key).await {
+        Ok(true) => Ok(StatusCode::OK),
+        Ok(false) => Err(no_object()),
+        Err(err) => Err(ApiError::failed(&*err)),
+    }
 }
 
 /// Stream a task's file by key, for the user.
@@ -94,10 +108,10 @@ async fn streamed(storage: &StorageService, key: &str) -> anyhow::Result<Option<
 
 /// Only artifact keys are public.
 fn check_key(key: &str) -> Result<(), ApiError> {
-    if !storage_key::is_valid(key) {
+    if !nr_shared::storage::key::is_valid(key) {
         return Err(invalid_key());
     }
-    if !storage_key::is_artifact(key) {
+    if !nr_shared::storage::key::is_artifact(key) {
         return Err(no_object());
     }
     Ok(())

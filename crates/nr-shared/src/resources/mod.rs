@@ -36,17 +36,11 @@ pub fn head_kept_ms(ttl: Duration) -> u64 {
     (ttl.as_millis() as u64).clamp(1, HEAD_KEPT_AT_MOST_MS)
 }
 
-/// What is stored of an entry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What is stored of an entry: what the contexts brought, and which brought it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Head {
-    /// How the response may be cached, as the scrapers' cache rules write it.
-    pub policy: serde_json::Value,
-    /// Whether it is the same file for every visitor.
-    pub every_visitor_alike: bool,
-    /// The SHA-256 of the decoded body, hex.
-    pub digest: String,
-    /// The body's storage key.
-    pub body: String,
+    /// What was brought.
+    pub kept: Kept,
     /// The contexts that brought this very body, at most as many as the writers name.
     pub brought_by: Vec<String>,
 }
@@ -54,7 +48,7 @@ pub struct Head {
 /// What a context brought, as it keeps it: a [`Head`] but the contexts, which the store merges.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Kept {
-    /// How the response may be cached, as the head's `policy`.
+    /// How the response may be cached, as the scrapers' cache rules write it.
     pub policy: serde_json::Value,
     /// Whether it is the same file for every visitor.
     pub every_visitor_alike: bool,

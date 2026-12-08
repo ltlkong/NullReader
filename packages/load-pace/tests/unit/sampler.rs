@@ -1,27 +1,14 @@
 //! The sampler, on a paused runtime.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::{Machine, Sampler};
 
 /// A sampler on a given machine of `cores` cores.
 fn on(cores: usize) -> Sampler {
-    Sampler::on(Machine::of(8 << 30, cores)).expect("a given machine is not read")
-}
-
-#[tokio::test(start_paused = true)]
-async fn it_reads_once_a_second() {
-    let sampler = Sampler::start().unwrap();
-    let asked = Arc::new(AtomicUsize::new(0));
-    let count = asked.clone();
-    sampler.add_reading(move || {
-        count.fetch_add(1, Ordering::Relaxed);
-        None
-    });
-    tokio::time::sleep(Duration::from_millis(10_500)).await;
-    assert_eq!(asked.load(Ordering::Relaxed), 10);
+    Machine::of(8 << 30, cores)
+        .sampler()
+        .expect("a given machine is not read")
 }
 
 #[tokio::test(start_paused = true)]
@@ -55,22 +42,6 @@ async fn taken(capacity: &crate::Capacity, n: usize) -> Vec<crate::Place> {
         places.push(capacity.place().await);
     }
     places
-}
-
-#[tokio::test(start_paused = true)]
-async fn what_runs_late_takes_capacity_away() {
-    let sampler = on(8);
-    let late = Arc::new(AtomicU64::new(0));
-    let reading = late.clone();
-    sampler.add_reading(move || Some(Duration::from_millis(reading.load(Ordering::Relaxed))));
-    let capacity = sampler.capacity_within(1000);
-    assert_eq!(capacity.current(), 8);
-    let mut changes = capacity.changes();
-    late.store(1000, Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_millis(30_500)).await;
-    assert_eq!(capacity.current(), 1, "a tenth a second, down to one");
-    assert!(changes.has_changed().unwrap(), "the change is told");
-    assert_eq!(*changes.borrow_and_update(), 1);
 }
 
 #[tokio::test(start_paused = true)]

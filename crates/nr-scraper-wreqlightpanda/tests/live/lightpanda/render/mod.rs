@@ -1,19 +1,17 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::StreamExt;
 use nr_scraper::engine::light::LightRenderer;
-use nr_scraper::engine::light::{RenderPage, RenderRequest, Renderer};
-use nr_scraper::engine::live::PageEvent;
+use nr_scraper::engine::light::{RenderRequest, Renderer};
 use nr_scraper::interfaces::bundle::{Cookie, SameSite};
+use nr_testing::light::{loaded, request};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
 use super::*;
 
-mod cookies;
-mod events;
+mod left;
 
 /// The page the stand-in relay answers itself, with a button, a field, a choice and an element the
 /// page adds later.
@@ -109,53 +107,48 @@ async fn forward(mut conn: TcpStream, asked: Arc<Mutex<Vec<String>>>) {
     let _ = tokio::io::copy_bidirectional(&mut conn, &mut origin).await;
 }
 
-/// Navigate to `url` and follow the page's events until its document's load: true when it came.
-async fn loaded(page: &mut Box<dyn RenderPage>, url: &str) -> bool {
-    let mut events = page.events().await.unwrap();
-    page.goto(url).await.unwrap();
-    let until = Instant::now() + Duration::from_secs(10);
-    while let Ok(Some(event)) = tokio::time::timeout_at(until, events.next()).await {
-        if matches!(event, PageEvent::Loaded) {
-            return true;
-        }
-    }
-    false
-}
-
-/// A renderer of `tabs` tabs: its sampler on a given machine of as many cores.
+/// A renderer on Lightpanda at `cdp_url`, of `tabs` tabs.
 fn renderer(cdp_url: &str, tabs: usize) -> LightRenderer {
-    LightRenderer::new(
+    nr_testing::light::renderer(
         Lightpanda::new(Config {
             cdp_url: cdp_url.to_string(),
         }),
-        &nr_shared::machine::Machine::of(1 << 30, tabs)
-            .sampler()
-            .unwrap(),
+        tabs,
     )
 }
 
-/// Who the pages are told they are shown by: the light engine's built-in identity.
-static IDENTITY: std::sync::LazyLock<
-    std::sync::Arc<nr_scraper::interfaces::bundle::BrowserIdentity>,
-> = std::sync::LazyLock::new(nr_scraper::engine::light::built_in_identity);
+/// The renderer's address and the relay's host as Lightpanda reaches it.
+fn reached() -> (String, String) {
+    (
+        std::env::var("NR_LIGHTPANDA_SMOKE_CDP").expect("NR_LIGHTPANDA_SMOKE_CDP"),
+        std::env::var("NR_LIGHTPANDA_SMOKE_RELAY").expect("NR_LIGHTPANDA_SMOKE_RELAY"),
+    )
+}
 
-fn request<'a>(proxy: &'a str, cookies: &'a [Cookie]) -> RenderRequest<'a> {
-    RenderRequest {
-        proxy,
-        cookies,
-        // The live pages are plain HTTP's.
-        origin: "http://nr-cookies.test",
-        identity: &IDENTITY,
-        deadline: Instant::now() + Duration::from_secs(30),
-    }
+/// The live pages are plain HTTP's.
+const SITE: &str = "http://nr-cookies.test";
+
+/// What wakes the light engine's readiness in Lightpanda.
+#[tokio::test]
+#[ignore = "needs a running Lightpanda"]
+async fn lightpanda_events() {
+    let (cdp_url, host) = reached();
+    nr_testing::light::events(&renderer(&cdp_url, 1), &host).await;
+}
+
+/// A step's cookies as a page in Lightpanda sends them.
+#[tokio::test]
+#[ignore = "needs a running Lightpanda"]
+async fn lightpanda_cookies() {
+    let (cdp_url, host) = reached();
+    nr_testing::light::cookies(&renderer(&cdp_url, 1), &host).await;
 }
 
 /// Live check against a running Lightpanda through a relay stand-in.
 #[tokio::test]
 #[ignore = "needs a running Lightpanda"]
 async fn lightpanda_smoke() {
-    let cdp_url = std::env::var("NR_LIGHTPANDA_SMOKE_CDP").expect("NR_LIGHTPANDA_SMOKE_CDP");
-    let host = std::env::var("NR_LIGHTPANDA_SMOKE_RELAY").expect("NR_LIGHTPANDA_SMOKE_RELAY");
+    let (cdp_url, host) = reached();
     let (proxy, asked) = relay(&host).await;
     let cookies = [Cookie {
         name: "nr".into(),
@@ -170,7 +163,7 @@ async fn lightpanda_smoke() {
     }];
 
     let one = renderer(&cdp_url, 1);
-    let mut page = one.open(request(&proxy, &cookies)).await.unwrap();
+    let mut page = one.open(request(&proxy, &cookies, SITE)).await.unwrap();
     page.add_page_script("globalThis.__nrPage = 1")
         .await
         .unwrap();
@@ -195,12 +188,12 @@ async fn lightpanda_smoke() {
     );
     let first = one.connection().get().await.unwrap().generation();
     page.close().await;
-    verbs(&one, request(&proxy, &[])).await;
+    verbs(&one, request(&proxy, &[], SITE)).await;
     assert_eq!(one.connection().get().await.unwrap().generation(), first);
 
     let two = renderer(&cdp_url, 2);
-    let mut a = two.open(request(&proxy, &[])).await.unwrap();
-    let mut b = two.open(request(&proxy, &[])).await.unwrap();
+    let mut a = two.open(request(&proxy, &[], SITE)).await.unwrap();
+    let mut b = two.open(request(&proxy, &[], SITE)).await.unwrap();
     let (la, lb) = tokio::join!(loaded(&mut a, BENCH_URL), loaded(&mut b, VERBS_URL));
     assert!(la && lb, "both pages loaded at once: {la} {lb}");
     assert!(
@@ -241,7 +234,14 @@ async fn verbs(lightpanda: &LightRenderer, open: RenderRequest<'_>) {
         read("document.getElementById('s').dataset.chose").await,
         "DE"
     );
-    page.click("#b").await.unwrap();
+    // A press and release at the button's box, as a request's click ends.
+    let b = page
+        .read("(() => { const r = document.getElementById('b').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+        .await
+        .unwrap();
+    let (x, y) = (b[0].as_f64().unwrap(), b[1].as_f64().unwrap());
+    page.pointer_down(x, y).await.unwrap();
+    page.pointer_up(x, y).await.unwrap();
     assert_eq!(
         read("document.getElementById('b').textContent").await,
         "clicked"

@@ -28,7 +28,10 @@ async fn fresh(entry: &str, digests: &[&str]) -> (Kv, ValkeyResourceHeadStore) {
 #[tokio::test]
 #[ignore = "needs Valkey: set NR_RESOURCE_SMOKE_VALKEY"]
 async fn contexts_are_merged_on_the_server_and_the_head_expires_with_its_keeping() {
-    let entry = format!("- https://cdn.example/{}.js", uuid::Uuid::now_v7());
+    let entry = format!(
+        "- https://cdn.example/{}.js",
+        crate::time::Clock::Wall.new_id()
+    );
     let (d1, d2) = ("smoke-d1", "smoke-d2");
     let (kv, heads) = fresh(&entry, &[d1, d2]).await;
 
@@ -53,9 +56,9 @@ async fn contexts_are_merged_on_the_server_and_the_head_expires_with_its_keeping
     let mut brought = head.brought_by.clone();
     brought.sort();
     assert_eq!(brought, ["c1", "c2"], "two at most, each once");
-    assert_eq!(head.policy, kept(d1).policy, "the policy as written");
-    assert!(head.every_visitor_alike);
-    assert_eq!(head.body, kept(d1).body);
+    assert_eq!(head.kept.policy, kept(d1).policy, "the policy as written");
+    assert!(head.kept.every_visitor_alike);
+    assert_eq!(head.kept.body, kept(d1).body);
 
     // Another digest counts from its context.
     heads
@@ -64,7 +67,7 @@ async fn contexts_are_merged_on_the_server_and_the_head_expires_with_its_keeping
         .unwrap();
     let head = heads.head(&entry).await.unwrap().unwrap();
     assert_eq!(
-        (head.digest.as_str(), head.brought_by),
+        (head.kept.digest.as_str(), head.brought_by),
         (d2, vec!["c3".to_string()])
     );
     let ttl: i64 = kv.conn().pttl(keys::resource_head(&entry)).await.unwrap();
@@ -90,7 +93,10 @@ async fn contexts_are_merged_on_the_server_and_the_head_expires_with_its_keeping
 #[tokio::test]
 #[ignore = "needs Valkey: set NR_RESOURCE_SMOKE_VALKEY"]
 async fn the_marker_is_set_with_a_stored_body_and_forgotten() {
-    let entry = format!("- https://cdn.example/{}.css", uuid::Uuid::now_v7());
+    let entry = format!(
+        "- https://cdn.example/{}.css",
+        crate::time::Clock::Wall.new_id()
+    );
     let digest = "smoke-d3";
     let (kv, heads) = fresh(&entry, &[digest]).await;
 
@@ -127,7 +133,10 @@ async fn the_marker_is_set_with_a_stored_body_and_forgotten() {
 #[tokio::test]
 #[ignore = "needs Valkey: set NR_RESOURCE_SMOKE_VALKEY"]
 async fn a_head_that_does_not_read_is_the_error_naming_it() {
-    let entry = format!("- https://cdn.example/{}.js", uuid::Uuid::now_v7());
+    let entry = format!(
+        "- https://cdn.example/{}.js",
+        crate::time::Clock::Wall.new_id()
+    );
     let (kv, heads) = fresh(&entry, &[]).await;
     let _: () = kv
         .conn()

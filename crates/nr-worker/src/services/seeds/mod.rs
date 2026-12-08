@@ -7,7 +7,7 @@ use nr_shared::seed::{Applied, SeedSets, SeedStore, SetDir};
 
 mod sets;
 
-pub(crate) use sets::{ListError, SeedService, check_name};
+pub(crate) use sets::{ListError, SeedService, check_name, fetched_kind};
 
 /// Every configured kind's sets where they are stored.
 pub(crate) struct Seeds<S> {

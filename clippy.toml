@@ -27,10 +27,21 @@ disallowed-types = [
     { path = "redis::aio::ConnectionManager", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
     { path = "redis::aio::MultiplexedConnection", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
 ]
+
+# Valkey's methods, as its types above; and one clock: a process reads the
+# time only through `nr_shared::time::Clock` (`now_ms`, `new_id`), the one
+# place that reads the wall clock (crates/nr-shared/src/time/, which expects
+# these where it does), and measures durations and deadlines on tokio's
+# `Instant`, which moves with a test's paused time. Another reader says why
+# where it is, with `#[expect(clippy::disallowed_methods, reason = "...")]`.
 disallowed-methods = [
     { path = "redis::cmd", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
     { path = "redis::pipe", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
     { path = "redis::Client::open", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
     { path = "redis::Script::new", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
     { path = "redis::from_redis_value", reason = "Valkey is spoken to only in crates/nr-shared/src/valkey/", allow-invalid = true },
+    { path = "std::time::SystemTime::now", reason = "one clock: read the time through `nr_shared::time::Clock`" },
+    { path = "std::time::Instant::now", reason = "tokio's Instant under paused time: use `tokio::time::Instant`" },
+    { path = "uuid::Uuid::now_v7", reason = "one clock: an id made now is `nr_shared::time::Clock::new_id`", allow-invalid = true },
+    { path = "chrono::Utc::now", reason = "one clock: read the time through `nr_shared::time::Clock`", allow-invalid = true },
 ]

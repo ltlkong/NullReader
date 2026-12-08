@@ -9,6 +9,7 @@ use crate::app::AppState;
 #[utoipa::path(
     post,
     path = paths::SCRAPE,
+    operation_id = "scrape",
     tag = "Scrape",
     summary = "Scrape a page",
     description = "Creates a task that fetches a page and produces the requested formats: any format \
@@ -28,7 +29,7 @@ use crate::app::AppState;
             body = TaskView,
             headers(("Location" = String, description = "`/v1/tasks/{task_id}`"))
         ),
-        (status = 400, description = "The request is not valid: `invalid_url` (no absolute http or https URL), `forbidden_host`, `refused_url` (the URL cleaning rules refuse it: a provider names the whole address as tracking, or a redirect wrapper carries no address; the message says which), `invalid_formats` (no formats named and no default), `invalid_actions`, `invalid_country`, or `invalid_body` (the body is not valid JSON, or does not fit the schema: a field missing, of the wrong type, or one the schema does not have).", body = ErrorBody),
+        (status = 400, description = "The request is not valid: `invalid_url` (no absolute http or https URL), `forbidden_host`, `refused_url` (the URL cleaning rules refuse it: a provider names the whole address as tracking, or a redirect wrapper carries no address; the message says which), `invalid_formats` (no formats named and no default), `invalid_actions`, `invalid_timeout` (`timeout_ms` outside 1 to 3,600,000), `invalid_max_age` (`max_age_ms` above `results.keep_days` in ms), `invalid_country`, or `invalid_body` (the body is not valid JSON, or does not fit the schema: a field missing, of the wrong type, or one the schema does not have).", body = ErrorBody),
         (status = 413, description = "The request body is too large (`body_too_large`).", body = ErrorBody),
         (status = 415, description = "The body is not `application/json` (`unsupported_media_type`).", body = ErrorBody),
         (status = 422, description = "With `sync: true`, the task failed because of the request itself, its failure blamed on the `request` (a page that does not exist, a host that does not resolve; task shape with `status: failed`).", body = TaskView),

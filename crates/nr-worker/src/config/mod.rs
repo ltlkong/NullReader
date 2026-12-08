@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nr_shared::config::{ConfigFile, InfraConfig, Section};
+use nr_shared::config::{ConfigFile, InfraConfig, ResultsSection, Section};
 use nr_shared::machine::Machine;
-use nr_shared::seed::{SetDir, check_sets, is_valid_name};
+use nr_shared::seed::{SetDir, check_sets, fetched, is_valid_name};
 use serde::Deserialize;
 use url::Url;
 
@@ -29,10 +29,16 @@ pub struct Config {
     pub(crate) pg_connections: u32,
     /// The bytes the seed kinds' listings may weigh ([`machine::seed_listings`]).
     pub(crate) seed_listings: u64,
+    /// What it does at once ([`machine::at_once`]).
+    pub(crate) at_once: machine::AtOnce,
     pub(crate) local_storages: Vec<StorageConfig>,
     pub(crate) remote_storage: Option<StorageConfig>,
-    /// Endpoint returning JSON with `ip` and `country` of the caller.
+    /// Endpoint answering JSON with the caller's `ip`, `country`, `timezone` and `loc`: a proxy
+    /// check's small reply through each exit. Required.
     pub(crate) proxy_check_url: String,
+    /// Endpoint answering a fixed body of exactly 262144 bytes, not cached: its download's time
+    /// through an exit is the exit's speed (2026-12-08). Required.
+    pub(crate) proxy_speed_url: String,
     /// The proxy seed file.
     pub(crate) proxies_file: PathBuf,
     /// Each kind of seed data's sets ([`crate::services::seeds`]), in their order.
@@ -45,38 +51,23 @@ pub struct Config {
     pub(crate) notice_lists: Arc<[String]>,
 }
 
-/// The `results` section: how long finished tasks are kept.
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ResultsSection {
-    keep_days: u32,
-}
-
-impl Default for ResultsSection {
-    fn default() -> Self {
-        Self { keep_days: 7 }
-    }
-}
-
-impl Section for ResultsSection {
-    const NAME: &'static str = "results";
-}
-
 /// The `worker` section as written in the file.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkerSection {
     #[serde(default = "default_addr")]
     addr: SocketAddr,
-    #[serde(default = "default_proxy_check_url")]
+    /// What a proxy check asks and what it downloads: required, named in the file alone, as the
+    /// filter lists are (a service's name is no code's; `config.example.yaml`).
     proxy_check_url: String,
+    proxy_speed_url: String,
     #[serde(default = "default_proxies_file")]
     proxies_file: PathBuf,
     #[serde(default)]
     seeds: BTreeMap<String, Vec<SetDir>>,
-    #[serde(default = "default_block_lists")]
+    /// The block and notice lists: required, named in the file alone, each with why it is there
+    /// (`config.example.yaml`).
     block_lists: Vec<String>,
-    #[serde(default = "default_notice_lists")]
     notice_lists: Vec<String>,
     #[serde(rename = "stores")]
     storages: storage::Storages,
@@ -85,35 +76,8 @@ struct WorkerSection {
 fn default_addr() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 8092))
 }
-fn default_proxy_check_url() -> String {
-    "https://ipinfo.io/json".into()
-}
 fn default_proxies_file() -> PathBuf {
     PathBuf::from("./seed/proxies.yaml")
-}
-/// The block lists: EasyList, EasyPrivacy and Peter Lowe's list, at the addresses
-/// @ghostery/adblocker's own list sets read them from, and EasyList's chat widgets as uBlock Origin
-/// publishes them.
-fn default_block_lists() -> Vec<String> {
-    [
-        "https://raw.githubusercontent.com/ghostery/adblocker/master/packages/adblocker/assets/easylist/easylist.txt",
-        "https://raw.githubusercontent.com/ghostery/adblocker/master/packages/adblocker/assets/easylist/easyprivacy.txt",
-        "https://raw.githubusercontent.com/ghostery/adblocker/master/packages/adblocker/assets/peter-lowe/serverlist.txt",
-        "https://ublockorigin.github.io/uAssets/thirdparties/easylist-chat.txt",
-    ]
-    .map(String::from)
-    .to_vec()
-}
-/// EasyList's notice lists as published by uBlock Origin.
-fn default_notice_lists() -> Vec<String> {
-    [
-        "https://ublockorigin.github.io/uAssets/thirdparties/easylist-cookies.txt",
-        "https://ublockorigin.github.io/uAssets/thirdparties/easylist-newsletters.txt",
-        "https://ublockorigin.github.io/uAssets/thirdparties/easylist-notifications.txt",
-        "https://ublockorigin.github.io/uAssets/thirdparties/easylist-chat.txt",
-    ]
-    .map(String::from)
-    .to_vec()
 }
 
 impl Section for WorkerSection {
@@ -124,11 +88,13 @@ impl Config {
     /// The configuration in `file`, with what is sized from `machine`.
     ///
     /// # Errors
-    /// `ConfigError`, naming the file, when the `worker` section is absent or does not read, it
-    /// lists no local store, a kind of seed data or one of its sets has a name that is not valid, a
-    /// kind lists no set or one set twice, a block or notice list's address is no https address or
-    /// is written twice, the `results` section does not read or keeps results for 0 days, or
-    /// `postgres_url` is not set.
+    /// `ConfigError`, naming the file, when the `worker` section is absent or does not read (its
+    /// block and notice lists, `proxy_check_url` and `proxy_speed_url` are required), it lists no
+    /// local store, a kind of seed data or one of its sets has a name that is not valid, a kind of
+    /// seed data is a fetched kind ([`fetched::KINDS`]), a kind lists no set or one set twice, a
+    /// block or notice list's address is no https address or is written twice, the `results`
+    /// section does not read or keeps results for 0 days, `postgres_url` is not set, or the
+    /// machine's memory cannot be read.
     pub fn load(file: &ConfigFile, infra: InfraConfig, machine: &Machine) -> anyhow::Result<Self> {
         let s: WorkerSection = file.required_section()?;
         if s.storages.local.is_empty() {
@@ -137,10 +103,16 @@ impl Config {
                 .into());
         }
         for (kind, sets) in &s.seeds {
-            let problem = if is_valid_name(kind) {
-                check_sets(sets).err()
-            } else {
+            let problem = if !is_valid_name(kind) {
                 Some("a kind's name is 1-64 of a-z, 0-9, '-', '_'".into())
+            } else if fetched::is_fetched(kind) {
+                Some(
+                    "a fetched kind is downloaded from the addresses worker.block_lists and \
+                     worker.notice_lists name, never loaded from directories"
+                        .into(),
+                )
+            } else {
+                check_sets(sets).err()
             };
             if let Some(problem) = problem {
                 return Err(file
@@ -156,22 +128,21 @@ impl Config {
                 return Err(file.invalid(format!("worker.{key}{problem}")).into());
             }
         }
-        let results: ResultsSection = file.section()?;
-        if results.keep_days == 0 {
-            return Err(file.invalid("results.keep_days must be at least 1").into());
-        }
+        let results = ResultsSection::load(file)?;
         Ok(Self {
             postgres_url: file.required(infra.postgres_url.clone(), "postgres_url")?,
             infra,
             addr: s.addr,
             pg_connections: machine::pg_connections(machine),
             seed_listings: machine::seed_listings(machine),
+            at_once: machine::at_once(machine)?,
             local_storages: s.storages.local,
             remote_storage: s.storages.remote,
             proxy_check_url: s.proxy_check_url,
+            proxy_speed_url: s.proxy_speed_url,
             proxies_file: s.proxies_file,
             seeds: s.seeds,
-            keep_results: Duration::from_secs(u64::from(results.keep_days) * 24 * 3600),
+            keep_results: Duration::from_millis(results.keep_ms()),
             block_lists: s.block_lists.into(),
             notice_lists: s.notice_lists.into(),
         })

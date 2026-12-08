@@ -55,7 +55,8 @@ pub struct ParentTrace {
 }
 
 /// A selector's presence on the site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum Presence {
     /// Found nowhere on a page it was read on.
     Missed,
@@ -66,10 +67,7 @@ pub enum Presence {
 impl Presence {
     /// The name as its flag is kept (`missed`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            Presence::Missed => "missed",
-            Presence::Optional => "optional",
-        }
+        self.into()
     }
 }
 

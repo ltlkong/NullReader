@@ -3,7 +3,22 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::bus::Heard;
+use crate::stores::Heard;
+
+/// Up to `limit` entries of `queue` due at `now_ms`, taken out, each read as a `T`.
+async fn taken<T: serde::de::DeserializeOwned>(
+    queue: &dyn TimetableStore,
+    now_ms: u64,
+    limit: usize,
+) -> Vec<T> {
+    queue
+        .take_due(now_ms, limit, None)
+        .await
+        .unwrap()
+        .iter()
+        .map(|entry| serde_json::from_str(entry).unwrap())
+        .collect()
+}
 
 /// The timetable `name`, emptied, and its key.
 async fn fresh(name: &'static str) -> (Kv, String, Arc<dyn TimetableStore>) {
@@ -41,7 +56,7 @@ async fn an_item_missing_is_added_once_and_one_present_is_left() {
         "the present one keeps its time, nothing is doubled"
     );
     assert_eq!(queue.earliest().await.unwrap(), Some(20));
-    let due: Vec<String> = queue.pop_due(30, 10).await.unwrap();
+    let due: Vec<String> = taken(queue.as_ref(), 30, 10).await;
     assert_eq!(due, vec!["lost".to_string()]);
     assert_eq!(queue.earliest().await.unwrap(), Some(50));
     let _: () = kv.conn().del(&key).await.unwrap();
@@ -56,11 +71,11 @@ async fn only_what_is_due_is_popped_in_order_up_to_the_limit_and_only_once() {
         queue.schedule(&item, due).await.unwrap();
     }
 
-    let none: Vec<String> = queue.pop_due(9, 10).await.unwrap();
+    let none: Vec<String> = taken(queue.as_ref(), 9, 10).await;
     assert!(none.is_empty(), "nothing is due yet");
-    let first: Vec<String> = queue.pop_due(100, 2).await.unwrap();
+    let first: Vec<String> = taken(queue.as_ref(), 100, 2).await;
     assert_eq!(first, ["a", "b"], "earliest first, at most the limit");
-    let rest: Vec<String> = queue.pop_due(100, 10).await.unwrap();
+    let rest: Vec<String> = taken(queue.as_ref(), 100, 10).await;
     assert_eq!(rest, ["c"], "what was popped is gone; the future stays");
     let left: Vec<(String, u64)> = kv.conn().zrange_withscores(&key, 0, -1).await.unwrap();
     assert_eq!(left, vec![("\"late\"".to_string(), 500)]);
@@ -74,12 +89,8 @@ async fn pollers_popping_together_each_get_an_item_once() {
     for n in 0..30u64 {
         queue.schedule(&n, n).await.unwrap();
     }
-    let polls = futures::future::join_all((0..6).map(|_| queue.pop_due::<u64>(1_000, 10)));
-    let mut all: Vec<u64> = polls
-        .await
-        .into_iter()
-        .flat_map(|popped| popped.unwrap())
-        .collect();
+    let polls = futures::future::join_all((0..6).map(|_| taken::<u64>(queue.as_ref(), 1_000, 10)));
+    let mut all: Vec<u64> = polls.await.into_iter().flatten().collect();
     all.sort_unstable();
     assert_eq!(all, (0..30).collect::<Vec<_>>(), "none twice, none lost");
     let _: () = kv.conn().del(&key).await.unwrap();
@@ -91,7 +102,7 @@ async fn pollers_popping_together_each_get_an_item_once() {
 async fn the_time_of_an_entry_added_that_is_the_earliest_is_announced() {
     let (kv, key, queue) = fresh("smoke:announced").await;
     let shutdown = tokio_util::sync::CancellationToken::new();
-    let (hear, mut heard) = crate::bus::changes();
+    let (hear, mut heard) = crate::stores::changes();
     queue.follow(shutdown.clone(), hear);
     assert_eq!(heard.recv().await, Some(Heard::Subscribed));
     queue.schedule(&"a", 40).await.unwrap();
@@ -118,12 +129,12 @@ async fn scheduling_again_moves_an_item_and_remove_takes_it_out() {
     queue.schedule(&"y", 20).await.unwrap();
     let count: usize = kv.conn().zcard(&key).await.unwrap();
     assert_eq!(count, 2, "moved, not duplicated");
-    let early: Vec<String> = queue.pop_due(30, 10).await.unwrap();
+    let early: Vec<String> = taken(queue.as_ref(), 30, 10).await;
     assert_eq!(early, ["y"], "x no longer due at its first time");
 
     queue.remove(&"x").await.unwrap();
     queue.remove(&"never-scheduled").await.unwrap();
-    let none: Vec<String> = queue.pop_due(1_000, 10).await.unwrap();
+    let none: Vec<String> = taken(queue.as_ref(), 1_000, 10).await;
     assert!(none.is_empty());
     let _: () = kv.conn().del(&key).await.unwrap();
 }

@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use nr_shared::bus::BusError;
 use nr_shared::held::{self, Follow, Held};
+use nr_shared::stores::BusError;
 use nr_shared::templates::{Applied, OriginTemplates, TemplateChange, TemplateStore};
 use nr_shared::time::Clock;
 use tokio_util::sync::CancellationToken;

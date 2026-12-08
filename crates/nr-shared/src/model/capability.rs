@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-use super::{ExitBinding, ProxyRef};
+use super::ProxyRef;
 
 /// Things a task can ask of a scraper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, strum::IntoStaticStr)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Feature {
     /// Route the fetch through a given proxy.
     Proxy,
@@ -20,12 +21,7 @@ pub enum Feature {
 impl Feature {
     /// The name as written (`warm_pages`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            Feature::Proxy => "proxy",
-            Feature::Session => "session",
-            Feature::Render => "render",
-            Feature::WarmPages => "warm_pages",
-        }
+        self.into()
     }
 }
 
@@ -34,28 +30,37 @@ impl Feature {
 pub struct WarmKey {
     /// `scheme://host[:port]` it is warm on.
     pub origin: String,
-    /// The exit it goes out through, as the step that left it went out and when that step began;
-    /// none.
+    /// The exit it goes out through, as the step that left it went out (a rotating seed's with its
+    /// site token, whose window it ends with); none: directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit: Option<ExitBinding>,
+    pub exit: Option<ProxyRef>,
 }
 
+/// What tells warm states apart ([`WarmKey::id`]): the origin, and the exit's seed and address
+/// (none: directly).
+pub type WarmId<'a> = (&'a str, Option<(&'a str, Option<&'a str>)>);
+
 impl WarmKey {
+    /// The warm state of a step on `origin` through `proxy` (none: directly), told apart as every
+    /// warm state is.
+    pub fn id_of<'a>(origin: &'a str, proxy: Option<&'a ProxyRef>) -> WarmId<'a> {
+        (origin, proxy.map(|p| (p.id.as_str(), p.url.as_deref())))
+    }
+
+    /// What tells it apart from another warm state: its origin and exit.
+    pub fn id(&self) -> WarmId<'_> {
+        Self::id_of(&self.origin, self.exit.as_ref())
+    }
+
     /// Whether a step on `origin` through `proxy` (none: directly) runs on it: the same origin and
     /// exit.
     pub fn holds(&self, origin: &str, proxy: Option<&ProxyRef>) -> bool {
-        let same_exit = match (&self.exit, proxy) {
-            (None, None) => true,
-            (Some(exit), Some(proxy)) => exit.proxy.id == proxy.id && exit.proxy.url == proxy.url,
-            _ => false,
-        };
-        self.origin == origin && same_exit
+        self.id() == Self::id_of(origin, proxy)
     }
 
-    /// Whether it is the same warm state as `other`: the same origin and exit, whenever each was in
-    /// use.
+    /// Whether it is the same warm state as `other`: the same origin and exit.
     pub fn same(&self, other: &WarmKey) -> bool {
-        self.holds(&other.origin, other.exit.as_ref().map(|e| &e.proxy))
+        self.id() == other.id()
     }
 }
 

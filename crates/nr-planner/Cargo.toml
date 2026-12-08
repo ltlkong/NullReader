@@ -13,6 +13,8 @@ workspace = true
 # The tasks' records in Postgres (`nr_shared::records`): a task's two
 # writes, and the answers its sync requests missed.
 nr-shared = { workspace = true, features = ["postgres"] }
+# An enum's list of variants (`strum::VariantArray`).
+strum.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
@@ -46,8 +48,8 @@ bytes.workspace = true
 base64.workspace = true
 # The requests the gateway forwards (`POST /v1/scrape`, `POST /v1/crawl`,
 # `POST /v1/map`, `POST /v1/search`, `GET /v1/capabilities`), served as the gateway serves
-# its own.
-axum.workspace = true
+# its own; with `multipart`, its own reader of forms (`multer`), `POST /v1/parse`'s form.
+axum = { workspace = true, features = ["multipart"] }
 # The sync requests waiting for their answers (`services/requests/waiters`).
 dashmap.workspace = true
 # A request's selectors checked as their parser reads them

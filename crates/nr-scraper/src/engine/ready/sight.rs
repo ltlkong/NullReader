@@ -5,6 +5,7 @@ use crate::engine::live::PageEvents;
 use crate::interfaces::ScrapeError;
 use crate::judge::Compiled;
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde::Deserialize;
 use tokio::time::Instant;
 
@@ -128,6 +129,37 @@ impl crate::actions::Sight for Sight<'_> {
         // What the watch read of the page before counts none of them.
         self.watch.read_anew = true;
         Ok(())
+    }
+
+    /// The page's events are taken as they come meanwhile (kept for the watch's next wait), so
+    /// that the check's bound moves with its vendor's requests and ends with its document.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the check's bound, an upper bound the watch says, moved by the page's events"
+    )]
+    async fn check_over(&mut self) {
+        loop {
+            self.watch.drain(self.events);
+            let over = self.watch.check_over_at();
+            if over.is_some_and(|over| Instant::now() >= over) {
+                return;
+            }
+            let gone = self.watch.pending.contains(&Moment::Gone);
+            let bound = async {
+                match over {
+                    Some(over) => tokio::time::sleep_until(over).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                event = self.events.next(), if !gone => match event {
+                    Some(event) => self.watch.event(event, Instant::now()),
+                    None => self.watch.pending.push(Moment::Gone),
+                },
+                () = bound => {}
+            }
+        }
     }
 
     /// The page is read as it is first.

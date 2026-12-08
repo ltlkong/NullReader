@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use super::*;
 
 #[test]
@@ -87,4 +89,54 @@ fn a_store_not_reached_is_told_among_the_causes() {
     assert!(unreached(&Writing(BusError::Unreached("down".into()))));
     assert!(!unreached(&Writing(BusError::Refused("script".into()))));
     assert!(BusError::Unreached("down".into()).is_unreached());
+}
+
+/// A pass that fails runs again after a wait that grows while passes keep failing.
+#[tokio::test(start_paused = true)]
+async fn a_repeated_pass_backs_off_while_it_fails_and_sleeps_until_it_is_due() {
+    const BASE: u64 = 1_700_000_000_000;
+    let clock = Clock::simulated(BASE);
+    let shutdown = CancellationToken::new();
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    // Fails three times, then succeeds once (next due ten minutes on), then fails once more.
+    let outcomes = Arc::new(Mutex::new(vec![false, false, false, true, false]));
+    let recorded = ran.clone();
+    let start = tokio::time::Instant::now();
+    tokio::spawn(repeat(
+        clock,
+        Backoff::new(Duration::from_secs(1), Duration::from_secs(60)),
+        shutdown.clone(),
+        "a test pass",
+        move || {
+            let now = clock.now_ms();
+            recorded.lock().unwrap().push(now - BASE);
+            let ok = {
+                let mut outcomes = outcomes.lock().unwrap();
+                if outcomes.is_empty() {
+                    true
+                } else {
+                    outcomes.remove(0)
+                }
+            };
+            std::future::ready(if ok {
+                Ok(now + 600_000)
+            } else {
+                Err::<u64, Box<dyn std::error::Error + Send + Sync>>(
+                    BusError::Unreached("connection refused".into()).into(),
+                )
+            })
+        },
+    ));
+    tokio::time::sleep_until(start + Duration::from_secs(700)).await;
+    shutdown.cancel();
+    let ran = ran.lock().unwrap().clone();
+    assert_eq!(ran.len(), 6, "{ran:?}");
+    assert_eq!(ran[0], 0);
+    let waits: Vec<u64> = ran.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        waits[0] <= 1_000 && waits[0] <= waits[1] && waits[1] <= waits[2],
+        "the waits grow while it fails: {waits:?}"
+    );
+    assert_eq!(waits[3], 600_000, "then it sleeps until it is due");
+    assert!(waits[4] <= 1_000, "a new failure starts over: {waits:?}");
 }

@@ -90,7 +90,8 @@ impl ConfigFile {
         self.walk(Keys::default())
     }
 
-    /// Called once a binary has loaded its config.
+    /// Called once a binary has loaded its config (`lifecycle::started`): with `--check-config`,
+    /// print what was read and exit.
     ///
     /// # Errors
     /// [`ConfigError`] with `--check-config` when the file's top-level keys cannot be read
@@ -99,7 +100,7 @@ impl ConfigFile {
         clippy::print_stdout,
         reason = "--check-config's report is what the binary prints"
     )]
-    pub fn checked(&self) -> Result<(), ConfigError> {
+    pub(crate) fn checked(&self) -> Result<(), ConfigError> {
         if !self.check {
             return Ok(());
         }

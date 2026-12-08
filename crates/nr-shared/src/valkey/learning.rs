@@ -12,42 +12,50 @@ use super::conn::Kv;
 use super::keys;
 use super::lua;
 use super::signals::{self, fields};
-use crate::bus::{BusError, Hear};
-use crate::learning::{self, Changed, Counted, KEPT_DAYS, LearningStore, Level, Of, VENDOR_FIELD};
+use crate::learning::{
+    self, Changed, Counted, Counts, KEPT_DAYS, LearningStore, Level, Of, Row, VENDOR_FIELD,
+};
+use crate::stores::{BusError, Hear};
+use crate::time::{day_of, day_start_ms};
 
 pub(crate) static COUNT_SCRIPT: LazyLock<Script> =
     LazyLock::new(|| lua::script(&[include_str!("scripts/learning_count.lua")]));
 
-/// The count of `counted` as one call of [`COUNT_SCRIPT`].
-pub(crate) fn count_call(counted: &Counted) -> ScriptInvocation<'static> {
+/// The count of `counted` at `now_ms` (the writer's clock: the day it is filed in) as one call of
+/// [`COUNT_SCRIPT`]. The script finds the site's vendor, where [`learning::at_vendor`]'s rows are
+/// counted, as it counts: the one `counted` names, else the origin's as it stands.
+pub(crate) fn count_call(counted: &Counted, now_ms: u64) -> ScriptInvocation<'static> {
     let levels = learning::levels(counted);
     let mut keys: Vec<String> = levels.iter().map(|(of, _)| keys::learning(of)).collect();
-    if counted.vendor.is_some() {
-        keys.push(keys::learning(&Of::VendorOf(counted.site.origin.clone())));
-    }
-    let counts: Vec<Vec<serde_json::Value>> = levels
-        .iter()
-        .map(|(_, rows)| {
-            rows.iter()
-                .flat_map(|(row, counts)| {
-                    let row = row.stored();
-                    counts.counted().map(move |(counter, by)| {
-                        json!({
-                            "row": row,
-                            "counter": counter.as_str(),
-                            "by": (by.round() as i64).to_string(),
-                        })
-                    })
-                })
-                .collect()
-        })
-        .collect();
+    keys.push(keys::learning(&Of::VendorOf(counted.site.origin.clone())));
+    let counts: Vec<Vec<serde_json::Value>> = levels.iter().map(|(_, rows)| stored(rows)).collect();
+    let day = day_of(now_ms);
     let cfg = json!({
         "kept_days": KEPT_DAYS,
+        "day": day,
+        "gone_in_ms": day_start_ms(day + KEPT_DAYS) - now_ms,
         "vendor": counted.vendor.as_deref().unwrap_or(""),
         "levels": counts,
+        "at_vendor": stored(&learning::at_vendor(counted)),
     });
     lua::call(&COUNT_SCRIPT, &keys, &cfg)
+}
+
+/// What `rows` add, as the count script takes it: each row's counts, each its row, counter and by
+/// how much.
+fn stored(rows: &[&(Row, Counts)]) -> Vec<serde_json::Value> {
+    rows.iter()
+        .flat_map(|(row, counts)| {
+            let row = row.stored();
+            counts.counted().map(move |(counter, by)| {
+                json!({
+                    "row": row,
+                    "counter": counter.as_str(),
+                    "by": (by.round() as i64).to_string(),
+                })
+            })
+        })
+        .collect()
 }
 
 /// The learned rows in Valkey.

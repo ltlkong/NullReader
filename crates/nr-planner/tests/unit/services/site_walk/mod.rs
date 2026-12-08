@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use nr_shared::model::{
-    CrawlPage, CrawlSpec, Ended, FailureReason, LiveState, SitemapUse, TaskResult, TaskSpec,
-    TaskTypeSpec,
+    CrawlPage, CrawlSpec, Ended, FailureReason, LiveState, SitemapUse, TaskId, TaskResult,
+    TaskSpec, TaskTypeSpec,
 };
 use nr_shared::tasks::{TRAFFIC_LIMIT_BYTES, TaskSnapshot};
 use nr_shared::time::Clock;
@@ -20,7 +20,7 @@ fn pages(result: &TaskResult) -> &[CrawlPage] {
 }
 
 use super::*;
-use crate::services::child_files::sample::MemoryFiles;
+use crate::services::parent::files::sample::MemoryFiles;
 use crate::services::parent::sample::{SCRAPE_MS, T0, TEXT, collected, key_of, parent, snapshot};
 use crate::services::site_walk::sample::{
     LINKS, SITEMAP, crawl_of, file_body, keeping_robots, link, links_body, map_of, robots_body,
@@ -53,7 +53,10 @@ fn after(spec: &TaskSpec, turned: Turned) -> (TaskSnapshot, Vec<TaskSpec>) {
 }
 
 fn urls(children: &[TaskSpec]) -> Vec<&str> {
-    children.iter().map(|child| child.url.as_str()).collect()
+    children
+        .iter()
+        .map(|child| child.url.as_deref().unwrap())
+        .collect()
 }
 
 #[tokio::test(start_paused = true)]
@@ -65,15 +68,15 @@ async fn a_first_turn_makes_the_start_page_a_child_of_its_own() {
     else {
         panic!("not going on");
     };
-    assert_eq!(plan.notes, [spec.country_chosen.note(&spec.country)]);
+    assert_eq!(plan.notes, [spec.country_chosen.note(spec.country)]);
     assert!(plan.steps.is_empty());
     let [child] = children.as_slice() else {
         panic!("one child: {children:?}");
     };
     assert_eq!(child.type_spec, TaskTypeSpec::Scrape);
     assert_eq!(child.parent, Some(PARENT));
-    assert_eq!(child.url, "https://example.com/");
-    assert_eq!(child.origin, "https://example.com");
+    assert_eq!(child.url.as_deref(), Some("https://example.com/"));
+    assert_eq!(child.origin.as_deref(), Some("https://example.com"));
     assert_eq!(child.formats, [TEXT, LINKS]);
     assert_eq!(
         (child.country.as_str(), &child.country_chosen),
@@ -129,7 +132,12 @@ async fn a_childs_end_heard_reads_its_links_and_asks_the_pages_they_lead_to() {
             link("https://example.com/#/route", "", &[]),
         ]),
     );
-    read.child_ends = vec![collected(start.id, &start.url, None, &[TEXT, LINKS])];
+    read.child_ends = vec![collected(
+        start.id,
+        start.url.as_deref().unwrap(),
+        None,
+        &[TEXT, LINKS],
+    )];
     read.traffic_bytes = 1_000;
     let (_, children) = after(&spec, service.turn(&read, T0 + 10).await.unwrap());
     // A hash route is a page of its own; any other fragment is dropped.
@@ -159,7 +167,12 @@ async fn a_child_is_given_at_most_what_its_parent_has_left_of_its_traffic() {
         &key_of(start.id, &LINKS),
         links_body(vec![link("https://example.com/a", "", &[])]),
     );
-    read.child_ends = vec![collected(start.id, &start.url, None, &[TEXT, LINKS])];
+    read.child_ends = vec![collected(
+        start.id,
+        start.url.as_deref().unwrap(),
+        None,
+        &[TEXT, LINKS],
+    )];
     read.traffic_bytes = spec.traffic_limit_bytes - 100;
     let (_, children) = after(&spec, service.turn(&read, T0 + 10).await.unwrap());
     assert_eq!(children[0].traffic_limit_bytes, 100);
@@ -192,9 +205,14 @@ async fn a_links_artifact_that_cannot_be_read_fails_the_turn() {
         service.turn(&snapshot(spec.clone()), T0).await.unwrap(),
     );
     let start = &children[0];
-    read.child_ends = vec![collected(start.id, &start.url, None, &[TEXT, LINKS])];
+    read.child_ends = vec![collected(
+        start.id,
+        start.url.as_deref().unwrap(),
+        None,
+        &[TEXT, LINKS],
+    )];
     let err = service.turn(&read, T0 + 10).await.unwrap_err();
-    assert!(matches!(err, SiteWalkError::Read(_)), "{err:?}");
+    assert!(matches!(err, ParentError::Read(_)), "{err:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -228,8 +246,8 @@ async fn a_sitemap_files_names_are_read_by_its_storage_key_and_asked_in_turn() {
         file_body(&[], &["https://example.com/a"]),
     );
     read.child_ends = vec![
-        collected(robots.id, &robots.url, None, &[SITEMAP]),
-        collected(root.id, &root.url, None, &[SITEMAP]),
+        collected(robots.id, robots.url.as_deref().unwrap(), None, &[SITEMAP]),
+        collected(root.id, root.url.as_deref().unwrap(), None, &[SITEMAP]),
     ];
     let (_, children) = after(&spec, service.turn(&read, T0 + 10).await.unwrap());
     assert_eq!(urls(&children), ["https://example.com/pages.xml"]);
@@ -259,8 +277,13 @@ async fn a_map_closes_with_its_list_stored_and_its_closing_words_last() {
             link("https://example.com/b", "", &[]),
         ]),
     );
-    read.child_ends = vec![collected(start.id, &start.url, None, &[LINKS])];
-    let Turned::Close { plan, result } = service.turn(&read, T0 + 10).await.unwrap() else {
+    read.child_ends = vec![collected(
+        start.id,
+        start.url.as_deref().unwrap(),
+        None,
+        &[LINKS],
+    )];
+    let Turned::Close(Closed { plan, result }) = service.turn(&read, T0 + 10).await.unwrap() else {
         panic!("not closed");
     };
     assert_eq!(
@@ -273,7 +296,7 @@ async fn a_map_closes_with_its_list_stored_and_its_closing_words_last() {
         panic!("its list alone");
     };
     assert_eq!(list.format, MAP.format);
-    // Under the parent's own key, as `storage_key::task_artifact` makes it.
+    // Under the parent's own key, as `storage::key::task_artifact` makes it.
     assert!(list.storage_key.starts_with("a/"));
     assert!(list.storage_key.ends_with(&format!("/{PARENT}/map.json")));
     let (content_type, body) = files.get(&list.storage_key).unwrap();
@@ -292,7 +315,7 @@ async fn at_its_deadline_a_crawl_with_no_start_page_fails_saying_why_last() {
         service.turn(&snapshot(spec.clone()), T0).await.unwrap(),
     );
     read.deadline_passed = true;
-    let Turned::Close { plan, result, .. } = service.turn(&read, T0 + 10).await.unwrap() else {
+    let Turned::Close(Closed { plan, result }) = service.turn(&read, T0 + 10).await.unwrap() else {
         panic!("not closed");
     };
     let failure = result.failure().unwrap().0.clone();
@@ -319,9 +342,14 @@ async fn with_its_traffic_spent_a_crawl_delivers_what_it_got() {
         &key_of(start.id, &LINKS),
         links_body(vec![link("https://example.com/a", "", &[])]),
     );
-    read.child_ends = vec![collected(start.id, &start.url, None, &[TEXT, LINKS])];
+    read.child_ends = vec![collected(
+        start.id,
+        start.url.as_deref().unwrap(),
+        None,
+        &[TEXT, LINKS],
+    )];
     read.traffic_bytes = spec.traffic_limit_bytes;
-    let Turned::Close { plan, result, .. } = service.turn(&read, T0 + 10).await.unwrap() else {
+    let Turned::Close(Closed { plan, result }) = service.turn(&read, T0 + 10).await.unwrap() else {
         panic!("not closed");
     };
     assert_eq!(result.status(), Ended::Success);
@@ -342,19 +370,21 @@ async fn with_its_traffic_spent_a_crawl_delivers_what_it_got() {
 fn refusing() -> SiteWalkService {
     SiteWalkService::new(
         Arc::new(MemoryFiles::default()),
-        Arc::new(Refuses("example.com")),
-        false,
+        Making::new(
+            Arc::new(Refuses("example.com")),
+            false,
+            SCRAPE_MS,
+            Clock::simulated(T0),
+        ),
         LINKS,
         SITEMAP,
-        SCRAPE_MS,
-        Clock::simulated(T0),
     )
 }
 
 /// What a first turn that closes the parent at once comes to: its result, and its plan's notes.
 async fn closed_at_once(service: &SiteWalkService, spec: &TaskSpec) -> (TaskResult, Vec<String>) {
     let turned = service.turn(&snapshot(spec.clone()), T0 + 5).await.unwrap();
-    let Turned::Close { plan, result, .. } = turned else {
+    let Turned::Close(Closed { plan, result }) = turned else {
         panic!("not closed: {turned:?}");
     };
     (result, plan.notes)
@@ -374,9 +404,9 @@ async fn a_map_whose_first_turn_asks_nothing_fails_at_once_having_found_nothing(
         failure.message,
         "no address was found: no sitemap was found (\
          https://example.com/robots.txt: not asked: no address to ask \
-         (no web address, refused by the cleaning rules, or a private host); \
+         (no web address, longer than the planner writes, refused by the cleaning rules, or a private host); \
          https://example.com/sitemap.xml: not asked: no address to ask \
-         (no web address, refused by the cleaning rules, or a private host))"
+         (no web address, longer than the planner writes, refused by the cleaning rules, or a private host))"
     );
     assert_eq!(failure.reason, FailureReason::Internal);
     assert_eq!(notes.last(), Some(&failure.message), "its closing words");
@@ -392,7 +422,7 @@ async fn a_crawl_whose_start_page_cannot_be_asked_fails_at_once() {
     assert_eq!(
         failure.message,
         "the start page was not collected: https://example.com/: not asked: no address to ask \
-         (no web address, refused by the cleaning rules, or a private host)"
+         (no web address, longer than the planner writes, refused by the cleaning rules, or a private host)"
     );
     assert_eq!(failure.reason, FailureReason::Internal);
     assert_eq!(notes.last(), Some(&failure.message), "its closing words");
@@ -413,14 +443,24 @@ async fn a_crawl_whose_turn_cannot_go_on_closes_with_what_it_got() {
         links_body(vec![link("https://example.com/a", "", &[])]),
     );
     let mut read = read;
-    read.child_ends = vec![collected(start.id, &start.url, None, &[TEXT, LINKS])];
+    read.child_ends = vec![collected(
+        start.id,
+        start.url.as_deref().unwrap(),
+        None,
+        &[TEXT, LINKS],
+    )];
     let (mut read, more) = after(&spec, service.turn(&read, T0 + 10).await.unwrap());
     assert_eq!(more.len(), 1);
     // The page /a ended, but its links cannot be read.
-    read.child_ends = vec![collected(more[0].id, &more[0].url, None, &[TEXT, LINKS])];
+    read.child_ends = vec![collected(
+        more[0].id,
+        more[0].url.as_deref().unwrap(),
+        None,
+        &[TEXT, LINKS],
+    )];
     assert!(service.turn(&read, T0 + 20).await.is_err());
     let Closed { plan, result } = service
-        .cut(&read, "the worker is down", T0 + 30)
+        .cut(&read, &Cut::could_not_go_on("the worker is down"), T0 + 30)
         .await
         .unwrap();
     assert_eq!(result.status(), Ended::Success);
@@ -441,7 +481,11 @@ async fn a_crawl_whose_first_turn_cannot_go_on_fails_with_its_start_page() {
     let service = site_walk_service(Arc::default());
     let spec = crawl(crawl_of(10, 2, SitemapUse::Skip));
     let Closed { result, .. } = service
-        .cut(&snapshot(spec), "the worker is down", T0)
+        .cut(
+            &snapshot(spec),
+            &Cut::could_not_go_on("the worker is down"),
+            T0,
+        )
         .await
         .unwrap();
     let failure = result.failure().unwrap().0.clone();
@@ -467,10 +511,18 @@ async fn robots_heard(
     let [robots] = children.as_slice() else {
         panic!("its robots.txt alone: {children:?}");
     };
-    assert_eq!(robots.url, "https://example.com/robots.txt");
+    assert_eq!(
+        robots.url.as_deref(),
+        Some("https://example.com/robots.txt")
+    );
     assert_eq!(robots.formats, [SITEMAP]);
     files.put(&key_of(robots.id, &SITEMAP), robots_body(text, &[]));
-    read.child_ends = vec![collected(robots.id, &robots.url, None, &[SITEMAP])];
+    read.child_ends = vec![collected(
+        robots.id,
+        robots.url.as_deref().unwrap(),
+        None,
+        &[SITEMAP],
+    )];
     service.turn(&read, T0 + 10).await.unwrap()
 }
 
@@ -497,7 +549,7 @@ async fn a_crawl_whose_start_robots_txt_disallows_fails_with_nothing_collected()
     let service = site_walk_service(files.clone());
     let spec = crawl(keeping_robots(crawl_of(10, 2, SitemapUse::Include)));
     let turned = robots_heard(&service, &files, &spec, "User-agent: *\nDisallow: /\n").await;
-    let Turned::Close { plan, result, .. } = turned else {
+    let Turned::Close(Closed { plan, result }) = turned else {
         panic!("not closed: {turned:?}");
     };
     assert_eq!(result.status(), Ended::Failed);
@@ -544,7 +596,12 @@ async fn a_crawl_its_robots_txt_paces_makes_one_child_a_turn_and_says_when_the_n
         &key_of(robots.id, &SITEMAP),
         robots_body("User-agent: *\nCrawl-delay: 2\n", &[]),
     );
-    read.child_ends = vec![collected(robots.id, &robots.url, None, &[SITEMAP])];
+    read.child_ends = vec![collected(
+        robots.id,
+        robots.url.as_deref().unwrap(),
+        None,
+        &[SITEMAP],
+    )];
 
     // Its robots.txt heard: the start page is due the delay after the robots.txt was made.
     let turned = service.turn(&read, T0 + 10).await.unwrap();
@@ -563,7 +620,12 @@ async fn a_crawl_its_robots_txt_paces_makes_one_child_a_turn_and_says_when_the_n
             link("https://example.com/b", "B", &["content"]),
         ]),
     );
-    read.child_ends = vec![collected(start.id, &start.url, None, &[TEXT, LINKS])];
+    read.child_ends = vec![collected(
+        start.id,
+        start.url.as_deref().unwrap(),
+        None,
+        &[TEXT, LINKS],
+    )];
     let turned = service.turn(&read, T0 + 2_500).await.unwrap();
     assert_eq!(made(&turned), (Vec::new(), Some(T0 + 4_000)));
     let (read, _) = after(&spec, turned);
@@ -577,7 +639,12 @@ async fn a_crawl_its_robots_txt_paces_makes_one_child_a_turn_and_says_when_the_n
     // Woken before its pace by a child's end: no child, the same due.
     let a = &children[0];
     files.put(&key_of(a.id, &LINKS), links_body(Vec::new()));
-    read.child_ends = vec![collected(a.id, &a.url, None, &[TEXT, LINKS])];
+    read.child_ends = vec![collected(
+        a.id,
+        a.url.as_deref().unwrap(),
+        None,
+        &[TEXT, LINKS],
+    )];
     let turned = service.turn(&read, T0 + 5_000).await.unwrap();
     assert_eq!(made(&turned), (Vec::new(), Some(T0 + 6_000)));
     let (read, _) = after(&spec, turned);
@@ -614,8 +681,8 @@ async fn a_map_is_never_paced() {
         file_body(&[], &["https://example.com/a"]),
     );
     read.child_ends = vec![
-        collected(robots.id, &robots.url, None, &[SITEMAP]),
-        collected(root.id, &root.url, None, &[SITEMAP]),
+        collected(robots.id, robots.url.as_deref().unwrap(), None, &[SITEMAP]),
+        collected(root.id, root.url.as_deref().unwrap(), None, &[SITEMAP]),
     ];
     let turned = service.turn(&read, T0 + 10).await.unwrap();
     assert_eq!(

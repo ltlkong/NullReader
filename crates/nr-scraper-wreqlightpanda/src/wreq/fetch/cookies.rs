@@ -1,17 +1,17 @@
 //! A session's cookie jar: session-bundle cookies in, every cookie out.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use http::{HeaderValue, Uri, Version};
 use nr_scraper::interfaces::bundle::{Cookie, SameSite};
+use nr_shared::time::Clock;
 use wreq::cookie::{CookieStore, Cookies, Jar};
 
-fn now_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
+/// The time `clock` reads, in unix seconds, as cookies' expiry is.
+pub(super) fn now_secs(clock: &Clock) -> f64 {
+    clock.now_ms() as f64 / 1000.0
 }
 
 /// `Set-Cookie` line that recreates `cookie` in a jar.
@@ -50,18 +50,15 @@ pub(crate) fn set_cookie_line(cookie: &Cookie, now: f64) -> String {
 #[derive(Default)]
 pub(crate) struct SessionJar {
     jar: Jar,
-    /// Hosts that set or were given a cookie.
-    hosts: Mutex<BTreeSet<String>>,
 }
 
 impl SessionJar {
     /// A jar holding the session's cookies that have not expired, each set from the origin it was
-    /// set on ([`Cookie::origin_url`]: `origin` is the origin of the session's site).
-    pub(crate) fn holding(cookies: &[Cookie], origin: &str) -> Result<Self, String> {
+    /// set on ([`Cookie::origin_url`]: `origin` is the origin of the session's site), at `now`
+    /// (unix seconds).
+    pub(crate) fn holding(cookies: &[Cookie], origin: &str, now: f64) -> Result<Self, String> {
         let jar = Self::default();
-        let now = now_secs();
         for cookie in cookies.iter().filter(|c| !c.is_expired(now)) {
-            jar.remember(&cookie.domain);
             let url = cookie.origin_url(origin);
             jar.jar.add(set_cookie_line(cookie, now), url.as_str());
             let held = jar
@@ -78,80 +75,45 @@ impl SessionJar {
         Ok(jar)
     }
 
-    fn remember(&self, host: &str) {
-        self.hosts
-            .lock()
-            .expect("hosts lock")
-            .insert(host.to_ascii_lowercase());
-    }
-
-    /// The host whose scope holds this host-only cookie.
-    fn host_of(&self, name: &str, path: &str, value: &str) -> Option<String> {
-        let hosts = self.hosts.lock().expect("hosts lock");
-        hosts
-            .iter()
-            .find(|host| {
-                self.jar
-                    .get(name, format!("http://{host}{path}"))
-                    .is_some_and(|c| c.value() == value)
-            })
-            .cloned()
-    }
-
-    /// Everything the jar holds.
-    pub(crate) fn snapshot(&self) -> Result<Vec<Cookie>, String> {
-        let now = now_secs();
-        self.jar
-            .get_all()
-            .map(|c| {
-                let path = c
-                    .path()
-                    .ok_or_else(|| format!("the jar holds the cookie `{}` with no path", c.name()))?
-                    .to_string();
-                let (domain, host_only) = if let Some(d) = c.domain() {
-                    (Cookie::bare_domain(d).to_string(), false)
-                } else {
-                    let host = self.host_of(c.name(), &path, c.value()).ok_or_else(|| {
-                        format!(
-                            "no host is known to hold the host-only cookie `{}`",
-                            c.name()
-                        )
-                    })?;
-                    (host, true)
-                };
-                let expires = match (c.max_age(), c.expires()) {
-                    (Some(age), _) => Some(now + age.as_secs_f64()),
-                    (None, Some(at)) => at.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs_f64()),
-                    (None, None) => None,
-                };
-                let same_site = if c.same_site_strict() {
-                    Some(SameSite::Strict)
-                } else if c.same_site_lax() {
-                    Some(SameSite::Lax)
-                } else {
-                    None
-                };
-                Ok(Cookie {
-                    name: c.name().to_string(),
-                    value: c.value().to_string(),
-                    domain,
-                    host_only,
-                    path,
-                    expires,
-                    secure: c.secure(),
-                    http_only: c.http_only(),
-                    same_site,
-                })
-            })
-            .collect()
+    /// Everything the jar holds, at `now` (unix seconds), each cookie on the domain the jar holds it
+    /// under: a host-only cookie's is the host it was set from.
+    pub(crate) fn snapshot(&self, now: f64) -> Result<Vec<Cookie>, String> {
+        let mut held: Vec<Cookie> = Vec::new();
+        for (domain, c) in self.jar.get_all_with_domain() {
+            let path = c
+                .path()
+                .ok_or_else(|| format!("the jar holds the cookie `{}` with no path", c.name()))?
+                .to_string();
+            let expires = match (c.max_age(), c.expires()) {
+                (Some(age), _) => Some(now + age.as_secs_f64()),
+                (None, Some(at)) => at.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs_f64()),
+                (None, None) => None,
+            };
+            let same_site = if c.same_site_strict() {
+                Some(SameSite::Strict)
+            } else if c.same_site_lax() {
+                Some(SameSite::Lax)
+            } else {
+                None
+            };
+            held.push(Cookie {
+                name: c.name().to_string(),
+                value: c.value().to_string(),
+                domain,
+                host_only: c.domain().is_none(),
+                path,
+                expires,
+                secure: c.secure(),
+                http_only: c.http_only(),
+                same_site,
+            });
+        }
+        Ok(held)
     }
 }
 
 impl CookieStore for SessionJar {
     fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
-        if let Some(host) = uri.host() {
-            self.remember(host);
-        }
         self.jar.set_cookies(cookie_headers, uri);
     }
 

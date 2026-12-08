@@ -244,7 +244,6 @@ async fn judged(judge: &Judge, dir: &Path, case: &Case) -> Option<Judgement> {
             document_loaded: m.document_loaded,
             navigating: m.navigating,
             requests_open: m.requests_open,
-            own_scripts_open: 0,
             own_data_open: 0,
             newest_request_ms: None,
             own_data_refused: refused,
@@ -297,10 +296,7 @@ fn expected(judgement: Option<Judgement>) -> Expected {
 
 /// The judge of the set `dirs` hold, with the ids of its rules.
 fn judge_of(dirs: &[PathBuf]) -> (Judge, HashSet<String>) {
-    let seeds = read_dirs(dirs)
-        .expect("the seed directories read")
-        .expect("the seed directories hold a set")
-        .seeds;
+    let seeds = read_dirs(dirs).expect("the seed directories read and merge");
     let rules: HashSet<String> = seeds.rules.iter().map(|r| r.id.clone()).collect();
     // The corpus's documents are judged whole, whatever their length.
     let limits = Limits {
@@ -308,7 +304,7 @@ fn judge_of(dirs: &[PathBuf]) -> (Judge, HashSet<String>) {
         inspect_max_bytes: usize::MAX,
     };
     let judge = Judge::new(
-        Compiled::compile(seeds).expect("the seed set compiles"),
+        nr_shared::seed::Held::new(Compiled::compile(seeds).expect("the seed set compiles")),
         limits,
         Arc::new(PassThrough),
         Clock::simulated(super::JUDGED_AT_MS),

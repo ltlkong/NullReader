@@ -1,10 +1,8 @@
 //! The standard heavy engine.
 
 mod browser;
-mod declaration;
 mod measure;
 mod page;
-mod setup;
 mod sizes;
 
 #[cfg(test)]
@@ -14,13 +12,16 @@ mod tests;
 use std::sync::Arc;
 
 use crate::actions::Solvers;
-use crate::content::{Content, Shown};
-use crate::judge::{Judgement, Runs, outcome};
+use crate::content::{CONTENT, Content, Shown, kinds};
+use crate::judge::{Judgement, PageScripts, Runs, outcome};
 use async_trait::async_trait;
+use cdp_pilot::Commit;
 use futures::StreamExt;
 use nr_shared::error::chain;
 use nr_shared::machine::Capacity;
-use nr_shared::model::{Failure, FailureReason, Route, WaitedOn, WarmKey};
+use nr_shared::model::{
+    EngineClass, Failure, FailureReason, Feature, FormatSpec, Route, WaitedOn, WarmKey,
+};
 use nr_shared::producer::Declaration;
 use nr_shared::registry::Changes;
 use tokio::sync::watch;
@@ -29,18 +30,20 @@ use tokio::time::Instant;
 pub use self::browser::{Browser, BrowserPage, HeavyBrowser, OnBrowserLost, SCREENSHOT};
 use self::measure::{Measurements, Pending};
 pub use self::page::{Browsing, HeavyPage};
-use self::setup::NoSetup;
 pub use self::sizes::HeavySizes;
 use self::sizes::{WARM_IDLE, WARM_MOST_USES};
+use super::cdp::navigate::{self, net_kind};
 use super::drive::{Drive, Failing, Load, Look, Part, Watched};
-use super::hints::AskedHints;
+use super::page::join;
+use super::ready::watch_until;
 use super::requests::PagePolicy;
+use super::sheets::{self, AsLoaded};
 use super::{Equipment, FetchedPage, OutputFile, Release, ScrapeEngine};
 use crate::engine::live::{DocumentResponse, LivePage};
 use crate::engine::requests::RequestPolicy;
-use crate::interfaces::bundle::SessionCapture;
+use crate::interfaces::bundle::{AskedHints, SessionCapture};
 use crate::interfaces::helpers::AbortOnDrop;
-use crate::interfaces::tool::PageSetup;
+use crate::interfaces::tool::{NoSetup, PageSetup};
 use crate::interfaces::{FetchContext, NetError, ScrapeError};
 use crate::warm::{WarmLimits, WarmPool, spawn_sweeper};
 
@@ -51,7 +54,7 @@ pub struct HeavyEngine<B: Browser> {
     measurements: Measurements<B>,
     setup: Box<dyn PageSetup<B::Page>>,
     solvers: Solvers,
-    parked: Arc<WarmPool<B::Page>>,
+    parked: Arc<WarmPool<Parked<B::Page>>>,
     /// The parked pages' sweeper, and what keeps them within the room the open pages leave.
     _parking: Option<(AbortOnDrop<()>, AbortOnDrop<()>)>,
 }
@@ -63,6 +66,12 @@ impl<B: Browser> std::fmt::Debug for HeavyEngine<B> {
             .field("solvers", &self.solvers)
             .finish_non_exhaustive()
     }
+}
+
+/// A page parked, with what it learned of the scripts it loaded, kept for its whole life.
+struct Parked<P> {
+    page: P,
+    scripts: Arc<PageScripts>,
 }
 
 /// A rendered step and whether it ended on a challenge.
@@ -82,24 +91,33 @@ fn stuck() -> ScrapeError {
     .into()
 }
 
-/// What a failure was, for the step's record.
-fn as_failure(err: &ScrapeError) -> Failure {
-    match err {
-        ScrapeError::Failed(failure) => failure.clone(),
-        other => Failure::new(FailureReason::Engine, chain(other).to_string()),
+/// Heavy, a real browser: proxy, session (cookies, storage) and rendering, plus warm pages when
+/// parking is enabled (the action verbs its pages run are the browser's: [`Declaration::acting`]).
+fn declaration(warm_pages: bool, browser: Vec<FormatSpec>) -> Declaration {
+    let mut features = vec![Feature::Proxy, Feature::Session, Feature::Render];
+    if warm_pages {
+        features.push(Feature::WarmPages);
     }
+    let mut outputs = vec![CONTENT];
+    outputs.extend(browser.into_iter().filter(|f| f.format != CONTENT.format));
+    Declaration::scraper(
+        EngineClass::Heavy,
+        features,
+        kinds(EngineClass::Heavy),
+        outputs,
+    )
 }
 
 impl<B: Browser> HeavyEngine<B> {
     /// Assemble a heavy scraper, with the pages and steps `sizes` gives it.
     pub fn new(sizes: HeavySizes, browser: impl FnOnce(OnBrowserLost) -> B) -> Self {
         let limits = WarmLimits {
-            max_parked: sizes.room.saturating_sub(sizes.pages.current()),
+            max_parked: sizes.for_steps().saturating_sub(sizes.pages.current()),
             idle_ttl: WARM_IDLE,
             max_uses: WARM_MOST_USES,
         };
         // Dropping a page disposes it in the background.
-        let parked = Arc::new(WarmPool::new(limits, drop::<B::Page>));
+        let parked = Arc::new(WarmPool::new(limits, drop::<Parked<B::Page>>));
         let pool = Arc::downgrade(&parked);
         // A replaced browser takes its parked pages with it.
         let browser = Arc::new(browser(Arc::new(move |generation| {
@@ -113,7 +131,7 @@ impl<B: Browser> HeavyEngine<B> {
                 AbortOnDrop(tokio::spawn(within_room(
                     Arc::downgrade(&parked),
                     sizes.pages.changes(),
-                    sizes.room,
+                    sizes.for_steps(),
                 ))),
             )
         });
@@ -142,22 +160,19 @@ impl<B: Browser> HeavyEngine<B> {
         self
     }
 
-    /// Pages currently parked.
-    pub fn parked(&self) -> &WarmPool<B::Page> {
-        &self.parked
-    }
-
     /// A parked page for the step's site and exit on the live browser, if any.
-    fn take_parked(&self, ctx: &FetchContext, generation: u64) -> Option<(B::Page, u32)> {
+    fn take_parked(&self, ctx: &FetchContext, generation: u64) -> Option<(Parked<B::Page>, u32)> {
         let lease = self.parked.take(&ctx.job.site.origin, ctx.proxy())?;
         (lease.generation == generation).then_some((lease.value, lease.uses))
     }
 
-    /// Hand the document to the runtime.
+    /// Hand the document to the runtime, the page holding its place among the open pages until its
+    /// context is gone or it is parked with its `scripts` ([`BrowserPage::hold`]).
     fn finish(
         &self,
         rendered: Rendered,
         page: B::Page,
+        scripts: Arc<PageScripts>,
         key: WarmKey,
         uses: u32,
         carried_session: bool,
@@ -176,7 +191,8 @@ impl<B: Browser> HeavyEngine<B> {
             tokio::spawn(async move {
                 if page.idle().await {
                     let generation = page.generation();
-                    pool.park(key, page, uses + 1, generation);
+                    page.vacate();
+                    pool.park(key, Parked { page, scripts }, uses + 1, generation);
                 }
             });
         }));
@@ -215,7 +231,7 @@ impl<B: Browser> HeavyEngine<B> {
         policy: &Arc<PagePolicy>,
     ) -> Result<Rendered, ScrapeError> {
         if let Some(session) = &ctx.session {
-            page.apply_session(session).await?;
+            page.apply_session(session, ctx.clock).await?;
             ctx.notes.applied_session();
         }
         let drive = Drive {
@@ -223,6 +239,7 @@ impl<B: Browser> HeavyEngine<B> {
             judge: &equipment.judge,
             acting: &equipment.acting,
             can: self.browser.acts(),
+            scoped: true,
             policy,
             started,
         };
@@ -234,29 +251,47 @@ impl<B: Browser> HeavyEngine<B> {
                 |told| told,
             )
             .await?;
-        if let Err(err) = page.goto(ctx.url(), ctx.remaining()).await {
-            // A reply the browser downloads ends its navigation unshown.
-            return match page.response().await {
-                Ok(Some(reply))
-                    if Content::of_headers(&reply.headers).kind.shown() == Shown::NotAPage =>
-                {
-                    Ok(unshown(reply))
-                }
-                _ => Err(err),
-            };
-        }
+        // The step's document came once the browser recorded its reply
+        // (`EngineNotes::document_came`), whatever it makes of it. Until then it stands at its exit
+        // while its proxy opens the way to the site.
+        let watch = page.watch_way(ctx.url(), &ctx.notes);
+        let went = page.goto(ctx.url(), ctx.deadline).await;
+        drop(watch);
+        let commit = match went {
+            Ok(commit) => commit,
+            // A download: the browser gave its navigation up itself once its reply was recorded.
+            Err(err) if navigate::aborted(&err) => {
+                return match page.response().await? {
+                    Some(reply) => {
+                        ctx.notes.document_came();
+                        let mut downloaded = unshown(reply);
+                        downloaded.page.unshown = true;
+                        Ok(downloaded)
+                    }
+                    None => Err(err),
+                };
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(reply) = page.response().await? {
-            let content = Content::of_headers(&reply.headers);
-            match content.kind.shown() {
-                Shown::Page => {}
-                Shown::Sent => return self.sent(ctx, page, reply, content, identity).await,
-                Shown::NotAPage => return Ok(unshown(reply)),
+            ctx.notes.document_came();
+            // What the browser makes of a reply it shows is by its kind. Its own error page in the
+            // reply's place shows none of it: the page is driven on, which reads what failed as
+            // of any document it goes to.
+            if commit == Commit::Document {
+                let content = Content::of_headers(&reply.headers);
+                match content.kind.shown() {
+                    Shown::Page => {}
+                    Shown::Sent => return self.sent(ctx, page, reply, content, identity).await,
+                    Shown::NotAPage => return Ok(unshown(reply)),
+                }
             }
         }
         let part = HeavyPart {
             engine: self,
             ctx,
             identity,
+            policy,
         };
         drive.drive(&part, page, prepared).await
     }
@@ -272,6 +307,8 @@ impl<B: Browser> HeavyEngine<B> {
     ) -> Result<Rendered, ScrapeError> {
         let committed = Instant::now();
         let body = page.sent_body().await?;
+        // Taken as it was sent, which nothing parses: its document is whole at its body's end.
+        ctx.notes.document_parsed();
         let session = Self::session(ctx, page, identity, &reply.url, &reply.headers).await?;
         let mut fetched = FetchedPage::streaming(
             reply.status,
@@ -295,7 +332,7 @@ impl<B: Browser> HeavyEngine<B> {
         identity: Pending,
         final_url: &str,
         headers: &http::HeaderMap,
-    ) -> Result<Option<Result<SessionCapture, Failure>>, ScrapeError> {
+    ) -> Result<Option<Result<SessionCapture, ScrapeError>>, ScrapeError> {
         if !ctx.job.capture_session {
             return Ok(None);
         }
@@ -306,14 +343,14 @@ impl<B: Browser> HeavyEngine<B> {
         asked.observe(final_url, headers);
         match Self::capture(page, asked, identity).await {
             Err(moved @ ScrapeError::Moved(_)) => Err(moved),
-            captured => Ok(Some(captured.map_err(|e| as_failure(&e)))),
+            captured => Ok(Some(captured)),
         }
     }
 }
 
-/// Whether pages are parked: the browser's room holds more than the one page always open.
+/// Whether pages are parked: the steps' room holds more than the one page always open.
 fn parks(sizes: &HeavySizes) -> bool {
-    sizes.room > 1
+    sizes.for_steps() > 1
 }
 
 /// Keep the parked pages of `pool` within the room the open pages leave, each time their capacity
@@ -352,6 +389,8 @@ struct HeavyPart<'a, B: Browser> {
     ctx: &'a FetchContext,
     /// Who the browser is, for the session the step captures.
     identity: Pending,
+    /// The page's request policy, which heard what its style sheets came to.
+    policy: &'a Arc<PagePolicy>,
 }
 
 #[async_trait]
@@ -384,11 +423,13 @@ impl<B: Browser> Part for HeavyPart<'_, B> {
                 let message =
                     "the page went to a document the browser showed its own error page for";
                 match failure {
-                    // The document's address, the status of the reply it got and the browser's own
-                    // error.
-                    Some(failure) => {
-                        ScrapeError::network_from(NetError::Protocol, message, failure)
-                    }
+                    // What broke, as the browser's own error says, with the document's address and
+                    // the status of the reply it got; one the browser gave up itself is the
+                    // engine's.
+                    Some(failure) => match net_kind(&failure.error) {
+                        Some(kind) => ScrapeError::network_from(kind, message, failure),
+                        None => ScrapeError::engine(message, failure),
+                    },
                     None => ScrapeError::network(NetError::Protocol, message),
                 }
             }
@@ -405,12 +446,12 @@ impl<B: Browser> Part for HeavyPart<'_, B> {
     ) -> Result<Rendered, ScrapeError> {
         let ctx = self.ctx;
         // What the browser makes of the page is made only of one a step for the page delivers
-        // (`crate::judge::outcome`), and never of the browser's own page for a reply with no body.
+        // (`crate::judge::outcome`).
         let mut files = Vec::new();
-        let delivered = !look.no_document && outcome::delivered(look.status, look.judgement());
+        let delivered = outcome::delivered(look.status, look.judgement());
         for spec in self.engine.browser.outputs() {
             if delivered && ctx.wants_file(&spec.format) {
-                let data = match page.output(&spec.format).await {
+                let data = match page.output(&spec.format, watch_until(ctx.deadline)).await {
                     Ok(data) => data,
                     Err(err) => {
                         // What the page's document went away under is of no one document.
@@ -432,23 +473,32 @@ impl<B: Browser> Part for HeavyPart<'_, B> {
             &look.headers,
         )
         .await?;
+        // The style sheets the page links to, as the browser loaded them, for the parses that
+        // read how it looks.
+        let sheets = if delivered && ctx.job.sheets {
+            let source = AsLoaded {
+                loaded: self.policy.loaded_sheets(),
+                page: Some(&*page),
+            };
+            let html = join(look.judged.held.chunks.clone());
+            sheets::read(ctx, html, Some("utf-8"), &look.final_url, &source).await
+        } else {
+            Vec::new()
+        };
         watched.held(page).await?;
 
         // The page goes on to the runtime as it was last judged, with that judgement.
         let challenged = look.judgement().is_some_and(Judgement::is_challenge);
-        let mut judged = look.judged;
-        if look.no_document {
-            judged.held.chunks.clear();
-        }
         let mut fetched = FetchedPage::judged(
             look.status,
             look.headers,
             look.final_url,
-            judged,
+            look.judged,
             watched.committed()?,
         );
         fetched.files = files;
         fetched.session = session;
+        fetched.sheets = sheets;
         Ok(Rendered {
             page: fetched,
             challenged,
@@ -459,24 +509,17 @@ impl<B: Browser> Part for HeavyPart<'_, B> {
 #[async_trait]
 impl<B: Browser> ScrapeEngine for HeavyEngine<B> {
     fn declaration(&self) -> Declaration {
-        declaration::declaration(parks(&self.sizes), self.browser.outputs())
-            .acting(self.browser.acts())
+        declaration(parks(&self.sizes), self.browser.outputs()).acting(self.browser.acts())
     }
 
     fn concurrency(&self) -> Capacity {
         self.sizes.steps.clone()
     }
 
-    /// The browser up, then measured (`measure`).
-    async fn warm_up(&self) {
-        match self.browser.connect().await {
-            Ok(generation) => {
-                let _ = self.measurements.of(generation, true).await;
-            }
-            Err(err) => {
-                tracing::warn!(error = %chain(&err), "browser not ready at startup; retrying on first step");
-            }
-        }
+    /// The browser up, launched first by a scraper that launches it; it is measured for its first
+    /// step (`measure`).
+    async fn reach(&self) -> Result<(), ScrapeError> {
+        self.browser.connect().await.map(|_generation| ())
     }
 
     fn solvers(&self) -> Solvers {
@@ -494,7 +537,7 @@ impl<B: Browser> ScrapeEngine for HeavyEngine<B> {
     async fn shutdown(&self) {
         let pages = self.parked.drain();
         tracing::info!(parked = pages.len(), "closing parked pages");
-        futures::future::join_all(pages.into_iter().map(BrowserPage::close)).await;
+        futures::future::join_all(pages.into_iter().map(|parked| parked.page.close())).await;
         self.browser.close().await;
     }
 
@@ -504,43 +547,57 @@ impl<B: Browser> ScrapeEngine for HeavyEngine<B> {
         equipment: &Equipment,
     ) -> Result<FetchedPage, ScrapeError> {
         let started = Instant::now();
-        let _place = self.sizes.pages.place().await;
-        let generation = self.browser.connect().await?;
-        // A browser started since the last step is measured meanwhile.
-        let identity = self.measurements.of(generation, ctx.job.capture_session);
+        // The page holds its place until its context is gone or it is parked, past the step
+        // (`BrowserPage::hold`, `finish`). A step waiting for a place, or for its browser to come
+        // up, waits on its own scraper.
+        let (place, generation) = ctx
+            .notes
+            .room(async {
+                let place = self.sizes.pages.place().await;
+                (place, self.browser.connect().await)
+            })
+            .await;
+        let generation = generation?;
+        // A browser started since the last step is measured meanwhile, by the step's deadline.
+        let identity =
+            self.measurements
+                .of(generation, ctx.job.capture_session, ctx.deadline, ctx.clock);
         let key = ctx.warm_key();
 
         let load = Load::of(ctx.delivers(), ctx.loads());
         // What the page leaves out: what its kind of step does (video and audio always), and images
-        // and fonts when the step wants no picture of the page.
+        // when the step wants no picture of the page.
         let pictured = self
             .browser
             .outputs()
             .iter()
             .any(|output| ctx.wants_file(&output.format));
         let unread = load.left_out(pictured);
-        let policy = || {
+        let policy = |scripts: &Arc<PageScripts>| {
             Arc::new(PagePolicy::browser(
                 &equipment.judge,
                 ctx.url(),
-                ctx.actions(),
                 unread.clone(),
+                load.own_site_only,
                 equipment.store.clone(),
+                scripts.clone(),
             ))
         };
         let carried_session = ctx.session.is_some();
         // Only a warm route takes a parked page, and runs on none else.
         if matches!(ctx.job.route, Route::Warm { .. }) {
-            let Some((mut page, uses)) = self.take_parked(ctx, generation) else {
+            let Some((Parked { mut page, scripts }, uses)) = self.take_parked(ctx, generation)
+            else {
                 return Err(Failure::new(
                     FailureReason::NoParkedPage,
                     format!("no page is parked on {} through its exit", key.origin),
                 )
                 .into());
             };
+            page.hold(place);
             // A step run on a parked page is run there alone: its failure is the step's.
             ctx.notes.warm();
-            let policy = policy();
+            let policy = policy(&scripts);
             let rendered = match page
                 .prepare(
                     policy.clone() as Arc<dyn RequestPolicy>,
@@ -558,7 +615,7 @@ impl<B: Browser> ScrapeEngine for HeavyEngine<B> {
             return match rendered {
                 Ok(rendered) => {
                     tracing::debug!(origin = %key.origin, uses, "reused parked page");
-                    Ok(self.finish(rendered, page, key, uses, carried_session))
+                    Ok(self.finish(rendered, page, scripts, key, uses, carried_session))
                 }
                 Err(err) => {
                     tracing::info!(origin = %key.origin, uses, error = %chain(&err), "the step failed on a parked page");
@@ -567,15 +624,16 @@ impl<B: Browser> ScrapeEngine for HeavyEngine<B> {
             };
         }
 
-        let policy = policy();
+        let scripts = Arc::<PageScripts>::default();
+        let policy = policy(&scripts);
         let mut page = self
             .browser
-            .open(ctx, policy.clone() as Arc<dyn RequestPolicy>)
+            .open(ctx, policy.clone() as Arc<dyn RequestPolicy>, Some(place))
             .await?;
         self.setup.set_up(&mut page, ctx).await?;
         let rendered = self
             .render(ctx, equipment, &mut page, started, identity, &policy)
             .await?;
-        Ok(self.finish(rendered, page, key, 0, carried_session))
+        Ok(self.finish(rendered, page, scripts, key, 0, carried_session))
     }
 }

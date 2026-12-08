@@ -54,9 +54,14 @@ fn the_next_page_is_asked_while_the_list_is_short_and_the_last_page_brought_new_
         searching.take(bing(), &request, collected(hits(10, 20))),
         None
     );
-    let Over::List { results, words } = searching.close(None) else {
+    let Over::Delivered {
+        delivered: results,
+        words,
+    } = searching.close(None)
+    else {
         panic!("not listed");
     };
+    let results = results.into_hits();
     assert_eq!(results, hits(0, 15));
     assert_eq!(words, "15 results");
 }
@@ -77,9 +82,13 @@ fn a_page_that_brings_nothing_new_ends_it_the_same_address_listed_once() {
         searching.take(bing(), &request, collected(hits(0, 3))),
         None
     );
-    let Over::List { results, .. } = searching.close(None) else {
+    let Over::Delivered {
+        delivered: results, ..
+    } = searching.close(None)
+    else {
         panic!("not listed");
     };
+    let results = results.into_hits();
     assert_eq!(results, hits(0, 3));
 }
 
@@ -128,9 +137,14 @@ fn a_page_its_engine_names_no_next_of_is_the_last_saying_why() {
         searching.take(duckduckgo, &request, collected(hits(10, 25))),
         None
     );
-    let Over::List { results, words } = searching.close(None) else {
+    let Over::Delivered {
+        delivered: results,
+        words,
+    } = searching.close(None)
+    else {
         panic!("not listed");
     };
+    let results = results.into_hits();
     assert_eq!(results.len(), 25);
     assert_eq!(
         words,
@@ -149,8 +163,8 @@ fn a_first_page_with_no_result_is_a_search_that_found_none() {
     );
     assert_eq!(
         searching.close(None),
-        Over::List {
-            results: Vec::new(),
+        Over::Delivered {
+            delivered: Results::default(),
             words: "0 results".to_owned()
         }
     );
@@ -183,9 +197,14 @@ fn its_first_page_not_collected_fails_it_a_later_one_ends_it_with_what_it_got() 
         searching.take(bing(), &request, Page::Failed(refused)),
         None
     );
-    let Over::List { results, words } = searching.close(None) else {
+    let Over::Delivered {
+        delivered: results,
+        words,
+    } = searching.close(None)
+    else {
         panic!("not listed");
     };
+    let results = results.into_hits();
     assert_eq!(results.len(), 10);
     assert_eq!(
         words,
@@ -214,11 +233,25 @@ fn cut_it_closes_with_what_it_got_and_fails_with_no_page_collected() {
     );
     searching.take(bing(), &request, collected(hits(0, 10)));
     asking(&mut searching, 2, 10);
-    let Over::List { words, .. } = searching.close(Some(&cut)) else {
+    let Over::Delivered { words, .. } = searching.close(Some(&cut)) else {
         panic!("not listed");
     };
     assert_eq!(
         words,
         "10 results; its task's time ran out (120000 ms), 1 pages still out"
     );
+}
+
+#[test]
+fn results_list_each_address_once_up_to_the_limit() {
+    let mut results = Results::default();
+    let mut first = hits(0, 3);
+    first.push(hit("https://r0.example/", "again", ""));
+    assert_eq!(results.add(first, 5), 3, "the same address once");
+    assert_eq!(
+        results.add(hits(2, 6), 5),
+        2,
+        "the new ones, up to the limit"
+    );
+    assert_eq!(results.into_hits(), hits(0, 5));
 }

@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use nr_shared::bus::BusError;
 use nr_shared::sched::{self, TimetableStore};
+use nr_shared::stores::BusError;
 use nr_shared::time::Clock;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -48,6 +48,7 @@ pub(super) fn spawn(
     tokio::spawn(sched::run(
         bundles.timetable,
         clock,
+        sched::Taking::Once,
         Vec::new(),
         shutdown,
         move |bundle: Stored, _| {

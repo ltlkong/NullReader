@@ -13,10 +13,10 @@ workspace = true
 nr-shared.workspace = true
 html-encoding.workspace = true
 # A delivered page's template, filed among its site's templates
-# (`runtime/services/templates`): the page parsed by `html-markdown`, and
+# (`runtime/services/templates`): the page parsed by `doc-markdown`, and
 # its template made of its address and the tag paths of what it shows.
 url-templates.workspace = true
-html-markdown.workspace = true
+doc-markdown.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 futures.workspace = true
 bytes.workspace = true
@@ -28,6 +28,9 @@ thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tokio-util.workspace = true
+# The connector layer a light client notes a step's way through its exit with
+# (`interfaces::WayLayer`).
+tower.workspace = true
 async-trait.workspace = true
 # The cache of loaded session bundles (`session::pool::BundleCache`).
 moka.workspace = true
@@ -77,11 +80,9 @@ http-body-util.workspace = true
 base64.workspace = true
 # The resource store of scripts, style sheets and fonts
 # (`engine/requests/resources`): the cache rules (named only in
-# `resources/cache.rs`), each body's SHA-256, and the id of each context that
-# brings one.
+# `resources/cache.rs`) and each body's SHA-256.
 http-cache-semantics.workspace = true
 sha2.workspace = true
-uuid.workspace = true
 # CDP (`engine/cdp`): the browser and the renderer, their contexts, pages,
 # isolated world, input and paused requests; how a browser is launched
 # (`interfaces/tool/settings.rs`, `cdp_pilot::LaunchSettings`).
@@ -89,10 +90,6 @@ cdp-pilot.workspace = true
 # The heavy screenshot's frames laid into the page's picture
 # (`engine/cdp/shot/compose.rs`).
 image.workspace = true
-# What a step's reply is when its type does not say (`content`, named only
-# in `content/adapt.rs`): its magic bytes, else whether it is text.
-infer.workspace = true
-content_inspector.workspace = true
 
 [dev-dependencies]
 nr-testing.workspace = true
@@ -104,8 +101,16 @@ reqwest.workspace = true
 tempfile.workspace = true
 # A mock worker the session bundles are stored to in their tests.
 axum.workspace = true
+# A renderer's DevTools endpoint stood in for on a loopback port (the light
+# renderer's tabs and their contexts).
+tokio-tungstenite.workspace = true
 
-# A binary of its own: it sets a counting global allocator.
+# Binaries of their own: each sets a counting global allocator.
 [[test]]
 name = "bundle_weight"
 path = "tests/unit/bundle_weight.rs"
+
+# The judge's measurements (ignored: `dev/scripts/live-tests.sh measure`).
+[[test]]
+name = "judge_memory"
+path = "tests/unit/judge_memory.rs"

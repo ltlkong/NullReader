@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use nr_shared::bus::{BusError, Hear, Heard};
 use nr_shared::registry::{Loaded, Registration, RegistryStore, Said};
+use nr_shared::stores::{BusError, Hear, Heard};
 
 /// The registry in process memory, for tests.
 #[derive(Default)]

@@ -22,12 +22,16 @@ fn row(status: &str) -> EndRow {
         total_ms: Some(42),
         pages: None,
         not_made: None,
+        results: None,
+        served_from: None,
+        page_step: None,
+        fetched_at_ms: None,
     }
 }
 
 #[test]
 fn maps_the_three_stored_states() {
-    let id = uuid::Uuid::now_v7();
+    let id = crate::time::Clock::Wall.new_id();
     assert!(matches!(result_of(id, row("todo")).unwrap(), Stored::Todo));
     let Stored::Finished(done) = result_of(id, row("success")).unwrap() else {
         panic!("finished")
@@ -55,7 +59,7 @@ fn maps_the_three_stored_states() {
 
 #[test]
 fn a_failed_row_without_why_it_ended_does_not_read() {
-    let id = uuid::Uuid::now_v7();
+    let id = crate::time::Clock::Wall.new_id();
     let held = EndRow {
         ended: None,
         ..row("failed")
@@ -65,7 +69,7 @@ fn a_failed_row_without_why_it_ended_does_not_read() {
 
 #[test]
 fn a_crawls_row_holds_its_pages() {
-    let id = uuid::Uuid::now_v7();
+    let id = crate::time::Clock::Wall.new_id();
     let page = crate::model::CrawlPage {
         task_id: uuid::Uuid::from_u128(71),
         url: "https://a.example/1".into(),
@@ -88,7 +92,7 @@ fn a_crawls_row_holds_its_pages() {
 /// The formats a task asked that could not be made of what came are read back with it.
 #[test]
 fn a_rows_formats_not_made_are_read_back() {
-    let id = uuid::Uuid::now_v7();
+    let id = crate::time::Clock::Wall.new_id();
     let not_made = crate::model::NotMade {
         format: TEXT_A.format,
         why: "the reply came as sheet-a (text/csv), and no parser makes text-a of sheet-a".into(),
@@ -112,7 +116,7 @@ fn a_rows_formats_not_made_are_read_back() {
 
 #[test]
 fn rejects_states_postgres_does_not_hold() {
-    let id = uuid::Uuid::now_v7();
+    let id = crate::time::Clock::Wall.new_id();
     for status in ["planned", "running", "canceled", ""] {
         assert!(result_of(id, row(status)).is_err(), "{status}");
     }
@@ -122,7 +126,7 @@ fn rejects_states_postgres_does_not_hold() {
 /// kind.
 #[test]
 fn a_kind_that_does_not_read_fails_the_read() {
-    let id = uuid::Uuid::now_v7();
+    let id = crate::time::Clock::Wall.new_id();
     let held = EndRow {
         kind: Some(String::new()),
         ..row("success")
@@ -138,7 +142,7 @@ fn a_kind_that_does_not_read_fails_the_read() {
 
 #[test]
 fn a_finishing_write_answers_a_finished_task() {
-    let id = uuid::Uuid::now_v7();
+    let id = crate::time::Clock::Wall.new_id();
     let written = |written, status| FinishRow {
         written,
         end: row(status),
@@ -158,7 +162,7 @@ fn a_finishing_write_answers_a_finished_task() {
 /// A task with no row is answered with one failure, ours, wherever its end found it.
 #[test]
 fn a_task_with_no_row_is_answered_with_our_failure() {
-    let id = uuid::Uuid::now_v7();
+    let id = crate::time::Clock::Wall.new_id();
     let Stored::Finished(ended) = result_of(id, row("success")).unwrap() else {
         panic!("finished")
     };
@@ -174,4 +178,35 @@ fn a_task_with_no_row_is_answered_with_our_failure() {
     assert!(answer.artifacts().is_empty() && answer.scraper().is_none());
     let held = Finish::Before(ended.clone()).answer(&ended);
     assert_eq!((held.status(), held.total_ms()), (Ended::Success, 42));
+}
+
+#[test]
+fn a_row_served_from_the_cache_names_the_step_its_page_came_from() {
+    let id = crate::time::Clock::Wall.new_id();
+    let from = uuid::Uuid::from_u128(71);
+    let served = EndRow {
+        served_from: Some(from),
+        page_step: Some(2),
+        fetched_at_ms: Some(1_000),
+        ..row("success")
+    };
+    let Stored::Finished(done) = result_of(id, served).unwrap() else {
+        panic!("finished")
+    };
+    let TaskResult::Success { served_from, .. } = *done else {
+        panic!("a success")
+    };
+    assert_eq!(
+        served_from,
+        Some(crate::model::ServedFrom {
+            task_id: from,
+            step_id: 2,
+            fetched_at_ms: 1_000,
+        })
+    );
+    let no_step = EndRow {
+        served_from: Some(from),
+        ..row("success")
+    };
+    assert!(result_of(id, no_step).is_err());
 }

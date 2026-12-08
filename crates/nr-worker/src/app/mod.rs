@@ -1,17 +1,17 @@
 use axum::extract::FromRef;
-use nr_shared::held::budget::SiteHoldings;
 use nr_shared::lifecycle::shutdown_token;
 use nr_shared::machine::{Bytes, Machine};
+use nr_shared::records;
+use nr_shared::seed;
 use nr_shared::stores::Stores;
 use nr_shared::tasks::SYNC_TIMETABLE;
 
 use crate::config::Config;
-use crate::records;
 use crate::routes;
 use crate::services::filter_lists::{self, BLOCK, NOTICE};
 use crate::services::proxy_pool::{ProxyPool, ProxyService};
 use crate::services::seeds::{SeedService, Seeds};
-use crate::services::sessions::HeldSessions;
+use crate::services::sessions::SessionBundles;
 use crate::services::storage::{self, StorageService, StorageSet};
 use crate::services::tasks::TaskService;
 use crate::services::{retention, sweep, upkeep, wake};
@@ -20,7 +20,7 @@ use crate::services::{retention, sweep, upkeep, wake};
 #[derive(Clone, FromRef)]
 pub(crate) struct AppState {
     pub storage: StorageService,
-    pub sessions: HeldSessions,
+    pub sessions: SessionBundles,
     /// A task's state and detail, read for its caller.
     pub tasks: TaskService,
     /// The seed sets, listed and replaced.
@@ -44,27 +44,38 @@ pub async fn run(cfg: Config, machine: Machine) -> anyhow::Result<()> {
     let shutdown = shutdown_token();
     let stores = Stores::connect(&cfg.infra).await?;
     let clock = stores.clock();
-    let Some(db) =
-        records::connect_and_migrate(&cfg.postgres_url, cfg.pg_connections, &shutdown).await?
+    let Some(db) = records::connect_and_migrate(
+        &cfg.postgres_url,
+        cfg.pg_connections,
+        &records::migrator(),
+        &shutdown,
+    )
+    .await?
     else {
         return Ok(());
     };
 
     let objects = StorageSet::build(&cfg.local_storages, cfg.remote_storage.as_ref())?;
     let storage = StorageService::new(objects);
-    let sessions = HeldSessions::new(storage.clone(), &stores);
-    let proxies = ProxyPool::new(&stores, cfg.proxy_check_url.clone());
+    let sessions = SessionBundles::new(storage.clone(), &stores);
+    let proxies = ProxyPool::new(
+        &stores,
+        cfg.proxy_check_url.clone(),
+        cfg.proxy_speed_url.clone(),
+        cfg.at_once.checks.clone(),
+    );
     proxies.ensure_local().await?;
     proxies.load_seed_file(&cfg.proxies_file).await?;
     let seeds = Seeds::new(stores.seeds(), &cfg.seeds);
     seeds.start().await?;
-    filter_lists::spawn(&stores, &BLOCK, cfg.block_lists.clone(), shutdown.clone())?;
-    filter_lists::spawn(&stores, &NOTICE, cfg.notice_lists.clone(), shutdown.clone())?;
+    let block = filter_lists::spawn(&stores, &BLOCK, cfg.block_lists.clone(), shutdown.clone())?;
+    let notice = filter_lists::spawn(&stores, &NOTICE, cfg.notice_lists.clone(), shutdown.clone())?;
     let live = stores.tasks();
 
     storage::spawn_sync(
         stores.timetable(SYNC_TIMETABLE),
         storage.clone(),
+        cfg.at_once.moves.clone(),
         clock,
         shutdown.clone(),
     );
@@ -73,8 +84,7 @@ pub async fn run(cfg: Config, machine: Machine) -> anyhow::Result<()> {
         stores.timetable(upkeep::TIMETABLE),
         storage.clone(),
         proxies,
-        // It drops sessions, and holds none.
-        nr_shared::sessions::HeldSessions::new(stores.sessions(), clock, &SiteHoldings::NONE),
+        stores.sessions(),
         clock,
         shutdown.clone(),
     );
@@ -89,7 +99,14 @@ pub async fn run(cfg: Config, machine: Machine) -> anyhow::Result<()> {
     );
 
     let seed_sets = SeedService::new(stores.seeds(), cfg.seed_listings);
-    seed_sets.follow(shutdown.clone()).await;
+    // One subscription for every seed taker: the lists with no copy set due, the listings read
+    // afresh.
+    seed::follow(
+        stores.seeds().as_ref(),
+        vec![block, notice, Box::new(seed_sets.clone())],
+        shutdown.clone(),
+    )
+    .await;
     let state = AppState {
         storage,
         sessions,

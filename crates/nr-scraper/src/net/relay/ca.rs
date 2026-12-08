@@ -9,9 +9,11 @@ use http_mitm_proxy::moka::sync::Cache;
 use rcgen::{Issuer, KeyPair};
 use serde::Deserialize;
 
-use crate::engine::light::SetupError;
 use crate::engine::live::DocumentResponse;
 use crate::engine::requests::PagePolicy;
+use crate::interfaces::Traffic;
+use crate::interfaces::tool::ToolError;
+use crate::net::accept::BrowserAddress;
 
 use super::Document;
 use super::proxy::{self, OpenRelay};
@@ -38,48 +40,58 @@ pub(super) type Mitm = MitmProxy<Issuer<'static, KeyPair>>;
 pub(crate) struct Relay {
     mitm: Arc<Mitm>,
     host: IpAddr,
+    /// The renderer's address, which a render's relay takes connections from alone.
+    renderer: BrowserAddress,
 }
 
 impl Relay {
-    /// Read the CA files and resolve the address.
-    pub(crate) fn load(cfg: &RelayConfig) -> Result<Self, SetupError> {
+    /// Read the CA files and resolve the address; each render's relay takes connections from
+    /// `renderer` alone.
+    pub(crate) fn load(cfg: &RelayConfig, renderer: BrowserAddress) -> Result<Self, ToolError> {
         let read = |path: &PathBuf| {
             std::fs::read_to_string(path).map_err(|e| {
-                SetupError::because(format!("light.relay: cannot read {}", path.display()), e)
+                ToolError::because(format!("light.relay: cannot read {}", path.display()), e)
             })
         };
         let host = (cfg.host.as_str(), 0)
             .to_socket_addrs()
             .map_err(|e| {
-                SetupError::because(
+                ToolError::because(
                     format!("light.relay.host {:?} does not resolve", cfg.host),
                     e,
                 )
             })?
             .next()
             .ok_or_else(|| {
-                SetupError::new(format!("light.relay.host {:?} has no address", cfg.host))
+                ToolError::new(format!("light.relay.host {:?} has no address", cfg.host))
             })?
             .ip();
-        Self::new(host, &read(&cfg.ca_cert)?, &read(&cfg.ca_key)?)
+        Self::new(host, &read(&cfg.ca_cert)?, &read(&cfg.ca_key)?, renderer)
     }
 
     pub(crate) fn new(
         host: IpAddr,
         ca_cert_pem: &str,
         ca_key_pem: &str,
-    ) -> Result<Self, SetupError> {
+        renderer: BrowserAddress,
+    ) -> Result<Self, ToolError> {
         let key = KeyPair::from_pem(ca_key_pem)
-            .map_err(|e| SetupError::because("light.relay.ca_key", e))?;
+            .map_err(|e| ToolError::because("light.relay.ca_key", e))?;
         let issuer = Issuer::from_ca_cert_pem(ca_cert_pem, key)
-            .map_err(|e| SetupError::because("light.relay.ca_cert", e))?;
+            .map_err(|e| ToolError::because("light.relay.ca_cert", e))?;
         Ok(Self {
             mitm: Arc::new(MitmProxy::new(Some(issuer), Some(Cache::new(LEAF_CACHE)))),
             host,
+            renderer,
         })
     }
 
-    /// A relay for one render, answering from `session` and `document`.
+    /// A relay for one render, answering from `session` and `document`, a request's upload bounded
+    /// by the step's `traffic` left.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a render's parts, each its own: no group of them travels together"
+    )]
     pub(crate) async fn open(
         &self,
         session: Arc<dyn HttpSession>,
@@ -88,11 +100,14 @@ impl Relay {
         document: Document,
         landed: DocumentResponse,
         policy: Arc<PagePolicy>,
+        traffic: Traffic,
     ) -> std::io::Result<OpenRelay> {
         proxy::open(
             self.mitm.clone(),
             self.host,
+            self.renderer.clone(),
             session,
+            traffic,
             context,
             exit,
             document,

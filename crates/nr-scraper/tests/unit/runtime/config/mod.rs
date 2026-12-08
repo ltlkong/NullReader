@@ -1,5 +1,4 @@
 use super::*;
-use crate::LightConfig;
 
 fn kind() -> ScraperKind {
     ScraperKind::parse("light-a").unwrap()
@@ -11,7 +10,7 @@ fn machine() -> Machine {
 
 fn load(text: &str) -> anyhow::Result<RuntimeConfig> {
     let file = ConfigFile::from_text("config.yaml", text);
-    RuntimeConfig::load(
+    RuntimeConfig::of(
         &file,
         file.infra()?,
         kind(),
@@ -26,7 +25,7 @@ async fn example_file_parses() {
         "config.example.yaml",
         include_str!("../../../../../../config.example.yaml"),
     );
-    RuntimeConfig::load(
+    RuntimeConfig::of(
         &file,
         file.infra().unwrap(),
         kind(),
@@ -42,10 +41,11 @@ async fn defaults_are_the_assemblys() {
     let a = load("").unwrap();
     assert_eq!(a.scraper, kind());
     assert!(a.instance.starts_with("scraper-light-a-"), "{}", a.instance);
+    assert_eq!(a.service(), "scraper-light-a");
     assert_eq!(a.memory_share, machine::SHARE);
     assert_eq!(
         a.sizes.held,
-        machine::Holdings::of(&machine(), machine::SHARE)
+        machine::Holdings::of(&machine(), machine::SHARE.get())
     );
     assert_eq!(a.sizes.heavy.room, 32);
 }
@@ -59,20 +59,8 @@ async fn the_memory_share_is_more_than_0_and_at_most_1() {
     assert_eq!(
         load("scraper:\n  memory_share: 0.5\n")
             .unwrap()
-            .memory_share,
+            .memory_share
+            .get(),
         0.5
-    );
-}
-
-#[test]
-fn engine_sections() {
-    let file = ConfigFile::from_text("config.yaml", "light:\n  colour: 80\n");
-    let err = LightConfig::load(&file).unwrap_err();
-    assert!(err.to_string().contains("colour"), "{err}");
-    assert!(
-        LightConfig::load(&ConfigFile::from_text("config.yaml", ""))
-            .unwrap()
-            .relay
-            .is_none()
     );
 }

@@ -1,7 +1,8 @@
 //! What the running system can do now, from the registry snapshot.
 
 use nr_shared::api::{CapabilitiesView, LimitsView, ParserView, ScraperView};
-use nr_shared::model::{Format, Verb};
+use nr_shared::model::{ContentKind, Format, Verb};
+use nr_shared::producer::Conversion;
 use nr_shared::producer::Declaration;
 use nr_shared::registry::{Needs, Snapshot};
 
@@ -9,6 +10,53 @@ use crate::helpers::actions::MAX_ACTIONS;
 use crate::helpers::validation::Limits;
 use crate::services::planning::Rungs;
 use nr_shared::http::ApiError;
+
+/// Who makes each of `formats` of an uploaded file of kind `kind`: the running parsers' shares.
+///
+/// # Errors
+/// [`ApiError`]: 503 `format_unavailable` for a format no running producer makes at all, as a
+/// scrape's; 400 `invalid_formats` for one no running parser makes of a file of that kind.
+pub(crate) fn check_file(
+    snapshot: &Snapshot,
+    kind: &ContentKind,
+    formats: &[Format],
+) -> Result<Vec<Conversion>, ApiError> {
+    let missing: Vec<&str> = formats
+        .iter()
+        .filter(|f| !snapshot.outputs(f))
+        .map(Format::as_str)
+        .collect();
+    if !missing.is_empty() {
+        let mut names: Vec<&str> = Vec::new();
+        for (_, parser) in snapshot.parser_declarations() {
+            for spec in &parser.outputs {
+                if parser.makes(kind, &spec.format) && !names.contains(&spec.format.as_str()) {
+                    names.push(spec.format.as_str());
+                }
+            }
+        }
+        return Err(ApiError::unavailable(
+            "format_unavailable",
+            format!(
+                "no running service can currently produce: {}; formats available now of a file \
+                 of the kind {kind}: {}",
+                missing.join(", "),
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                }
+            ),
+        ));
+    }
+    snapshot.assign_file(kind, formats).map_err(|unmade| {
+        let said: Vec<String> = unmade
+            .iter()
+            .map(|format| format!("{format} is not made of a file of the kind {kind}"))
+            .collect();
+        ApiError::bad_request("invalid_formats", said.join("; "))
+    })
+}
 
 /// Fail unless some live scraper kind `rungs` names can serve every requested format (itself or
 /// through a parser, by the planner's rule: [`Snapshot::serving`]) and runs every action verb the
@@ -30,7 +78,7 @@ pub(crate) fn check(
     if !serves(&[], &[]) {
         return Err(ApiError::unavailable(
             "no_scrapers",
-            format!("no scraper {} names is currently available", rungs.key()),
+            rungs.none_serves(snapshot, "a request"),
         ));
     }
     let missing: Vec<&str> = formats

@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "server")]
-use super::search::QUERY_MOST_CHARS;
+use super::refused::{Refused, limit, timeout};
 use crate::model::{Format, SitemapUse};
 
 /// The most pages a crawl may collect (`limit`).
@@ -29,7 +29,7 @@ pub const SEARCH_MOST_CHARS: usize = 200;
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(
     feature = "openapi",
-    schema(example = json!({"url": "https://example.com/", "formats": ["markdown"]}))
+    schema(example = json!({"url": "https://example.com/"}))
 )]
 #[serde(deny_unknown_fields)]
 pub struct CrawlRequest {
@@ -76,6 +76,12 @@ pub struct CrawlRequest {
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(default = false))]
     pub ignore_robots: bool,
+    /// The crawl's time, in milliseconds from when it is made, from 1 to 3,600,000: its deadline,
+    /// at which it ends with what it got. Not given: the deployment's time for a crawl. Each page
+    /// is given a scrape's time.
+    #[cfg_attr(feature = "openapi", schema(example = 600_000))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Public request body of `POST /v1/map`.
@@ -111,6 +117,12 @@ pub struct MapRequest {
     /// Only the addresses that hold it, in the address or in the link's words, case ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
+    /// The map's time, in milliseconds from when it is made, from 1 to 3,600,000: its deadline, at
+    /// which it ends with what it got. Not given: the deployment's time for a map. Each page is
+    /// given a scrape's time.
+    #[cfg_attr(feature = "openapi", schema(example = 600_000))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -129,84 +141,29 @@ fn default_map_limit() -> u32 {
     MAP_LIMIT_DEFAULT
 }
 
-/// What a crawl's, a map's or a search's request is refused for by its fields alone.
-#[cfg(feature = "server")]
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Refused {
-    /// `limit` out of its bounds: `invalid_limit`.
-    #[error("limit must be between 1 and {most} (got {got})")]
-    Limit {
-        /// The most the request's type allows.
-        most: u32,
-        /// What it gave.
-        got: u32,
-    },
-    /// `include` or `exclude` holds too many patterns: `invalid_patterns`.
-    #[error("{field} holds {got} patterns, more than {PATTERNS_MOST}")]
-    Patterns {
-        /// `include` or `exclude`.
-        field: &'static str,
-        /// How many it holds.
-        got: usize,
-    },
-    /// A pattern too short or too long: `invalid_patterns`.
-    #[error("{field}[{index}] is {got} characters long, not 1 to {PATTERN_MOST_CHARS}")]
-    PatternLength {
-        /// `include` or `exclude`.
-        field: &'static str,
-        /// The pattern's place in it, from 0.
-        index: usize,
-        /// Its length in characters.
-        got: usize,
-    },
-    /// `search` too short or too long once trimmed: `invalid_search`.
-    #[error("search is {got} characters long once trimmed, not 1 to {SEARCH_MOST_CHARS}")]
-    Search {
-        /// Its length in characters, trimmed.
-        got: usize,
-    },
-    /// A search's `query` too short or too long once trimmed: `invalid_query`.
-    #[error("query is {got} characters long once trimmed, not 1 to {QUERY_MOST_CHARS}")]
-    Query {
-        /// Its length in characters, trimmed.
-        got: usize,
-    },
-}
-
-#[cfg(feature = "server")]
-impl Refused {
-    /// The API error's code.
-    pub fn code(&self) -> &'static str {
-        match self {
-            Refused::Limit { .. } => "invalid_limit",
-            Refused::Patterns { .. } | Refused::PatternLength { .. } => "invalid_patterns",
-            Refused::Search { .. } => "invalid_search",
-            Refused::Query { .. } => "invalid_query",
-        }
-    }
-}
-
 #[cfg(feature = "server")]
 impl CrawlRequest {
-    /// Its limit and patterns within their bounds.
+    /// Its limit, patterns and time within their bounds.
     ///
     /// # Errors
     /// [`Refused`], the first field out of its bounds.
     pub fn check(&self) -> Result<(), Refused> {
         limit(self.limit, CRAWL_LIMIT_MOST)?;
         patterns("include", &self.include)?;
-        patterns("exclude", &self.exclude)
+        patterns("exclude", &self.exclude)?;
+        timeout(self.timeout_ms)
     }
 }
 
 #[cfg(feature = "server")]
 impl MapRequest {
-    /// Its limit and search within their bounds.
+    /// Its limit, time and search within their bounds.
     ///
     /// # Errors
     /// [`Refused`], the first field out of its bounds.
     pub fn check(&self) -> Result<(), Refused> {
         limit(self.limit, MAP_LIMIT_MOST)?;
+        timeout(self.timeout_ms)?;
         match &self.search {
             Some(search) => {
                 let got = search.trim().chars().count();
@@ -218,15 +175,6 @@ impl MapRequest {
             }
             None => Ok(()),
         }
-    }
-}
-
-#[cfg(feature = "server")]
-pub(super) fn limit(got: u32, most: u32) -> Result<(), Refused> {
-    if (1..=most).contains(&got) {
-        Ok(())
-    } else {
-        Err(Refused::Limit { most, got })
     }
 }
 

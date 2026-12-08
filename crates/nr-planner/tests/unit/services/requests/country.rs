@@ -7,12 +7,14 @@ use super::*;
 /// `served`, the default US.
 fn chosen(url: &str, named: Option<&str>, served: &[&str]) -> (String, CountryChoice) {
     let url = normalize(url, false, &nr_testing::site::PassThrough).unwrap();
-    choose(
-        &url,
-        named.map(str::to_string),
-        |country| served.contains(&country),
-        "US",
-    )
+    let (country, how) = choose(
+        &url.host,
+        &url.path,
+        named.map(|n| Country::parse(n).unwrap()),
+        |country| served.contains(&country.as_str()),
+        Country::from_static("US"),
+    );
+    (country.to_string(), how)
 }
 
 fn by_url(place: UrlPlace, written: &str) -> CountryChoice {
@@ -134,12 +136,24 @@ fn a_named_country_is_kept_served_or_not() {
 #[test]
 fn how_a_label_or_segment_is_read() {
     let read = |written: &str| country_of(written);
-    assert_eq!(read("de").as_deref(), Some("DE"), "a region's code alone");
-    assert_eq!(read("UK").as_deref(), Some("GB"), "uk is GB");
-    assert_eq!(read("en-uk").as_deref(), Some("GB"));
-    assert_eq!(read("en-CA").as_deref(), Some("CA"));
-    assert_eq!(read("fr_ca").as_deref(), Some("CA"));
-    assert_eq!(read("zh-Hant-TW").as_deref(), Some("TW"), "with a script");
+    assert_eq!(
+        read("de").as_ref().map(Country::as_str),
+        Some("DE"),
+        "a region's code alone"
+    );
+    assert_eq!(
+        read("UK").as_ref().map(Country::as_str),
+        Some("GB"),
+        "uk is GB"
+    );
+    assert_eq!(read("en-uk").as_ref().map(Country::as_str), Some("GB"));
+    assert_eq!(read("en-CA").as_ref().map(Country::as_str), Some("CA"));
+    assert_eq!(read("fr_ca").as_ref().map(Country::as_str), Some("CA"));
+    assert_eq!(
+        read("zh-Hant-TW").as_ref().map(Country::as_str),
+        Some("TW"),
+        "with a script"
+    );
     for none in [
         "", "www", "shop", "en-", "us-en", "xx-ca", "zh-hant", "es-419", "en-ca-x", "eng-us",
     ] {

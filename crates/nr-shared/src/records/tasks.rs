@@ -1,13 +1,16 @@
 //! The SQL of the `tasks` table.
 
+use futures::{Stream, StreamExt};
 use sqlx::types::Json;
 
 use super::{Db, Error};
 use crate::model::{
-    Artifact, CrawlPage, Ended, Failure, FailureReason, GivenUpStep, NotMade, ParseRecord, Plan,
-    ScraperKind, StepRecord, TaskEnd, TaskId, TaskResult, TaskSpec,
+    Artifact, BatchPage, CrawlPage, Ended, Failure, FailureReason, GivenUpStep, NotMade,
+    ParseRecord, Plan, ScraperKind, ServedFrom, StepId, StepRecord, TaskEnd, TaskId, TaskResult,
+    TaskSpec, TaskStatus,
 };
 use crate::tasks::TaskSnapshot;
+use crate::tasks::cache::{self, Holds, StoredPage};
 
 /// A task as its row holds it.
 #[derive(Debug, Clone)]
@@ -16,6 +19,13 @@ pub enum Stored {
     Todo,
     /// Finished, with what the finish write stored.
     Finished(Box<TaskResult>),
+}
+
+/// A `timestamptz` column read as unix ms.
+macro_rules! ms_of {
+    ($column:literal) => {
+        concat!("(extract(epoch FROM ", $column, ") * 1000)::bigint")
+    };
 }
 
 /// The columns a task's state is read from.
@@ -29,12 +39,29 @@ struct EndRow {
     total_ms: Option<i64>,
     pages: Option<Json<Vec<CrawlPage>>>,
     not_made: Option<Json<Vec<NotMade>>>,
+    results: Option<Json<Vec<BatchPage>>>,
+    served_from: Option<TaskId>,
+    page_step: Option<i16>,
+    fetched_at_ms: Option<i64>,
 }
 
 /// The columns of an [`EndRow`], as a query selects them.
 macro_rules! end_columns {
     () => {
-        "status::text AS status, artifacts, error, ended, kind, total_ms, pages, not_made"
+        concat!(
+            "status::text AS status, artifacts, error, ended, kind, total_ms, pages, not_made, \
+             results, served_from, page_step, ",
+            ms_of!("fetched_at"),
+            " AS fetched_at_ms"
+        )
+    };
+}
+
+/// The columns an [`EndRow`] is selected of, as a statement returns them.
+macro_rules! end_returned {
+    () => {
+        "status, artifacts, error, ended, kind, total_ms, pages, not_made, results, served_from, \
+         page_step, fetched_at"
     };
 }
 
@@ -49,13 +76,6 @@ macro_rules! at_ms {
     };
 }
 
-/// A `timestamptz` column read as unix ms.
-macro_rules! ms_of {
-    ($column:literal) => {
-        concat!("(extract(epoch FROM ", $column, ") * 1000)::bigint")
-    };
-}
-
 /// A unix time in ms as a bound `bigint`: every time a service reads is well inside both ranges.
 fn bound_ms(ms: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
@@ -64,6 +84,11 @@ fn bound_ms(ms: u64) -> i64 {
 /// A `bigint` read back as unix ms (a time or a duration: never negative as written).
 fn read_ms(ms: i64) -> u64 {
     ms.max(0) as u64
+}
+
+/// A `smallint` read back as a step's id.
+fn step_of(step: i16) -> Result<StepId, Error> {
+    StepId::try_from(step).map_err(|_| undecodable(format!("no step's id in postgres: {step}")))
 }
 
 /// A row that does not read as the code reads it.
@@ -75,14 +100,13 @@ fn undecodable(what: String) -> Error {
 /// ended. The `task_status` enum is `todo | success | failed`; anything
 /// else is [`undecodable`].
 fn status_of(status: &str) -> Result<Option<Ended>, Error> {
-    match status {
-        "todo" => Ok(None),
-        "success" => Ok(Some(Ended::Success)),
-        "failed" => Ok(Some(Ended::Failed)),
-        _ => Err(undecodable(format!(
-            "unexpected task status in postgres: {status}"
-        ))),
+    if status == TaskStatus::Todo.as_str() {
+        return Ok(None);
     }
+    status
+        .parse::<Ended>()
+        .map(Some)
+        .map_err(|_| undecodable(format!("unexpected task status in postgres: {status}")))
 }
 
 /// The one mapping of a row to a task's state.
@@ -91,6 +115,20 @@ fn result_of(id: TaskId, row: EndRow) -> Result<Stored, Error> {
         return Ok(Stored::Todo);
     };
     let total_ms = row.total_ms.map_or(0, read_ms);
+    let results = row.results.map_or_default(|r| r.0);
+    let served_from = match (row.served_from, row.page_step, row.fetched_at_ms) {
+        (None, ..) => None,
+        (Some(task_id), Some(step), Some(fetched_at_ms)) => Some(ServedFrom {
+            task_id,
+            step_id: step_of(step)?,
+            fetched_at_ms: read_ms(fetched_at_ms),
+        }),
+        (Some(from), ..) => {
+            return Err(undecodable(format!(
+                "task {id} names task {from} it was served from without the step and its time"
+            )));
+        }
+    };
     let result = match status {
         Ended::Success => TaskResult::Success {
             task_id: id,
@@ -106,6 +144,8 @@ fn result_of(id: TaskId, row: EndRow) -> Result<Stored, Error> {
                 .transpose()?,
             pages: row.pages.map_or_default(|p| p.0),
             not_made: row.not_made.map_or_default(|n| n.0),
+            results,
+            served_from,
         },
         Ended::Failed => {
             let (Some(cause), Some(ended)) = (row.error, row.ended) else {
@@ -118,6 +158,7 @@ fn result_of(id: TaskId, row: EndRow) -> Result<Stored, Error> {
                 total_ms,
                 cause: cause.0,
                 ended: ended.0,
+                results,
             }
         }
     };
@@ -376,6 +417,7 @@ fn no_row(id: TaskId, total_ms: u64) -> TaskResult {
             "the task has no row in Postgres to write its end to",
         ),
         ended: TaskEnd::Unrecorded,
+        results: Vec::new(),
     }
 }
 
@@ -417,25 +459,48 @@ pub async fn finish(
     // row (`FOR SHARE`), so it reads the latest committed version: a finish
     // that committed while this statement waited for the row is read as
     // it was stored, not as the `todo` row of this statement's snapshot.
-    let (pages, not_made): (&[CrawlPage], &[NotMade]) = match result {
+    let (pages, not_made, results): (&[CrawlPage], &[NotMade], &[BatchPage]) = match result {
         TaskResult::Success {
-            pages, not_made, ..
-        } => (pages, not_made),
-        TaskResult::Failed { .. } => (&[], &[]),
+            pages,
+            not_made,
+            results,
+            ..
+        } => (pages, not_made, results),
+        TaskResult::Failed { results, .. } => (&[], &[], results),
     };
     let failure = result.failure();
+    // The page it delivered: one its own step fetched, which later scrapes may be served from, or
+    // the stored page it was served from.
+    let fetched = cache::fetched(snapshot, result);
+    let served = match result {
+        TaskResult::Success { served_from, .. } => *served_from,
+        TaskResult::Failed { .. } => None,
+    };
+    let page: Option<(StepId, u64)> = match (&fetched, served) {
+        (Some(fetched), _) => Some((fetched.step, fetched.fetched_at_ms)),
+        (None, Some(served)) => Some((served.step_id, served.fetched_at_ms)),
+        (None, None) => None,
+    };
     let row: Option<FinishRow> = sqlx::query_as(concat!(
         "WITH upd AS (
                 UPDATE tasks
                    SET status = $2::task_status, plan = $3, attempts = $4, artifacts = $5,
                        error = $6, kind = $7, total_ms = $8, given_up = $9, parses = $10,
-                       pages = $11, not_made = $12, ended = $13, finished_at = ",
+                       pages = $11, not_made = $12, ended = $13, results = $15,
+                       cache_key = $16, cache_holds = $17, page_step = $18, fetched_at = ",
+        at_ms!(19),
+        ", served_from = $20, finished_at = ",
         at_ms!(14),
         "
                  WHERE id = $1 AND status = 'todo'
-             RETURNING status, artifacts, error, ended, kind, total_ms, pages, not_made),
+             RETURNING ",
+        end_returned!(),
+        "),
              held AS (
-                SELECT status, artifacts, error, ended, kind, total_ms, pages, not_made FROM tasks
+                SELECT ",
+        end_returned!(),
+        "
+                  FROM tasks
                  WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM upd)
                    FOR SHARE)
              SELECT true AS written, ",
@@ -460,6 +525,12 @@ pub async fn finish(
     .bind((!not_made.is_empty()).then_some(Json(not_made)))
     .bind(failure.map(|(_, ended)| Json(ended)))
     .bind(bound_ms(at_ms))
+    .bind((!results.is_empty()).then_some(Json(results)))
+    .bind(fetched.as_ref().map(|f| f.key.as_str()))
+    .bind(fetched.as_ref().map(|f| f.holds.names()))
+    .bind(page.map(|(step, _)| i16::try_from(step).unwrap_or(i16::MAX)))
+    .bind(page.map(|(_, at)| bound_ms(at)))
+    .bind(served.map(|s| s.task_id))
     .fetch_optional(db)
     .await?;
     finish_of(result.task_id(), row)
@@ -498,9 +569,14 @@ pub async fn finish_lost(
         at_ms!(4),
         " - created_at) * 1000)::bigint
              WHERE id = $1 AND status = 'todo'
-         RETURNING status, artifacts, error, ended, kind, total_ms, pages, not_made, request),
+         RETURNING ",
+        end_returned!(),
+        ", request),
          held AS (
-            SELECT status, artifacts, error, ended, kind, total_ms, pages, not_made FROM tasks
+            SELECT ",
+        end_returned!(),
+        "
+              FROM tasks
              WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM upd)
                FOR SHARE)
          SELECT true AS written, ",
@@ -632,6 +708,111 @@ pub async fn delete(db: &Db, ids: &[TaskId]) -> Result<u64, Error> {
         .execute(db)
         .await?;
     Ok(done.rows_affected())
+}
+
+/// Of `ids`, the tasks whose rows are kept.
+///
+/// # Errors
+/// [`Error`] when Postgres cannot be reached or the query fails.
+pub async fn kept(db: &Db, ids: &[TaskId]) -> Result<Vec<TaskId>, Error> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM tasks WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(db)
+            .await?,
+    )
+}
+
+/// A stored page a lookup reads: the row of the task whose step fetched it.
+#[derive(Debug, sqlx::FromRow)]
+struct PageRow {
+    id: TaskId,
+    page_step: Option<i16>,
+    fetched_at_ms: Option<i64>,
+    cache_holds: Option<Vec<String>>,
+    record: Option<Json<StepRecord>>,
+}
+
+/// The pages stored under key `key` ([`cache::cache_key`]) fetched at `since_ms` (unix ms) or after,
+/// newest first, as they are read (by the index `tasks_cache_idx`): the reader takes the first that
+/// serves it and reads no more.
+pub fn stored_pages<'a>(
+    db: &'a Db,
+    key: &'a str,
+    since_ms: u64,
+) -> impl Stream<Item = Result<StoredPage, Error>> + Send + 'a {
+    sqlx::query_as::<_, PageRow>(concat!(
+        "SELECT id, page_step, ",
+        ms_of!("fetched_at"),
+        " AS fetched_at_ms, cache_holds,
+                (SELECT a FROM jsonb_array_elements(attempts) a
+                  WHERE (a->>'step_id')::int = page_step LIMIT 1) AS record
+           FROM tasks
+          WHERE cache_key = $1 AND fetched_at >= ",
+        at_ms!(2),
+        "
+          ORDER BY fetched_at DESC"
+    ))
+    .bind(key)
+    .bind(bound_ms(since_ms))
+    .fetch(db)
+    .map(|row| page_of(row?))
+}
+
+/// The one reading of a stored page's row.
+fn page_of(row: PageRow) -> Result<StoredPage, Error> {
+    let id = row.id;
+    let (Some(step), Some(fetched_at_ms), Some(holds), Some(record)) = (
+        row.page_step,
+        row.fetched_at_ms,
+        row.cache_holds,
+        row.record,
+    ) else {
+        return Err(undecodable(format!(
+            "task {id} holds a cache key without its step, its time, what it holds or its record"
+        )));
+    };
+    let holds = Holds::of_names(&holds)
+        .map_err(|why| undecodable(format!("task {id} holds what is no format: {why}")))?;
+    Ok(StoredPage {
+        from: ServedFrom {
+            task_id: id,
+            step_id: step_of(step)?,
+            fetched_at_ms: read_ms(fetched_at_ms),
+        },
+        holds,
+        record: record.0,
+    })
+}
+
+/// Of `ids`, the tasks a kept row names as the task it was served from (`served_from`, by the index
+/// `tasks_served_from_idx`), but the rows of `besides`.
+///
+/// # Errors
+/// [`Error`] when Postgres cannot be reached or the query fails.
+pub async fn served(db: &Db, ids: &[TaskId], besides: &[TaskId]) -> Result<Vec<TaskId>, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT served_from FROM tasks
+  WHERE served_from = ANY($1) AND NOT (id = ANY($2))",
+    )
+    .bind(ids)
+    .bind(besides)
+    .fetch_all(db)
+    .await?)
+}
+
+/// The tasks each of `ids` was served from (`served_from`), by task; a task served from none, or
+/// with no row, is not named.
+///
+/// # Errors
+/// [`Error`] when Postgres cannot be reached or the query fails.
+pub async fn served_from(db: &Db, ids: &[TaskId]) -> Result<Vec<(TaskId, TaskId)>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT id, served_from FROM tasks WHERE id = ANY($1) AND served_from IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await?)
 }
 
 #[cfg(test)]

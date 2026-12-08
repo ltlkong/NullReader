@@ -5,17 +5,17 @@
 //! differing segments become wildcards and the newer fingerprint is kept. All functions are pure.
 //!
 //! ```
-//! use html_markdown::{ParseOptions, ParsedPage};
+//! use doc_markdown::{ParseOptions, ParsedPage};
 //! use url::Url;
 //!
 //! let page = |address: &str| {
 //!     let page = ParsedPage::parse(
 //!         "<body><main><h1>A thread</h1><section><article><p>a comment</p></article></section></main></body>",
-//!         &Url::parse(address).unwrap(),
+//!         Some(&Url::parse(address).unwrap()),
 //!         &ParseOptions::default(),
 //!     )
 //!     .unwrap();
-//!     url_templates::of_page(&page)
+//!     url_templates::of_page(&page).unwrap()
 //! };
 //! let one = page("https://forum.example/r/rust/comments/1a/one/");
 //! let other = page("https://forum.example/r/tokio/comments/2b/two/");

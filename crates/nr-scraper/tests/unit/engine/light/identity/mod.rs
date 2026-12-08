@@ -70,6 +70,12 @@ impl HttpClient for Client {
         self.transports.contains(&identity.transport.tls.ja4_r)
     }
 
+    fn connections(&self) -> Result<Arc<dyn Connections>, ScrapeError> {
+        unreachable!("these tests open each session on the client itself, as its connections")
+    }
+}
+
+impl Connections for Client {
     fn session(
         &self,
         _: &FetchContext,
@@ -82,8 +88,13 @@ impl HttpClient for Client {
         }))
     }
 
-    fn keep_alive(&self) -> Duration {
-        Duration::from_secs(1)
+    fn bytes(&self) -> u64 {
+        0
+    }
+
+    /// None is ever open.
+    fn closed(&self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(std::future::ready(()))
     }
 }
 
@@ -123,6 +134,7 @@ fn ctx(session: Option<SessionCapture>) -> FetchContext {
         job,
         session: session.map(|capture| Arc::new(SessionBundle::new("https://a.com", 0, capture))),
         claimed_at_ms: 0,
+        clock: nr_shared::time::Clock::simulated(0),
         files: Vec::new(),
         deadline: tokio::time::Instant::now() + Duration::from_secs(5),
         notes: EngineNotes::default(),
@@ -138,7 +150,7 @@ fn opened_as(client: &Client) -> Vec<String> {
 fn without_a_session_the_built_in_linux_chrome() {
     let client = client();
     let ctx = ctx(None);
-    let opened = open(&ctx, &client).unwrap();
+    let opened = open(&ctx, &client, &client).unwrap();
     assert_eq!(opened_as(&client), vec!["158.0.8127.88"]);
     assert_eq!(built_in().platform, "Linux");
     assert_eq!(ctx.notes.noted().state, RouteState::New);
@@ -151,7 +163,7 @@ fn the_browser_that_earned_the_session_when_it_is_reproduced() {
     client.transports.push("t13-other".into());
     let captured = other_browser("t13-other");
     let ctx = ctx(Some(captured_by(captured, AskedByOrigin::new())));
-    let opened = open(&ctx, &client).unwrap();
+    let opened = open(&ctx, &client, &client).unwrap();
     assert_eq!(opened_as(&client), vec!["999.0.0.1"]);
     assert_eq!(
         ctx.notes.noted().state,
@@ -165,7 +177,7 @@ fn the_browser_that_earned_the_session_when_it_is_reproduced() {
 fn a_browser_not_reproduced_leaves_the_session_to_heavy() {
     let client = client();
     let session = captured_by(other_browser("t13-unknown"), AskedByOrigin::new());
-    match open(&ctx(Some(session)), &client) {
+    match open(&ctx(Some(session)), &client, &client) {
         Err(ScrapeError::Failed(f)) => {
             // Not the session's fault, and not a refusal: the next route serves the task with it.
             assert_eq!(f.reason, FailureReason::RenderFailed);
@@ -183,7 +195,7 @@ async fn the_hints_a_session_recorded_go_with_its_first_request() {
     let mut asked = AskedByOrigin::new();
     asked.insert("https://a.com".into(), [Hint::Arch].into());
     let ctx = ctx(Some(captured_by((*built_in()).clone(), asked)));
-    let opened = open(&ctx, &client).unwrap();
+    let opened = open(&ctx, &client, &client).unwrap();
     opened
         .session
         .send(HttpRequest::navigation(URL))
@@ -198,6 +210,12 @@ async fn the_hints_a_session_recorded_go_with_its_first_request() {
             .any(|(n, v)| n == "sec-ch-ua-arch" && v.is_some()),
         "asked before this step: sent from its first request"
     );
+}
+
+/// The copy this crate's tests and nr-testing keep is the identity light presents.
+#[test]
+fn the_tests_copy_of_the_built_in_identity_is_it() {
+    assert_eq!(*built_in(), *crate::interfaces::bundle::sample::built_in());
 }
 
 #[test]
@@ -413,7 +431,7 @@ async fn a_session_is_presented_with_its_browsers_own_values() {
     }
     let client = client();
     let session = captured_by(captured, AskedByOrigin::new());
-    let opened = open(&ctx(Some(session)), &client).unwrap();
+    let opened = open(&ctx(Some(session)), &client, &client).unwrap();
     opened
         .session
         .send(HttpRequest::navigation(URL))
@@ -440,7 +458,7 @@ fn accept_ch(value: &'static str) -> HeaderMap {
 async fn hints_asked_by_the_navigation_go_with_the_pages_requests() {
     let mut client = client();
     client.answer = accept_ch("Sec-CH-UA-Arch");
-    let opened = open(&ctx(None), &client).unwrap();
+    let opened = open(&ctx(None), &client, &client).unwrap();
     opened
         .session
         .send(HttpRequest::navigation("https://a.com/x"))

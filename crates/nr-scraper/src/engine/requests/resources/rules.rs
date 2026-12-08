@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 use http::HeaderMap;
 use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, ORIGIN, RANGE, SET_COOKIE, VARY};
 use nr_shared::resources::Head;
+use nr_shared::site::{origin_of, request_address};
 use url::Url;
 
 use super::cache::{Policy, Request};
@@ -80,12 +81,7 @@ fn not_redirected(request: &Request<'_>, ended: &Ended) -> bool {
     let Some(from) = ended.from.as_deref() else {
         return true;
     };
-    let address = |url: &str| {
-        Url::parse(url).ok().map(|mut url| {
-            url.set_fragment(None);
-            url
-        })
-    };
+    let address = |url: &str| Url::parse(url).ok().map(request_address);
     address(from).is_some() && address(from) == address(request.url)
 }
 
@@ -108,7 +104,7 @@ pub(crate) fn allows_origin(response: &HeaderMap, request: &Request<'_>) -> bool
     else {
         return true;
     };
-    let own = Url::parse(request.url).is_ok_and(|url| url.origin().ascii_serialization() == origin);
+    let own = Url::parse(request.url).is_ok_and(|url| origin_of(&url) == origin);
     if own {
         return true;
     }

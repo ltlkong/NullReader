@@ -5,9 +5,9 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::{Changed, Learned, LearningStore, Level, Of};
-use crate::bus::BusError;
 use crate::held::{self, Follow, Held};
-use crate::model::SiteKeys;
+use crate::model::{Country, SiteKeys};
+use crate::stores::BusError;
 use crate::time::{Clock, day_of};
 
 /// The learned rows as a reader holds them.
@@ -56,10 +56,10 @@ impl HeldLearning {
     /// decode.
     pub async fn learned(
         &self,
-        country: Option<&str>,
+        country: Option<Country>,
         site: &SiteKeys,
     ) -> Result<Learned, BusError> {
-        let country = country.map_or_default(str::to_ascii_lowercase);
+        let country = country.map_or_else(String::new, Country::key);
         let at = |key: &str| Of::Site {
             country: country.clone(),
             key: key.to_string(),

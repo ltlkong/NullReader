@@ -3,26 +3,35 @@ use serde::{Deserialize, Serialize};
 use super::name::open_name;
 
 /// Coarse scraper class.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum EngineClass {
-    /// Plain HTTP with browser impersonation, with a renderer where the scraper has one.
+    /// Plain HTTP with browser impersonation, no renderer: it fetches replies and lays out no page.
+    Http,
+    /// Plain HTTP with browser impersonation and a renderer.
     Light,
     /// A real browser.
     Heavy,
 }
 
 impl EngineClass {
-    /// Every class.
-    pub const ALL: [EngineClass; 2] = [EngineClass::Light, EngineClass::Heavy];
-
     /// The name as written (`light`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            EngineClass::Light => "light",
-            EngineClass::Heavy => "heavy",
-        }
+        self.into()
     }
 }
 

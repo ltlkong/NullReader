@@ -93,20 +93,25 @@ enum Halt {
     Failed(String),
 }
 
-/// A page's laying in of frames: the time it has left.
+/// A page's laying in of frames: the time it has left, within the shot's.
 pub(super) struct Laying {
     left: Duration,
+    /// When the shot is to be made by.
+    shot_until: Instant,
 }
 
 impl Laying {
-    /// A laying with all of [`FRAMES_WAIT`] before it.
-    pub(super) fn begin() -> Self {
-        Self { left: FRAMES_WAIT }
+    /// A laying with all of [`FRAMES_WAIT`] before it, for a shot made by `shot_until`.
+    pub(super) fn begin(shot_until: Instant) -> Self {
+        Self {
+            left: FRAMES_WAIT,
+            shot_until,
+        }
     }
 
-    /// When what is left ends, from now.
+    /// When what is left ends, from now, the shot's own time first.
     fn until(&self) -> Instant {
-        Instant::now() + self.left
+        (Instant::now() + self.left).min(self.shot_until)
     }
 
     /// The time since `started` spent.
@@ -144,13 +149,12 @@ async fn run<T: DeserializeOwned>(
     }
 }
 
-/// The window's top taken to `top`, by `until`.
+/// The window's top taken to `top` at once by the shot's script, the page drawing the move, by
+/// `until`.
 async fn to(camera: &impl Camera, top: f64, until: Instant) -> Result<(), Halt> {
-    match tokio::time::timeout_at(until, camera.to(top)).await {
-        Err(_) => Err(Halt::Over),
-        Ok(Err(why)) => Err(Halt::Failed(why)),
-        Ok(Ok(())) => Ok(()),
-    }
+    run::<f64>(camera, &call("to", &top.to_string()), until)
+        .await
+        .map(drop)
 }
 
 /// The marks of the last listing taken off.
@@ -228,9 +232,10 @@ pub(super) async fn lay_in(
         png
     } else {
         let picture = png.clone();
-        let composed = tokio::task::spawn_blocking(move || compose::compose(&picture, &pieces))
-            .await
-            .unwrap_or_else(|e| Err(format!("its task: {e}")));
+        let composed =
+            tokio::task::spawn_blocking(move || compose::compose(&picture, None, &pieces))
+                .await
+                .unwrap_or_else(|e| Err(format!("its task: {e}")));
         match composed {
             Ok(composed) => Bytes::from(composed),
             Err(why) => {
@@ -367,13 +372,14 @@ async fn shoot(
     if let Err(err) = camera.run(&call("showPinned", "")).await {
         tracing::debug!(error = %chain(&err), "the boxes pinned to the window were not shown again");
     }
-    if let Err(why) = camera.to(stand.y).await {
-        tracing::debug!(%why, "the window was not taken back after the frames' shots");
+    if let Err(err) = camera.run(&call("to", &stand.y.to_string())).await {
+        tracing::debug!(error = %chain(&err), "the window was not taken back after the frames' shots");
     }
     Ok(pieces)
 }
 
-/// The pieces `frame` is shot in, as the window stands at each (see the module).
+/// The pieces `frame` is shot in, as the window stands at each, taken there at once by the shot's
+/// script (see the module).
 async fn pieces_of(
     camera: &impl Camera,
     frame: &Fitted,

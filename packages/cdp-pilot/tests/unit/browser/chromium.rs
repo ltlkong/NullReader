@@ -5,7 +5,6 @@ fn settings() -> LaunchSettings {
         launcher: None,
         headless: false,
         no_sandbox: false,
-        window: (1366, 768),
     }
 }
 
@@ -21,7 +20,6 @@ fn the_whole_command_line() {
         [
             "--no-startup-window",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-            "--blink-settings=forceAndroidOverlayScrollbar=true",
             "--force-device-scale-factor=1",
             "--no-first-run",
             "--no-default-browser-check",
@@ -33,7 +31,6 @@ fn the_whole_command_line() {
             "--disable-dev-shm-usage",
             "--ignore-gpu-blocklist",
             "--disable-back-forward-cache",
-            "--window-size=1366,768",
             "--own=1",
         ]
     );
@@ -94,11 +91,36 @@ fn only_allowed_variables_reach_the_browser() {
         ("display", "lowercase is another variable"),
     ]
     .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-    let kept: Vec<_> = environment(vars)
+    let kept: Vec<_> = environment(vars, &build())
         .into_iter()
         .map(|(k, _)| k.into_string().unwrap())
         .collect();
     assert_eq!(kept, ["PATH", "HOME", "DISPLAY", "LANG"]);
+}
+
+#[test]
+fn a_builds_own_variables_reach_the_browser_over_the_callers() {
+    let vars = [
+        ("PATH", "/usr/bin"),
+        ("FONTCONFIG_FILE", "/etc/fonts/fonts.conf"),
+    ]
+    .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+    let build = build()
+        .with_variable("FONTCONFIG_FILE", "/etc/fonts/first.conf")
+        .with_variable("FONTCONFIG_FILE", "/etc/fonts/own.conf")
+        .with_variable("OWN_ONLY", "1");
+    let given: Vec<_> = environment(vars, &build)
+        .into_iter()
+        .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
+        .collect();
+    assert_eq!(
+        given,
+        [
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("FONTCONFIG_FILE".to_string(), "/etc/fonts/own.conf".to_string()),
+            ("OWN_ONLY".to_string(), "1".to_string()),
+        ]
+    );
 }
 
 #[test]

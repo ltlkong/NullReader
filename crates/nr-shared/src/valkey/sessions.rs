@@ -12,8 +12,9 @@ use super::conn::Kv;
 use super::keys;
 use super::lua;
 use super::signals::{self, fields};
-use crate::bus::{BusError, Hear};
+use crate::model::Country;
 use crate::sessions::{Change, KnownLifetime, PooledSession, SessionStore, SiteSessions};
+use crate::stores::{BusError, Hear};
 
 /// What follows a session's storage key in the name of its proven mark's field.
 pub(crate) const PROVEN: &str = "\tproven";
@@ -42,7 +43,7 @@ pub(crate) fn add_call(
     replaces: Option<&str>,
 ) -> Result<ScriptInvocation<'static>, BusError> {
     let keys = [
-        keys::sessions_of_seed(&session.exit.proxy.id),
+        keys::sessions_of_seed(&session.exit.id),
         keys::sessions(origin),
     ];
     let cfg = json!({
@@ -103,12 +104,13 @@ impl SessionStore for ValkeySessionStore {
         let lifetimes = lifetimes
             .into_iter()
             .map(|(country, raw)| {
-                let lifetime =
-                    KnownLifetime::read(&fields(&raw)).map_err(|what| BusError::Decode {
-                        key: format!("{} {country}", keys::session_lifetimes(origin)),
-                        what,
-                        source: None,
-                    })?;
+                let unread = |what: String| BusError::Decode {
+                    key: format!("{} {country}", keys::session_lifetimes(origin)),
+                    what,
+                    source: None,
+                };
+                let lifetime = KnownLifetime::read(&fields(&raw)).map_err(unread)?;
+                let country = Country::parse(&country).map_err(|err| unread(err.to_string()))?;
                 Ok((country, lifetime))
             })
             .collect::<Result<_, BusError>>()?;
@@ -159,10 +161,11 @@ impl SessionStore for ValkeySessionStore {
     async fn set_lifetime(
         &self,
         origin: &str,
-        country: &str,
+        country: Country,
         lifetime: Option<KnownLifetime>,
     ) -> Result<(), BusError> {
         let key = keys::session_lifetimes(origin);
+        let country = country.as_str();
         let mut pipe = redis::pipe();
         pipe.atomic();
         match lifetime {
@@ -229,12 +232,12 @@ fn change(message: &str) -> Result<Change, String> {
         },
         ("life", [country]) => Change::Lifetime {
             origin,
-            country: country.to_string(),
+            country: Country::parse(country).map_err(|err| err.to_string())?,
             lifetime: None,
         },
         ("life", [country, fields @ ..]) => Change::Lifetime {
             origin,
-            country: country.to_string(),
+            country: Country::parse(country).map_err(|err| err.to_string())?,
             lifetime: Some(KnownLifetime::read(fields)?),
         },
         _ => return Err("no such change".into()),

@@ -1,6 +1,5 @@
 //! The parses this parser picks from its pool ([`nr_shared::tasks::Tasks::pick_parses`]).
 
-mod report;
 mod work;
 
 /// A task to parse, its parse and the parsers to parse it with, for the tests of this service.
@@ -16,12 +15,20 @@ pub(crate) mod worker;
 #[path = "../../../tests/unit/services/parses/mod.rs"]
 mod tests;
 
+use std::error::Error;
+use std::time::Duration;
+
 use nr_shared::cancel::CancelRegistry;
-use nr_shared::model::ParseRecord;
+use nr_shared::model::{ParseRecord, ParseSpec};
 use nr_shared::pool::Handled;
-use nr_shared::tasks::{PickedParse, Tasks};
+use nr_shared::retry::{self, Backoff, Bound};
+use nr_shared::tasks::{PickedParse, Tasks, lease_end};
+use tracing::Instrument;
 
 pub(crate) use self::work::Pipeline;
+
+/// Waits after failed writes of a record: 100 ms doubling up to 2 s, jittered.
+const AGAIN_AFTER: Backoff = Backoff::new(Duration::from_millis(100), Duration::from_secs(2));
 
 /// Runs the parses picked and writes each one's record into its task.
 pub(crate) struct Parses {
@@ -80,11 +87,34 @@ impl Parses {
         let record = ParseRecord {
             step_id: spec.step_id,
             parser: parser.to_string(),
-            instance: Some(self.instance.clone()),
+            instance: self.instance.clone(),
             artifacts,
-            duration_ms: Some(duration_ms),
+            duration_ms,
             failure,
         };
         self.report(&spec, &record).await
+    }
+
+    /// Write `record` into its task.
+    async fn report(&self, parse: &ParseSpec, record: &ParseRecord) -> Handled {
+        let clock = self.tasks.clock();
+        let bound = Bound::Before {
+            clock,
+            at_ms: lease_end(parse.deadline_at_ms),
+        };
+        let span = tracing::error_span!("report", task_id = %parse.task_id, step_id = parse.step_id, parser = %parse.parser);
+        let written = retry::until(AGAIN_AFTER, bound, "writing the parse's record", || async {
+            let now = clock.now_ms();
+            self.tasks
+                .parse_finished(parse, record, now)
+                .await
+                .map_err(Box::<dyn Error + Send + Sync>::from)
+        })
+        .instrument(span)
+        .await;
+        written.unwrap_or_else(|err| {
+            tracing::error!(task_id = %parse.task_id, step_id = parse.step_id, parser = %parse.parser, error = %nr_shared::error::chain(&*err), "writing the parse's record failed until its lease end; the parse is given up");
+            Handled::Done
+        })
     }
 }

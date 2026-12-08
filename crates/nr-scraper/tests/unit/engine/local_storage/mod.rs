@@ -25,7 +25,7 @@ fn the_script_carries_the_sessions_storage() {
 fn a_session_without_storage_plants_nothing() {
     let mut storage = storage();
     storage.get_mut("https://a.example").unwrap().clear();
-    let identity = (*crate::engine::light::built_in_identity()).clone();
+    let identity = (*crate::interfaces::bundle::sample::built_in()).clone();
     let mut bundle = SessionBundle::new(
         "https://a.example",
         0,

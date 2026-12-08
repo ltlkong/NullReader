@@ -1,41 +1,35 @@
 //! The sweep of unfinished tasks: the backstop for a crash.
 //!
-//! Planners end every task, so one still `todo` in Postgres three minutes
-//! past its deadline was left by a crash (a lost event or write). The sweep
-//! ends it with what Valkey still has ([`Tasks::abandon`]): with live data,
-//! it is finished and stored as a planner would ([`records::finish`],
-//! [`Tasks::stored`]); without, it is failed in Postgres alone
-//! ([`records::finish_lost`]). Either way the caller is answered and the end
-//! announced.
+//! Planners end every task, so one still `todo` in Postgres
+//! [`UNFINISHED_AFTER_MS`] past its deadline was left by a crash (a lost
+//! event or write). The sweep ends it with what Valkey still has
+//! ([`Tasks::abandon`]): with live data, it is finished and stored as a
+//! planner would ([`records::finish`], [`Tasks::stored`]); without, it is
+//! failed in Postgres alone ([`records::finish_lost`]). Either way the
+//! caller is answered and the end announced. A task that cannot be ended so
+//! is failed in Postgres alone too, saying why, and the pass goes on to the
+//! others.
 //!
-//! It sleeps until the earliest `todo` deadline is three minutes past (at
-//! most three minutes) instead of scanning ([`sched::repeat`]).
+//! It sleeps until the earliest `todo` deadline is [`UNFINISHED_AFTER_MS`]
+//! past (at most that long) instead of scanning ([`retry::repeat`]).
 
 use std::time::Duration;
 
+use nr_shared::error::chain;
 use nr_shared::model::{Failure, FailureReason, TaskEnd, TaskId};
-use nr_shared::records::{Db, Error, Finish};
-use nr_shared::retry::Backoff;
-use nr_shared::sched;
-use nr_shared::tasks::{self, Abandoned, TaskSnapshot, Tasks};
+use nr_shared::records::{self, Db, Error, Finish};
+use nr_shared::retry::{self, Backoff};
+use nr_shared::tasks::{self, Abandoned, TaskSnapshot, Tasks, UNFINISHED_AFTER_MS};
 use nr_shared::time::Clock;
 use tokio_util::sync::CancellationToken;
 
-use crate::records;
-
-/// How long (ms) past its deadline a task may stay `todo`.
-const UNFINISHED_AFTER_MS: u64 = 180_000;
-
-// A task set to end that its planner did not store is offered to the planners again before the
-// sweep takes it for unfinished.
-const _: () = assert!(2 * tasks::STORE_WITHIN_MS < UNFINISHED_AFTER_MS);
 const BATCH: i64 = 500;
 /// The wait before trying again after a pass failed.
 const AGAIN_AFTER: Backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
 
 pub(crate) fn spawn(db: Db, tasks: Tasks, clock: Clock, shutdown: CancellationToken) {
     tokio::spawn(async move {
-        sched::repeat(
+        retry::repeat(
             clock,
             AGAIN_AFTER,
             shutdown,
@@ -61,18 +55,65 @@ async fn pass(db: &Db, tasks: &Tasks, clock: &Clock) -> anyhow::Result<u64> {
             return Ok(due.min(soonest));
         }
         let due = records::unfinished(db, now - after, BATCH).await?;
+        let mut left = 0;
         for id in &due {
-            end(db, tasks, *id, now).await?;
+            if !end_or_fail(db, tasks, *id, now).await? {
+                left += 1;
+            }
         }
         if !due.is_empty() {
-            tracing::info!(ended = due.len(), "unfinished tasks ended by the sweep");
+            tracing::info!(
+                ended = due.len() - left,
+                "unfinished tasks ended by the sweep"
+            );
+        }
+        if left > 0 {
+            // Looked at again at once, they would be first again.
+            anyhow::bail!("{left} unfinished tasks could not be ended, nor failed in postgres");
         }
         // Then look again: for more due, or for when the next one is.
     }
 }
 
-/// End task `id`, still `todo` three minutes after its deadline, at
-/// `now_ms`. A task whose write Postgres refused is failed in Postgres
+/// End task `id` ([`end`]), or, when that fails but for a store not reached, fail it in Postgres
+/// alone, saying why: ended otherwise, it would fail the same way at every pass. Whether it is no
+/// longer `todo`.
+///
+/// # Errors
+/// A store not reached: the pass stops, to be tried again.
+async fn end_or_fail(db: &Db, tasks: &Tasks, id: TaskId, now_ms: u64) -> anyhow::Result<bool> {
+    let err = match end(db, tasks, id, now_ms).await {
+        Ok(()) => return Ok(true),
+        Err(err) if retry::unreached(&*err) => return Err(err),
+        Err(err) => err,
+    };
+    let why = chain(&*err).to_string();
+    tracing::error!(task_id = %id, error = %why, "the sweep could not end the task: failing it in postgres alone");
+    let failure = Failure::new(
+        FailureReason::Storage,
+        format!("the sweep could not end it: {why}"),
+    );
+    match lost_end(
+        db,
+        tasks,
+        id,
+        None,
+        (&failure, &TaskEnd::Unrecorded),
+        now_ms,
+    )
+    .await
+    {
+        Ok(()) => Ok(true),
+        Err(err) if retry::unreached(&*err) => Err(err),
+        Err(err) => {
+            tracing::error!(task_id = %id, error = %chain(&*err), "the sweep could not fail the task in postgres either");
+            Ok(false)
+        }
+    }
+}
+
+/// End task `id`, still `todo` [`UNFINISHED_AFTER_MS`] after its deadline,
+/// at `now_ms`. A task whose write Postgres refused is failed in Postgres
 /// alone, with that refusal: written again, it would be refused again at
 /// every pass.
 async fn end(db: &Db, tasks: &Tasks, id: TaskId, now_ms: u64) -> anyhow::Result<()> {
@@ -113,7 +154,9 @@ async fn end(db: &Db, tasks: &Tasks, id: TaskId, now_ms: u64) -> anyhow::Result<
 fn gone() -> Failure {
     Failure::new(
         FailureReason::Timeout,
-        "not finished three minutes after its deadline, and its live data is gone",
+        format!(
+            "not finished {UNFINISHED_AFTER_MS} ms after its deadline, and its live data is gone"
+        ),
     )
 }
 
@@ -147,5 +190,5 @@ async fn lost_end(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/services/sweep.rs"]
+#[path = "../../../tests/unit/services/sweep/mod.rs"]
 mod tests;

@@ -15,13 +15,34 @@ use super::items::sample::{first_routes, spec};
 use super::scenarios::{self, Rig, report, scenario_tests, step_finished};
 use super::*;
 use crate::held::budget::SiteHoldings;
+use crate::model::StepId;
 use crate::pool::PoolStore;
+use crate::proxy_pool::{ExitAddress, Limits, TokenTake};
 use crate::stores::Stores;
 use crate::time::Clock;
 use crate::valkey::{Kv, ValkeySessionStore, keys};
 
 /// What the holders built here are given.
 const HELD: SiteHoldings = SiteHoldings::of(1 << 26);
+
+/// The proxy pool's limits, as by default.
+const LIMITS: Limits = Limits {
+    site: 2,
+    running: 8,
+};
+
+/// The rotating seed `rot`'s take of a token on `origin` for a use needed until `needs`, avoiding
+/// `avoid`.
+fn take<'a>(origin: &'a str, needs: u64, avoid: &'a [ExitAddress]) -> TokenTake<'a> {
+    TokenTake {
+        origin,
+        seed: "rot",
+        window_ms: 600_000,
+        needs_until_ms: needs,
+        limits: LIMITS,
+        avoid,
+    }
+}
 
 static SCRATCH: Mutex<()> = Mutex::const_new(());
 
@@ -114,13 +135,13 @@ impl Rig for ValkeyRig {
             .collect()
     }
 
-    /// As the proxy pool's read of the seeds' usage reads it.
+    /// As the proxy pool's read of the seeds' usage reads it, the seed's own address.
     async fn running(&self, seed: &str, now_ms: u64) -> u64 {
         use crate::proxy_pool::ProxyStore;
         let mut of = crate::model::ProxySeed::local();
         of.id = seed.into();
         crate::valkey::ValkeyProxyStore::new(self.kv.clone())
-            .usage(&[&of], "tpl_1", now_ms)
+            .usage(&[&of], "tpl_1", LIMITS, now_ms)
             .await
             .unwrap()[0]
             .running
@@ -158,10 +179,10 @@ async fn stored_under(kv: &Kv, origin: &str) -> Vec<String> {
 #[tokio::test]
 #[ignore = "needs Valkey: set NR_PROGRESS_SMOKE_VALKEY"]
 async fn a_dead_session_leaves_the_pool_with_the_failure() {
-    use crate::bus::{self, Heard};
     use crate::held::Follow;
     use crate::model::{Failure, FailureReason};
     use crate::sessions::{PooledSession, SessionStore};
+    use crate::stores::{self, Heard};
 
     let r = valkey_rig().await;
     let spec = spec(scenarios::DEADLINE);
@@ -169,7 +190,7 @@ async fn a_dead_session_leaves_the_pool_with_the_failure() {
     // Its steps carry the session `k`.
     let plan = first_routes();
     let shutdown = tokio_util::sync::CancellationToken::new();
-    let (hear, mut said) = bus::changes();
+    let (hear, mut said) = stores::changes();
     ValkeySessionStore::new(r.kv.clone()).follow(shutdown.clone(), hear);
     assert!(matches!(said.recv().await, Some(Heard::Subscribed)));
     // A holder of the site's sessions, kept by what the writes publish.
@@ -178,11 +199,11 @@ async fn a_dead_session_leaves_the_pool_with_the_failure() {
     holder.read().await.unwrap();
     assert!(holder.of(&plan.site.origin).await.unwrap().is_empty());
 
-    let pool = on_valkey(r.kv.clone());
+    let pool = ValkeySessionStore::new(r.kv.clone());
     for key in ["k", "another"] {
         pool.add(
             &plan.site.origin,
-            &PooledSession::new(captured(key), isp_exit()),
+            &PooledSession::new(captured(key), isp_proxy()),
             None,
         )
         .await
@@ -219,6 +240,169 @@ async fn a_dead_session_leaves_the_pool_with_the_failure() {
     r.done().await;
 }
 
+/// A step's end that drops a site's token drops it alone, in the write that records the end: the
+/// site's other tokens stay (routes.md, **A site's token on a rotating seed**).
+#[tokio::test]
+#[ignore = "needs Valkey: set NR_PROGRESS_SMOKE_VALKEY"]
+async fn a_refusal_drops_the_sites_token_it_went_out_with_and_no_other() {
+    use std::collections::HashSet;
+
+    use crate::model::{Failure, FailureReason};
+    use crate::proxy_pool::ProxyStore;
+
+    let r = valkey_rig().await;
+    let spec = spec(scenarios::DEADLINE);
+    r.create(&spec).await;
+    let plan = first_routes();
+    let origin = plan.site.origin.clone();
+    let proxies = crate::valkey::ValkeyProxyStore::new(r.kv.clone());
+    let now = Clock::Wall.now_ms();
+    let given = proxies
+        .take_token(&take(&origin, now + 30_000, &[]), now)
+        .await
+        .unwrap();
+    let given_through = ExitAddress::through("rot", &given.token);
+    let other = proxies
+        .take_token(
+            &take(&origin, now + 30_000, std::slice::from_ref(&given_through)),
+            now,
+        )
+        .await
+        .unwrap();
+    let other_through = ExitAddress::through("rot", &other.token);
+    r.tasks
+        .planned(&spec, &plan, 0, Counters::default(), 1_000)
+        .await
+        .unwrap();
+    // Step 0 went out with a token no longer the site's: the site's stay.
+    let mut stale = report(
+        &spec,
+        0,
+        Some(Failure::new(FailureReason::Blocked, "turned away")),
+    );
+    stale.proxy_id = Some("rot".into());
+    stale.site_token = Some("ended".into());
+    step_finished(&r, &stale, 2_000).await;
+    assert_eq!(
+        proxies.site_tokens(&origin).await.unwrap().0,
+        HashSet::from([given_through, other_through.clone()]),
+    );
+    // Step 1 went out with the token given first: dropped with its end, the other stays.
+    let mut refused = report(
+        &spec,
+        1,
+        Some(Failure::new(FailureReason::RateLimited, "too many")),
+    );
+    refused.proxy_id = Some("rot".into());
+    refused.site_token = Some(given.token.clone());
+    step_finished(&r, &refused, 2_100).await;
+    assert_eq!(
+        proxies.site_tokens(&origin).await.unwrap().0,
+        HashSet::from([other_through]),
+        "dropped alone: the seed's next use there takes the other address"
+    );
+    r.done().await;
+}
+
+/// A background step's end drops the site's token in the write that records its report, as a
+/// task's step's does.
+#[tokio::test]
+#[ignore = "needs Valkey: set NR_PROGRESS_SMOKE_VALKEY"]
+async fn a_background_steps_refusal_drops_the_sites_token_with_its_report() {
+    use crate::model::{Failure, FailureReason, ScrapeJob};
+    use crate::proxy_pool::ProxyStore;
+
+    let r = valkey_rig().await;
+    let origin = first_routes().site.origin;
+    let proxies = crate::valkey::ValkeyProxyStore::new(r.kv.clone());
+    let now = Clock::Wall.now_ms();
+    let given = proxies
+        .take_token(&take(&origin, now + 30_000, &[]), now)
+        .await
+        .unwrap();
+    let id = uuid::Uuid::from_u128(95);
+    let job = ScrapeJob {
+        sheets: false,
+        task_id: id,
+        step_id: 0,
+        delivers: crate::model::Delivers::Session,
+        loads: crate::model::Loads::Least,
+        url: format!("{origin}/p"),
+        site: first_routes().site,
+        country: None,
+        proxy: None,
+        route: crate::model::Route::New,
+        capture_session: true,
+        session_keep_ms: None,
+        actions: Vec::new(),
+        site_actions: None,
+        may_ask_outside: false,
+        deadline_at_ms: 10_000,
+        traffic_left_bytes: 1 << 20,
+    };
+    let light = crate::model::made_up_kinds::light_a();
+    assert!(r.tasks.offer_background(&light, &job, 1_000).await.unwrap());
+    let spec = spec(scenarios::DEADLINE);
+    let mut o = report(
+        &spec,
+        0,
+        Some(Failure::new(FailureReason::Captcha, "a check")),
+    );
+    o.task_id = id;
+    o.proxy_id = Some("rot".into());
+    o.site_token = Some(given.token.clone());
+    let background = crate::tasks::StepStart {
+        background: true,
+        ..crate::tasks::StepStart::default()
+    };
+    r.tasks.step_finished(&background, &o, 2_000).await.unwrap();
+    assert!(
+        proxies.site_tokens(&origin).await.unwrap().0.is_empty(),
+        "dropped with the report"
+    );
+    r.done().await;
+}
+
+/// Owner, 2026-12-08: a step that won carrying a session whose page met a check first drops it
+/// from the pool in the write that records its win, and no other session; the task is won.
+#[tokio::test]
+#[ignore = "needs Valkey: set NR_PROGRESS_SMOKE_VALKEY"]
+async fn a_session_whose_page_met_a_check_first_leaves_the_pool_with_the_win() {
+    use crate::model::CheckId;
+    use crate::sessions::{PooledSession, SessionStore};
+
+    let r = valkey_rig().await;
+    let spec = spec(scenarios::DEADLINE);
+    r.create(&spec).await;
+    // Its steps carry the session `k`.
+    let plan = first_routes();
+    let pool = ValkeySessionStore::new(r.kv.clone());
+    for key in ["k", "another"] {
+        pool.add(
+            &plan.site.origin,
+            &PooledSession::new(captured(key), isp_proxy()),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    r.tasks
+        .planned(&spec, &plan, 0, Counters::default(), 1_000)
+        .await
+        .unwrap();
+    let mut past = report(&spec, 0, None);
+    past.passed_check = Some(CheckId::from_static("passes-by-itself"));
+    step_finished(&r, &past, 2_000).await;
+    assert_eq!(
+        stored_under(&r.kv, &plan.site.origin).await,
+        ["another"],
+        "the session put to a check is gone, the other stays"
+    );
+    let live = r.snapshot(spec.id).await.expect("the task is live");
+    assert_eq!(live.winner, Some(0), "the step won all the same");
+    r.done().await;
+}
+
 fn isp_proxy() -> crate::model::ProxyRef {
     crate::model::ProxyRef {
         id: "isp".into(),
@@ -229,13 +413,7 @@ fn isp_proxy() -> crate::model::ProxyRef {
         place: None,
         group: None,
         exit_ip: None,
-    }
-}
-
-fn isp_exit() -> crate::model::ExitBinding {
-    crate::model::ExitBinding {
-        proxy: isp_proxy(),
-        bound_at_ms: 1,
+        token: None,
     }
 }
 
@@ -297,8 +475,9 @@ async fn only_a_winners_capture_joins_the_pool_and_with_its_exit() {
     let session = &sessions[0];
     assert_eq!(session.storage_key(), "won");
     assert_eq!(
-        (session.exit.proxy.id.as_str(), session.exit.bound_at_ms),
-        ("isp", 1_500)
+        session.exit,
+        isp_proxy(),
+        "with the exit its step went out through"
     );
     assert_eq!(stored_under(&r.kv, &plan.site.origin).await, ["won"]);
     r.done().await;

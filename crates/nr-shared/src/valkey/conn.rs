@@ -7,12 +7,45 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
+use redis::io::tcp::TcpSettings;
+use redis::io::tcp::socket2::TcpKeepalive;
 use redis::{
     Client, Cmd, Pipeline, RedisFuture, RedisResult, Script, ScriptInvocation, ServerErrorKind,
     Value,
 };
 
 use super::signals::Signals;
+
+/// How long Valkey has to accept a connection or answer a command.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
+/// Keepalive probes unanswered before a connection is dropped as dead.
+const PROBES_UNANSWERED: u32 = 3;
+
+/// Every connection to Valkey, the subscription's included, is probed once it has been idle
+/// [`ANSWER_WITHIN`], and again as often, so a path dropped without a reset (a NAT forgetting it,
+/// the host gone) is found dead after [`PROBES_UNANSWERED`] probes unanswered; on Linux, data
+/// sent and not acknowledged for as long drops it too (`TCP_USER_TIMEOUT`). A subscription found
+/// dead is heard lost and made again ([`super::signals`]). A liveness bound, not a wait.
+fn live_tcp(settings: TcpSettings) -> TcpSettings {
+    let keepalive = TcpKeepalive::new()
+        .with_time(ANSWER_WITHIN)
+        .with_interval(ANSWER_WITHIN)
+        .with_retries(PROBES_UNANSWERED);
+    unacknowledged_bound(settings.set_keepalive(keepalive))
+}
+
+/// Data unacknowledged as long as the keepalive probes take drops the connection.
+#[cfg(target_os = "linux")]
+fn unacknowledged_bound(settings: TcpSettings) -> TcpSettings {
+    settings.set_user_timeout(ANSWER_WITHIN * (PROBES_UNANSWERED + 1))
+}
+
+/// `TCP_USER_TIMEOUT` is Linux's alone.
+#[cfg(not(target_os = "linux"))]
+fn unacknowledged_bound(settings: TcpSettings) -> TcpSettings {
+    settings
+}
 
 /// Handle to Valkey.
 #[derive(Clone)]
@@ -37,10 +70,12 @@ impl Kv {
     /// # Errors
     /// [`redis::RedisError`] when `url` is not a Valkey address, or the server cannot be reached.
     pub async fn connect(url: &str) -> RedisResult<Self> {
-        let client = Client::open(url)?;
+        let info = Client::open(url)?.get_connection_info().clone();
+        let tcp = live_tcp(info.tcp_settings().clone());
+        let client = Client::open(info.set_tcp_settings(tcp))?;
         let config = ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(Duration::from_secs(5)))
-            .set_response_timeout(Some(Duration::from_secs(5)));
+            .set_connection_timeout(Some(ANSWER_WITHIN))
+            .set_response_timeout(Some(ANSWER_WITHIN));
         let conn = ConnectionManager::new_with_config(client.clone(), config).await?;
         Ok(Self {
             conn,
@@ -229,7 +264,7 @@ impl Traffic {
 }
 
 /// A failed command, as the storage interfaces report it.
-impl From<redis::RedisError> for crate::bus::BusError {
+impl From<redis::RedisError> for crate::stores::BusError {
     fn from(err: redis::RedisError) -> Self {
         let unreached = matches!(
             err.kind(),
@@ -243,9 +278,9 @@ impl From<redis::RedisError> for crate::bus::BusError {
                 )
         );
         if unreached {
-            crate::bus::BusError::Unreached(Box::new(err))
+            crate::stores::BusError::Unreached(Box::new(err))
         } else {
-            crate::bus::BusError::Refused(Box::new(err))
+            crate::stores::BusError::Refused(Box::new(err))
         }
     }
 }

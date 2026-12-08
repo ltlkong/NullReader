@@ -13,15 +13,6 @@ fn an_entry_is_one_stable_member() {
         lease
     );
     assert_eq!(lease.task(), task);
-    let parse = TaskDue::ParseLease {
-        task,
-        step: 3,
-        parser: "parser-a".into(),
-    };
-    assert_eq!(
-        parse.member(),
-        r#"{"due":"parse_lease","task":"00000000-0000-0000-0000-000000000007","step":3,"parser":"parser-a"}"#
-    );
     assert_eq!(
         TaskDue::Deadline { task }.member(),
         r#"{"due":"deadline","task":"00000000-0000-0000-0000-000000000007"}"#
@@ -42,7 +33,7 @@ fn a_task_without_a_plan_has_its_deadline_and_its_store() {
     let spec = crate::tasks::items::sample::spec(60_000);
     let task = spec.id;
     assert_eq!(
-        entries(&spec, None, &[]),
+        entries(&spec, None),
         vec![TaskDue::Deadline { task }, TaskDue::Store { task }]
     );
 }
@@ -66,7 +57,7 @@ fn a_crawl_has_its_pace_besides() {
     };
     let task = spec.id;
     assert_eq!(
-        entries(&spec, None, &[]),
+        entries(&spec, None),
         vec![
             TaskDue::Deadline { task },
             TaskDue::Store { task },

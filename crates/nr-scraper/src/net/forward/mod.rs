@@ -1,13 +1,19 @@
 //! Local proxy forwarders, so a browser gets its step's HTTP proxy without credentials to answer.
+//!
+//! A forwarder listens where the browser reaches it (loopback for a browser this process started,
+//! the interface that reaches a browser found by its debugger address) and takes a connection from
+//! the browser's own address alone ([`BrowserAddress`]): any other is closed with nothing sent, so
+//! no one else on that network goes out through the upstream with its credentials.
 
 mod record;
 mod serve;
 #[cfg(test)]
 #[path = "../../../tests/unit/net/forward/mod.rs"]
 mod tests;
+mod ways;
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -18,8 +24,11 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use url::Url;
 
 use self::record::Failures;
-use crate::interfaces::ScrapeError;
+pub(crate) use self::ways::WayWatch;
+use self::ways::Ways;
 use crate::interfaces::helpers::{AbortOnDrop, Exit};
+use crate::interfaces::{EngineNotes, ScrapeError};
+use crate::net::accept::BrowserAddress;
 
 /// The proxy a browser context is given for a step.
 #[derive(Debug)]
@@ -76,13 +85,7 @@ type Running = Mutex<HashMap<Upstream, Held>>;
 #[derive(Clone)]
 pub(crate) struct Forwarders {
     running: Arc<Running>,
-    bind: IpAddr,
-}
-
-impl Default for Forwarders {
-    fn default() -> Self {
-        Self::on(Ipv4Addr::LOCALHOST.into())
-    }
+    browser: BrowserAddress,
 }
 
 impl std::fmt::Debug for Forwarders {
@@ -92,10 +95,12 @@ impl std::fmt::Debug for Forwarders {
 }
 
 impl Forwarders {
-    pub(crate) fn on(bind: IpAddr) -> Self {
+    /// Forwarders for `browser`: each listening on the interface it reaches this process on as it
+    /// starts ([`BrowserAddress::local`]), taking connections from it alone.
+    pub(crate) fn on(browser: BrowserAddress) -> Self {
         Self {
             running: Arc::default(),
-            bind,
+            browser,
         }
     }
 
@@ -140,7 +145,11 @@ impl Forwarders {
             held.holders += 1;
             held.forwarder.clone()
         } else {
-            let forwarder = Arc::new(Forwarder::start(self.bind, upstream.clone())?);
+            let forwarder = Arc::new(Forwarder::start(
+                self.browser.local(),
+                self.browser.clone(),
+                upstream.clone(),
+            )?);
             running.insert(
                 upstream.clone(),
                 Held {
@@ -179,30 +188,35 @@ impl Until {
 struct Forwarder {
     addr: SocketAddr,
     failures: Arc<Failures>,
+    ways: Arc<Ways>,
     until: Arc<Until>,
     _accept: AbortOnDrop<()>,
     _stop: DropGuard,
 }
 
 impl Forwarder {
-    fn start(bind: IpAddr, upstream: Upstream) -> std::io::Result<Self> {
+    fn start(bind: IpAddr, browser: BrowserAddress, upstream: Upstream) -> std::io::Result<Self> {
         let listener = std::net::TcpListener::bind((bind, 0))?;
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
         let addr = listener.local_addr()?;
         let failures = Arc::new(Failures::default());
+        let ways = Arc::new(Ways::default());
         let until = Arc::new(Until(Mutex::new(Instant::now())));
         let stop = CancellationToken::new();
         let route = Arc::new(serve::Route {
             upstream,
+            browser,
             until: until.clone(),
             failures: failures.clone(),
+            ways: ways.clone(),
             stop: stop.clone(),
         });
         let accept = tokio::spawn(serve::accept(listener, route));
         Ok(Self {
             addr,
             failures,
+            ways,
             until,
             _accept: AbortOnDrop(accept),
             _stop: stop.drop_guard(),
@@ -241,11 +255,26 @@ impl Forwarded {
     /// The failure of the upstream since `since` for the request a browser makes through it to
     /// `url`.
     pub(crate) fn failure_for(&self, url: &str, since: Instant) -> Option<ScrapeError> {
-        let url = Url::parse(url).ok()?;
-        let target = format!("{}:{}", url.host_str()?, url.port_or_known_default()?);
+        let target = target_of(url)?;
         let failure = self.forwarder.failures.latest(&target, since)?;
         Some(failure.into_error(&target))
     }
+
+    /// The step of `notes` watches its way to `url`'s site through the forwarder until the watch
+    /// is dropped: it stands at its exit while the upstream opens a tunnel there.
+    pub(crate) fn watch_way(&self, url: &str, notes: &EngineNotes) -> Option<WayWatch> {
+        Some(self.forwarder.ways.watch(target_of(url)?, notes.clone()))
+    }
+}
+
+/// `url`'s `host:port`, as a `CONNECT` to it names it.
+fn target_of(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    Some(format!(
+        "{}:{}",
+        url.host_str()?,
+        url.port_or_known_default()?
+    ))
 }
 
 impl Drop for Forwarded {

@@ -7,7 +7,7 @@ fn each_name_is_put_in_whole() {
         source(&[
             "'$F_PLAN' '$F_PLANNED'",
             "'$F_PARSE' '$F_PARSED' '$F_PARSE_ITEM'",
-            "'$RUNNING' '$SEED_RUNNING'",
+            "'$RUNNING' '$ADDRESS_RUNNING'",
             "'$DUE_KEY' .. '$TIMETABLE_ADDED'",
         ]),
         format!(
@@ -18,7 +18,7 @@ fn each_name_is_put_in_whole() {
             fields::PARSED,
             fields::PARSE_ITEM,
             LiveState::Running.as_str(),
-            keys::proxy_running(""),
+            keys::PROXY_RUNNING,
             keys::timetable(TIMETABLE),
             keys::TIMETABLE_ADDED,
         )

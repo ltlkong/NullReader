@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::{Head, Kept};
-use crate::bus::BusError;
+use crate::stores::BusError;
 
 /// Where the heads and the markers of stored bodies are kept.
 #[async_trait]

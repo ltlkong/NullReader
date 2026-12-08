@@ -17,13 +17,19 @@ fn rotating_seed_substitutes_session() {
         id: "res-us".into(),
         kind: ProxyKind::Rotating,
         url: Some("http://user-session-{session}:pw@gw.example:7000".into()),
-        market: Some("US".into()),
+        market: Some(Country::from_static("US")),
         sticky_ms: Some(600_000),
         group: None,
     };
     assert!(seed.validate().is_ok());
     assert_eq!(
-        ProxyState::new(seed.clone()).exit("ab12").url.as_deref(),
+        ProxyState::new(seed.clone())
+            .exit(Some(SiteToken {
+                token: "ab12".into(),
+                given_at_ms: 0
+            }))
+            .url
+            .as_deref(),
         Some("http://user-session-ab12:pw@gw.example:7000")
     );
 }
@@ -33,7 +39,7 @@ fn local_seed_is_direct_and_validation_matches_kind() {
     let local = ProxySeed::local();
     assert!(local.validate().is_ok());
     assert_eq!(
-        ProxyState::new(local.clone()).exit("x"),
+        ProxyState::new(local.clone()).exit(None),
         ProxyRef {
             id: "local".into(),
             kind: ProxyKind::Local,
@@ -43,6 +49,7 @@ fn local_seed_is_direct_and_validation_matches_kind() {
             place: None,
             group: None,
             exit_ip: None,
+            token: None,
         }
     );
     let bad = ProxySeed {
@@ -116,18 +123,25 @@ fn the_country_an_exit_comes_out_in_is_the_measured_one_alone() {
         id: "r".into(),
         kind: ProxyKind::Rotating,
         url: Some("http://u-{session}:pw@gw:1".into()),
-        market: Some("US".into()),
+        market: Some(Country::from_static("US")),
         sticky_ms: Some(600_000),
         group: None,
     };
-    let mut exit = ProxyState::new(exit).exit("t");
+    let mut exit = ProxyState::new(exit).exit(Some(SiteToken {
+        token: "t".into(),
+        given_at_ms: 0,
+    }));
     assert_eq!(exit.country(), None, "not checked yet: none");
     exit.place = Some(ExitPlace {
-        country: Some("DE".into()),
+        country: Some(Country::from_static("DE")),
         timezone: None,
         location: None,
     });
-    assert_eq!(exit.country(), Some("DE"), "its market is not its country");
+    assert_eq!(
+        exit.country(),
+        Some(Country::from_static("DE")),
+        "its market is not its country"
+    );
 }
 
 #[test]

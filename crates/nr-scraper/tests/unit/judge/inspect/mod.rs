@@ -299,6 +299,66 @@ fn stops_at_the_cap_and_counts_what_was_offered() {
     assert_eq!(i.facts().source, b"<p>abcdefg");
 }
 
+/// A head of a script and a style sheet each longer than `bound`, then `body`.
+fn script_head_then(body: &str, bound: usize) -> String {
+    let code = format!("<script>{}</script>", "var a = 1;".repeat(bound / 8));
+    let sheet = format!("<style>{}</style>", "a{color:red}".repeat(bound / 8));
+    format!("<html><head>{code}{sheet}</head><body>{body}</body></html>")
+}
+
+#[test]
+fn scripts_and_style_sheets_do_not_count_toward_the_bound() {
+    let bound = 64 << 10;
+    let html = script_head_then("<h1>News</h1><p>The story.</p>", bound);
+    assert!(html.len() > 2 * bound);
+    let mut pieces = new(Some(DocumentKind::Sent), bound);
+    for chunk in html.as_bytes().chunks(997) {
+        pieces.feed(chunk);
+    }
+    let mut whole = new(Some(DocumentKind::Sent), bound);
+    whole.feed(html.as_bytes());
+    for i in [&mut pieces, &mut whole] {
+        assert!(!i.ended(), "its markup is within the bound");
+        assert_eq!(i.inspected(), html.len());
+        assert_eq!(
+            i.facts().shown_text,
+            ("News".len() + "The story.".len()) as u64
+        );
+        assert!(!i.facts().ended);
+        i.end();
+        let f = i.facts();
+        assert!(f.ended);
+        assert_eq!(f.headings, ["News"]);
+        assert_eq!(f.scripts, 1);
+    }
+}
+
+#[test]
+fn markup_past_the_bound_after_a_long_script_is_not_read() {
+    let bound = 64 << 10;
+    let filler = format!("<p>{}</p>", "x".repeat(bound));
+    let html = script_head_then(&format!("{}<p>last</p>", filler.repeat(3)), bound);
+    let mut pieces = new(Some(DocumentKind::Sent), bound);
+    for chunk in html.as_bytes().chunks(997) {
+        pieces.feed(chunk);
+    }
+    let mut whole = new(Some(DocumentKind::Sent), bound);
+    whole.feed(html.as_bytes());
+    for i in [&pieces, &whole] {
+        assert!(i.ended(), "its markup reached the bound");
+        assert!(i.inspected() < html.len());
+        let f = i.facts();
+        let markup = i.inspected() - f.all_raw_bytes;
+        assert!(
+            (bound..bound + LEAST_PIECE).contains(&markup),
+            "{markup} bytes of markup read"
+        );
+        assert!(f.shown_text < (3 * bound + "last".len()) as u64);
+    }
+    // Fed a piece at a time, a document is cut at the bound itself.
+    assert_eq!(pieces.inspected() - pieces.facts().all_raw_bytes, bound);
+}
+
 #[test]
 fn a_body_that_is_no_html_has_only_its_source() {
     let mut i = new(None, 1 << 20);

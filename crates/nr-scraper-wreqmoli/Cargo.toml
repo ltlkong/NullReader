@@ -1,0 +1,47 @@
+[package]
+name = "nr-scraper-wreqmoli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nr-shared.workspace = true
+nr-scraper.workspace = true
+tokio = { workspace = true, features = ["full"] }
+anyhow.workspace = true
+tracing.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+http.workspace = true
+# The HTTP client (`src/wreq`).
+# `cookies`: per-request RFC 6265 jar so Set-Cookie on redirect hops is kept.
+wreq = { workspace = true, features = ["cookies"] }
+# `emulation-serde`: profile names round-trip as strings, so a session bundle
+# can pin the impersonation profile it was captured with.
+# `emulation-compression`: the profile's own `accept-encoding`, not the
+# client's decoders appended last.
+# `emulation-chromium-pki`: Chrome's root store, and the trust-anchors
+# extension Chrome 150+ sends with it.
+wreq-util = { workspace = true, features = ["emulation-serde", "emulation-compression", "emulation-chromium-pki"] }
+# wreq's HTTP/2 layer, for its error type: a stream the site reset
+# (`src/wreq/fetch/errors.rs`).
+http2.workspace = true
+# The connector layer that keeps a request to the connections open
+# (`src/wreq/fetch/connections.rs`).
+tower.workspace = true
+# wreq's protocol layer, for its executor trait: the client's tasks counted
+# while they run, its connections' among them (`src/wreq/fetch/connections.rs`).
+wreq-proto.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+# The live readiness test builds steps and judges by the base seed.
+nr-testing.workspace = true
+tokio-util.workspace = true

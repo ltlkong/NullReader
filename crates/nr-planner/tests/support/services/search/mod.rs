@@ -1,16 +1,15 @@
 //! What the search module's tests, the intake's and the requests' share.
 
+use nr_shared::model::Country;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nr_shared::model::{CountryChoice, Format, SearchSpec, TaskId, TaskSpec, TaskTypeSpec};
-use nr_shared::time::Clock;
-use nr_testing::site::PassThrough;
 use serde_json::json;
 
-use crate::services::child_files::sample::MemoryFiles;
-use crate::services::parent::sample::{BUDGET, SCRAPE_MS, T0};
+use crate::services::parent::files::sample::MemoryFiles;
+use crate::services::parent::sample::{BUDGET, T0, making};
 use crate::services::parent::traffic_limit;
 use crate::services::search::SearchService;
 use crate::services::search::apis::{Hit, SearchApi, SearchApiError, SearchApis};
@@ -28,15 +27,7 @@ pub(crate) fn search_service(files: Arc<MemoryFiles>) -> SearchService {
 
 /// The search module over `files`, with the search APIs `apis`.
 pub(crate) fn with_apis(files: Arc<MemoryFiles>, apis: SearchApis) -> SearchService {
-    SearchService::new(
-        files,
-        Arc::new(PassThrough),
-        false,
-        VALUES,
-        apis,
-        SCRAPE_MS,
-        Clock::simulated(T0),
-    )
+    SearchService::new(files, making(), VALUES, apis)
 }
 
 /// A search API that answers what it was given, or fails, and keeps what it was asked.
@@ -72,13 +63,13 @@ impl SearchApi for StubApi {
     async fn search(
         &self,
         query: &str,
-        country: &str,
+        country: Country,
         limit: u32,
     ) -> Result<Vec<Hit>, SearchApiError> {
         self.asked
             .lock()
             .unwrap()
-            .push((query.to_owned(), country.to_owned(), limit));
+            .push((query.to_owned(), country.to_string(), limit));
         self.answer
             .clone()
             .map_err(|why| SearchApiError::new(why, None))
@@ -114,17 +105,18 @@ pub(crate) fn search_task(id: TaskId, url: &str, request: SearchSpec) -> TaskSpe
         traffic_limit_bytes: traffic_limit(&kind),
         type_spec: kind,
         parent: None,
-        url: url.to_owned(),
-        original_url: url.to_owned(),
-        origin,
+        url: Some(url.to_owned()),
+        original_url: Some(url.to_owned()),
+        origin: Some(origin),
         formats: Vec::new(),
-        country: "US".to_owned(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions: Vec::new(),
         selectors: BTreeMap::new(),
         deadline_at_ms: T0 + BUDGET,
         created_at_ms: T0,
         reply_to: None,
+        max_age_ms: 0,
     }
 }
 

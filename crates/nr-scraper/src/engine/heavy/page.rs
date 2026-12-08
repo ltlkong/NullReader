@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use cdp_pilot::{DocumentResponses, Link, Permission, Posts};
+use cdp_pilot::{Commit, DocumentResponses, Link, Permission, Posts, Window};
+use nr_shared::machine::Place;
 use nr_shared::model::Format;
+use nr_shared::time::Clock;
 use serde::Deserialize;
 use tokio::time::Instant;
 
@@ -18,10 +20,12 @@ use crate::engine::live::DocumentResponse;
 use crate::engine::requests::RequestPolicy;
 use crate::interfaces::bundle::{Brand, BrowserReport, ClientHints, SessionBundle, SessionState};
 use crate::interfaces::tool::{Geolocation, NewPage};
-use crate::interfaces::{ScrapeError, Traffic};
-use crate::net::forward::BrowserProxy;
+use crate::interfaces::{EngineNotes, ScrapeError, Traffic};
+use crate::net::forward::{BrowserProxy, WayWatch};
 
-/// Parking navigates to `about:blank`; a page that cannot do that quickly is not worth keeping.
+/// Parking navigates to `about:blank`; a page that cannot do that quickly is not worth keeping. A
+/// fixed bound, as the step is over: parking is off the step's path, so no deadline of a step
+/// bounds it, and the page is closed when it runs out.
 const BLANK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The platform and high-entropy client hints the page is told (only a secure context is), and the
@@ -69,6 +73,11 @@ impl Side for Browsing {
         ScrapeError::engine(what, err)
     }
 
+    /// What the browser said of it, a timeout, or the engine's.
+    fn navigation_failed(&self, err: cdp_pilot::Error) -> ScrapeError {
+        navigate::cdp_error(err)
+    }
+
     fn documents(&self) -> Option<&DocumentResponses> {
         Some(&self.documents)
     }
@@ -81,21 +90,27 @@ impl Side for Browsing {
 /// A page of the heavy engine's browser.
 pub type HeavyPage = CdpPage<Browsing>;
 
-/// A page in a context of its own behind `proxy`, its documents' responses and posts followed, its
-/// replies' bodies kept to be read, its requests answered by `policy`, and what it sends and
-/// receives counted into `traffic`.
+/// A page in a context of its own behind `proxy` (its id made by the step's `clock`), in a window of
+/// its own as `window` gives, told it has the focus, as a person's window in front is
+/// ([`cdp_pilot::Context::new_window`]), its documents' responses and posts followed, its replies'
+/// bodies kept to be read, its requests answered by `policy`, and what it sends and receives
+/// counted into `traffic`, holding `place` among the open pages until its context is gone
+/// ([`ContextGuard`]): one whose page was not made, or not made ready, is disposed as it is dropped.
 pub(super) async fn open(
     link: Link,
+    window: Window,
     proxy: Option<BrowserProxy>,
     policy: Arc<dyn RequestPolicy>,
     traffic: Traffic,
+    clock: &Clock,
+    place: Option<Place>,
 ) -> Result<HeavyPage, ScrapeError> {
-    let context = ContextGuard::browser(link, proxy)
+    let context = ContextGuard::browser(link, proxy, clock, place)
         .await
         .map_err(|e| ScrapeError::engine("create browser context", e))?;
     let page = context
         .context()
-        .new_page()
+        .new_window(window)
         .await
         .map_err(|e| ScrapeError::engine("open page", e))?;
     let documents = page
@@ -138,7 +153,7 @@ impl NewPage for HeavyPage {
     async fn set_geolocation(&mut self, position: Geolocation) -> Result<(), ScrapeError> {
         self.context()
             .context()
-            .grant_permissions(&[Permission::Geolocation])
+            .grant(Permission::Geolocation)
             .await
             .map_err(|e| self.failure("geolocation permission", e))?;
         self.page()
@@ -158,6 +173,14 @@ impl BrowserPage for HeavyPage {
         self.context().link().generation()
     }
 
+    fn hold(&mut self, place: Place) {
+        self.context_mut().hold(place);
+    }
+
+    fn vacate(&mut self) {
+        self.context_mut().vacate();
+    }
+
     async fn prepare(
         &mut self,
         policy: Arc<dyn RequestPolicy>,
@@ -172,22 +195,25 @@ impl BrowserPage for HeavyPage {
         reset.map_err(|e| self.failure("interception", e))
     }
 
-    async fn apply_session(&mut self, session: &SessionBundle) -> Result<(), ScrapeError> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64());
-        storage::set_cookies(
-            self.context().context(),
-            session.cookies(),
-            &session.manifest.origin,
-            now,
-        )
-        .await
-        .map_err(|err| ScrapeError::engine("session cookies", err))
+    async fn apply_session(
+        &mut self,
+        session: &SessionBundle,
+        clock: Clock,
+    ) -> Result<(), ScrapeError> {
+        let jar = storage::Jar::Context(self.context().context());
+        storage::plant(jar, session.cookies(), &session.manifest.origin, clock)
+            .await
+            .map_err(|e| self.unplanted(e))
     }
 
-    async fn goto(&mut self, url: &str, timeout: Duration) -> Result<(), ScrapeError> {
-        self.goto_within(url, timeout).await.map(drop)
+    async fn goto(&mut self, url: &str, until: Instant) -> Result<Commit, ScrapeError> {
+        CdpPage::goto(self, url, until).await
+    }
+
+    fn watch_way(&self, url: &str, notes: &EngineNotes) -> Option<WayWatch> {
+        self.context()
+            .forwarded()
+            .and_then(|forwarded| forwarded.watch_way(url, notes))
     }
 
     async fn response(&self) -> Result<Option<DocumentResponse>, ScrapeError> {
@@ -220,15 +246,15 @@ impl BrowserPage for HeavyPage {
             .map_err(|e| self.failure("reply body", e))
     }
 
-    /// The screenshot, as `shot` takes it.
-    async fn output(&mut self, format: &Format) -> Result<Bytes, ScrapeError> {
+    /// The screenshot, as `shot` takes it, by `until`.
+    async fn output(&mut self, format: &Format, until: Instant) -> Result<Bytes, ScrapeError> {
         if *format != SCREENSHOT.format {
             return Err(ScrapeError::engine(
                 "output",
                 format!("{format} is not an output of this browser"),
             ));
         }
-        self.screenshot().await
+        self.screenshot(until).await
     }
 
     async fn session_state(&mut self) -> Result<SessionState, ScrapeError> {

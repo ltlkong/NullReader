@@ -2,11 +2,12 @@
 //! ([`judge`]), the actions module ([`actions`]) and the interfaces tool
 //! adaptors implement ([`interfaces`]). A scraper crate
 //! (`crates/nr-scraper-<kind>`) only assembles an engine from its tools'
-//! adaptors and calls [`run`], so every scraper behaves the same.
+//! adaptors, between the one start every scraper has: [`RuntimeConfig::load`]
+//! and its own sections, [`Scraper::start`], its engine, [`Scraper::serve`].
+//! So every scraper behaves the same.
 //!
 //! Exactly one `step_finished` is sent per picked step, and the judge runs before anything is
-//! stored. Call [`nr_shared::telemetry::init`] before building the engine so its construction is
-//! logged.
+//! stored.
 
 // The stand-ins of `tests/support/` that nr-testing compiles too name this crate by its name.
 #[cfg(test)]
@@ -22,8 +23,6 @@ mod runtime;
 mod warm;
 
 pub use engine::heavy::{HeavyBrowser, HeavyEngine, HeavySizes, OnBrowserLost};
-pub use engine::light::{
-    LightConfig, LightEngine, LightRenderer, LightSizes, Renderer, SetupError,
-};
+pub use engine::light::{LightEngine, LightRenderer, LightSizes, Renderer};
 pub use engine::{Equipment, FetchedPage, OutputFile, Release, ScrapeEngine};
-pub use runtime::{RuntimeConfig, run};
+pub use runtime::{LightConfig, RuntimeConfig, Scraper};

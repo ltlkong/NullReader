@@ -3,16 +3,16 @@
 
 use std::sync::Arc;
 
-use nr_shared::clients::{WorkerClient, internal_http};
+use nr_shared::http::internal_client;
 use nr_shared::learning::HeldLearning;
 use nr_shared::lifecycle::shutdown_token;
 use nr_shared::machine::Machine;
-use nr_shared::proxy_pool::HeldSeeds;
 use nr_shared::proxy_pool::choice::ProxyPool;
 use nr_shared::records;
 use nr_shared::registry::Directory;
 use nr_shared::seed;
 use nr_shared::site::{HeldCleaner, UrlCleaner};
+use nr_shared::storage::WorkerClient;
 use nr_shared::stores::Stores;
 use tokio_util::sync::CancellationToken;
 
@@ -20,7 +20,9 @@ use crate::config::Config;
 use crate::records::Records;
 use crate::routes;
 use crate::services::Infra;
+use crate::services::batch::BatchService;
 use crate::services::intake::{self, Intake};
+use crate::services::parent::Making;
 use crate::services::planning::{FileKind, PlanningService};
 use crate::services::requests::parents::Checking;
 use crate::services::requests::waiters::{Waiters, spawn_dispatcher};
@@ -48,7 +50,7 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
-    /// What a crawl's, a map's or a search's request is checked by.
+    /// What a crawl's, a map's, a search's or a batch's request is checked by.
     pub(crate) fn checking(&self) -> Checking<'_> {
         Checking {
             limits: &self.cfg.limits,
@@ -70,7 +72,7 @@ impl AppState {
 pub async fn run(cfg: Config, machine: Machine) -> anyhow::Result<()> {
     let shutdown = shutdown_token();
     let held = cfg.held;
-    tracing::info!(%machine, share = cfg.memory_share, holdings = %held, pg_connections = cfg.pg_connections, "sized from the machine");
+    tracing::info!(%machine, share = cfg.memory_share.get(), holdings = %held, pg_connections = cfg.pg_connections, "sized from the machine");
     let capacity = cfg.tasks.clone();
     let stores = Stores::connect(&cfg.infra).await?;
     let db: Arc<dyn Records> = Arc::new(records::connect(&cfg.postgres_url, cfg.pg_connections)?);
@@ -96,10 +98,12 @@ pub async fn run(cfg: Config, machine: Machine) -> anyhow::Result<()> {
         cfg.proxies.clone(),
         &held.site,
     );
+    let healthy = proxies.seeds().clone();
     // A crawl's or a map's robots.txt and sitemap files go to the kind that fetches them alone.
     let files = FileKind::new(cfg.formats.sitemap.clone(), cfg.files_kind.clone());
     let planning = PlanningService::new(
         infra,
+        db.clone(),
         templates,
         learning,
         proxies,
@@ -110,26 +114,27 @@ pub async fn run(cfg: Config, machine: Machine) -> anyhow::Result<()> {
     );
     // A crawl's, a map's or a search's turns read what its children stored, and write a map's or a
     // search's list, through the worker's storage.
-    let worker = Arc::new(WorkerClient::new(internal_http(), &cfg.infra.worker_url));
-    let site_walk = SiteWalkService::new(
-        worker.clone(),
+    let worker = Arc::new(WorkerClient::new(internal_client()?, &cfg.infra.worker_url));
+    // Every parent's children: their addresses written as a request's, each given a scrape's time.
+    let making = Making::new(
         cleaner.clone(),
         cfg.allow_private_hosts,
-        cfg.formats.links.clone(),
-        cfg.formats.sitemap.clone(),
         cfg.limits.deadlines.scrape,
         stores.clock(),
+    );
+    let site_walk = SiteWalkService::new(
+        worker.clone(),
+        making.clone(),
+        cfg.formats.links.clone(),
+        cfg.formats.sitemap.clone(),
     );
     // The third parties' search APIs: none is built, in either product.
     let apis = SearchApis::default();
     let search = SearchService::new(
-        worker,
-        cleaner.clone(),
-        cfg.allow_private_hosts,
+        worker.clone(),
+        making.clone(),
         cfg.formats.selected.clone(),
         apis.clone(),
-        cfg.limits.deadlines.scrape,
-        stores.clock(),
     );
 
     // The answer subscription outlives the HTTP shutdown signal.
@@ -142,20 +147,22 @@ pub async fn run(cfg: Config, machine: Machine) -> anyhow::Result<()> {
         waiters.clone(),
         replies.clone(),
     );
-    // The healthy seeds, held and followed.
-    let healthy = HeldSeeds::new(stores.proxies());
+    // A request's country reads the healthy seeds the route choice holds and follows.
     let countries = Countries {
-        seeds: healthy.clone(),
+        seeds: healthy,
         use_local: cfg.proxies.use_local,
-        default: cfg.default_country.as_str().into(),
+        default: cfg.default_country,
     };
+    // A batch's children's countries are chosen as a scrape's is.
+    let batch = BatchService::new(making, countries.clone());
     let requests = RequestService::new(
         db.clone(),
         tasks.clone(),
         waiters.clone(),
         cfg.instance.clone(),
         countries,
-        cfg.limits.deadlines,
+        cfg.limits.clone(),
+        worker.clone(),
     );
     if cfg.allow_private_hosts {
         tracing::warn!(
@@ -167,10 +174,17 @@ pub async fn run(cfg: Config, machine: Machine) -> anyhow::Result<()> {
     // their writers publish, before the first task is planned or request taken.
     tokio::join!(
         planning.follow(shutdown.clone()),
-        healthy.follow(shutdown.clone()),
         seed::follow(seeds.as_ref(), vec![rules, given], shutdown.clone()),
     );
-    let intake = Intake::new(tasks, Arc::new(planning), db, site_walk, search);
+    let intake = Intake::new(
+        tasks,
+        Arc::new(planning),
+        db,
+        worker,
+        site_walk,
+        search,
+        batch,
+    );
     let listener = nr_shared::http::bind(cfg.addr).await?;
     tracing::info!(instance = %cfg.instance, addr = %cfg.addr, "planner running");
 

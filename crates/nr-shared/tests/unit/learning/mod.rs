@@ -37,7 +37,7 @@ fn site(template: Option<&str>) -> SiteKeys {
 fn a_kinds_row_is_counted_on_every_level_an_exits_on_the_sites_and_a_doors_on_the_site_alone() {
     let door = Row::Door { seed: "isp".into() };
     let counted = Counted {
-        country: Some("de".into()),
+        country: Some(Country::from_static("DE")),
         site: site(Some("tpl_1")),
         vendor: Some("vendor-a".into()),
         rows: vec![
@@ -59,7 +59,6 @@ fn a_kinds_row_is_counted_on_every_level_an_exits_on_the_sites_and_a_doors_on_th
         [
             (at("tpl_1"), 1),
             (at("https://a.example"), 3),
-            (Of::Vendor("vendor-a".into()), 2),
             (
                 Of::Everywhere {
                     country: "de".into()
@@ -67,6 +66,15 @@ fn a_kinds_row_is_counted_on_every_level_an_exits_on_the_sites_and_a_doors_on_th
                 1
             ),
         ]
+    );
+    let at_its_vendor: Vec<&Row> = at_vendor(&counted)
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect();
+    assert_eq!(
+        at_its_vendor,
+        [&kind_row(), &exit_row()],
+        "a kind's and an exit's rows are counted at the site's vendor, a door's not"
     );
     let plain = Counted {
         country: None,
@@ -82,6 +90,56 @@ fn a_kinds_row_is_counted_on_every_level_an_exits_on_the_sites_and_a_doors_on_th
             key: "https://a.example".into()
         }],
         "an exit's row alone is counted at the site alone"
+    );
+}
+
+/// A step whose page names no vendor (one let in, as a vendor lets a visitor in) is counted at the
+/// vendor last named on its origin; on an origin none was named on, at no vendor.
+#[tokio::test]
+async fn a_step_is_counted_at_its_sites_last_named_vendor_when_its_page_names_none() {
+    let store = MemoryLearningStore::default();
+    let now_ms = crate::time::day_start_ms(TODAY);
+    let refused = {
+        let mut c = Counts::default();
+        c.add(Counter::Refused, 1.0);
+        c
+    };
+    let step = |origin: &str, vendor: Option<&str>, counts: &Counts| Counted {
+        country: None,
+        site: SiteKeys {
+            origin: origin.into(),
+            template: None,
+        },
+        vendor: vendor.map(str::to_string),
+        rows: vec![(kind_row(), *counts)],
+    };
+    store.count(
+        &step("https://a.example", Some("vendor-a"), &refused),
+        now_ms,
+    );
+    store.count(&step("https://a.example", None, &passed()), now_ms);
+    store.count(&step("https://b.example", None, &passed()), now_ms);
+    let levels = store
+        .read(&[
+            Of::Vendor("vendor-a".into()),
+            Of::VendorOf("https://a.example".into()),
+            Of::VendorOf("https://b.example".into()),
+        ])
+        .await
+        .unwrap();
+    let at_vendor = levels[0].weighed(TODAY);
+    assert_eq!(
+        (
+            at_vendor[&kind_row()].passed,
+            at_vendor[&kind_row()].refused
+        ),
+        (1.0, 1.0),
+        "the refusal its page named the vendor on, and the pass on the same site that named none"
+    );
+    assert_eq!(levels[1].vendor.as_deref(), Some("vendor-a"));
+    assert_eq!(
+        levels[2].vendor, None,
+        "a site no page named a vendor on has none, and its step counted at none"
     );
 }
 
@@ -145,4 +203,36 @@ fn a_field_that_does_not_decode_is_an_error_naming_it() {
         let err = Level::read(HashMap::from([(field.clone(), value)])).unwrap_err();
         assert!(err.contains(&format!("`{field}`")), "{err}");
     }
+}
+
+/// A level held while followed drops the days no longer kept as newer days are heard, as the store
+/// drops them, and keeps no count of such a day.
+#[test]
+fn a_held_level_drops_the_days_past_those_kept_as_newer_ones_are_heard() {
+    let field =
+        |row: &Row, day: u64| format!("{} {day} {}", row.stored(), Counter::Passed.as_str());
+    let mut level = Level::read(HashMap::from([
+        (field(&kind_row(), TODAY), "1".to_string()),
+        (field(&exit_row(), TODAY - 1), "1".to_string()),
+    ]))
+    .unwrap();
+    let later = TODAY + KEPT_DAYS;
+    level.heard(&field(&kind_row(), later), "2").unwrap();
+    assert_eq!(
+        level.days,
+        HashMap::from([(
+            kind_row(),
+            vec![(later, {
+                let mut c = Counts::default();
+                c.add(Counter::Passed, 2.0);
+                c
+            })]
+        )]),
+        "today's and yesterday's gone a week on, the row left with none with them"
+    );
+    level.heard(&field(&exit_row(), TODAY), "5").unwrap();
+    assert!(
+        !level.days.contains_key(&exit_row()),
+        "a count of a day gone is not kept"
+    );
 }

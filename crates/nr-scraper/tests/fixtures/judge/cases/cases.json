@@ -42,6 +42,20 @@
   }
  },
  {
+  "name": "status outside http",
+  "html": "pages/sign-in-required.html",
+  "status": 999,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "sent",
+  "expect": {
+   "means": "refused",
+   "rule": "status-above-599",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
   "name": "service unavailable",
   "html": "pages/service-unavailable.html",
   "status": 503,
@@ -316,6 +330,21 @@
   }
  },
  {
+  "name": "a punish a call of the page's own was answered with, drawn in a frame over the page: the address's",
+  "html": "pages/captcha-punish-frame.html",
+  "status": 200,
+  "asked_url": "https://shop.example/",
+  "final_url": "https://shop.example/",
+  "document": "drawn",
+  "runs": "renderer",
+  "expect": {
+   "means": "address_denied",
+   "rule": "captcha-punish-frame",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
   "name": "forbidden page",
   "html": "pages/forbidden.html",
   "status": 456,
@@ -448,6 +477,47 @@
   "asked_url": "https://shop.example/products/blue-mug",
   "final_url": "https://shop.example/products/blue-mug",
   "document": "sent",
+  "expect": {
+   "means": "blocked",
+   "rule": "unsupported-browser",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "an app's script shell as sent, holding the notices its style sheets hide until needed: drawn before it is judged by its words",
+  "html": "pages/app-shell-notices-for-later.html",
+  "status": 200,
+  "asked_url": "https://tune.example/discover",
+  "final_url": "https://tune.example/discover",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "empty-shell",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "the app as a browser drew it, its notices for later undrawn: whole",
+  "html": "pages/app-drawn-notices-for-later.html",
+  "status": 200,
+  "asked_url": "https://tune.example/discover",
+  "final_url": "https://tune.example/discover",
+  "document": "drawn",
+  "runs": "browser",
+  "drawing": "pages/app-drawn-notices-for-later.drawing.json",
+  "expect": null
+ },
+ {
+  "name": "the same with its network notice drawn, which says the browser is outdated",
+  "html": "pages/app-drawn-notices-for-later.html",
+  "status": 200,
+  "asked_url": "https://tune.example/discover",
+  "final_url": "https://tune.example/discover",
+  "document": "drawn",
+  "runs": "browser",
+  "drawing": "pages/app-drawn-network-notice-drawn.drawing.json",
   "expect": {
    "means": "blocked",
    "rule": "unsupported-browser",
@@ -734,6 +804,40 @@
   }
  },
  {
+  "name": "content still parked in a hidden part of a drawn page",
+  "html": "pages/tree-content-parked.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/blue-mug",
+  "final_url": "https://shop.example/products/blue-mug",
+  "document": "drawn",
+  "runs": "renderer",
+  "expect": {
+   "means": "incomplete",
+   "rule": "content-parked-hidden",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "a navigation kept hidden until it is opened, as sent: whole",
+  "html": "pages/parked-menu.html",
+  "status": 200,
+  "asked_url": "https://space.example/",
+  "final_url": "https://space.example/",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "the same navigation on a renderer's page at rest: whole",
+  "html": "pages/parked-menu.html",
+  "status": 200,
+  "asked_url": "https://space.example/",
+  "final_url": "https://space.example/",
+  "document": "drawn",
+  "runs": "renderer",
+  "expect": null
+ },
+ {
   "name": "a part failed to load",
   "html": "pages/tree-load-failed.html",
   "status": 200,
@@ -879,12 +983,98 @@
   }
  },
  {
-  "name": "product with its price shown in its main content",
+  "name": "a news home page as sent whose feed is copies of one placeholder title",
+  "html": "pages/list-placeholder-copies-titles.html",
+  "status": 200,
+  "asked_url": "https://news.example/",
+  "final_url": "https://news.example/",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "list-placeholder-copies",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "a shop home page as sent whose carousels are copies of one loading tile",
+  "html": "pages/list-placeholder-copies-loading.html",
+  "status": 200,
+  "asked_url": "https://shop.example/",
+  "final_url": "https://shop.example/",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "list-placeholder-copies",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "a category page as sent whose cards are named lazy-loading, each its own product",
+  "html": "pages/list-lazy-loading-whole.html",
+  "status": 200,
+  "asked_url": "https://shop.example/c/kitchen",
+  "final_url": "https://shop.example/c/kitchen",
+  "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "a renderer's page at rest whose feed is still blank placeholders",
+  "html": "pages/list-placeholders.html",
+  "status": 200,
+  "asked_url": "https://shop.example/",
+  "final_url": "https://shop.example/",
+  "document": "drawn",
+  "runs": "renderer",
+  "expect": {
+   "means": "incomplete",
+   "rule": "list-placeholders",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "blank placeholders in the navigation of a renderer's page at rest, its lists whole",
+  "html": "pages/placeholders-in-frame.html",
+  "status": 200,
+  "asked_url": "https://shop.example/",
+  "final_url": "https://shop.example/",
+  "document": "drawn",
+  "runs": "renderer",
+  "expect": null
+ },
+ {
+  "name": "product whose rating link has no destination but whose reviews are shown",
   "html": "pages/product-in-main.html",
   "status": 200,
   "asked_url": "https://shop.example/products/blue-mug",
   "final_url": "https://shop.example/products/blue-mug",
   "document": "sent",
+  "expect": null
+ },
+ {
+  "name": "initial product document with a rating link and undrawn review preview",
+  "html": "pages/tree-review-preview-undrawn.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/stoneware-bowl",
+  "final_url": "https://shop.example/products/stoneware-bowl",
+  "document": "sent",
+  "expect": {
+   "means": "incomplete",
+   "rule": "review-preview-undrawn",
+   "vendor": null,
+   "check": null
+  }
+ },
+ {
+  "name": "rendered product that still exposes reviews only by a control",
+  "html": "pages/tree-review-preview-undrawn.html",
+  "status": 200,
+  "asked_url": "https://shop.example/products/stoneware-bowl",
+  "final_url": "https://shop.example/products/stoneware-bowl",
+  "document": "drawn",
+  "runs": "renderer",
   "expect": null
  },
  {

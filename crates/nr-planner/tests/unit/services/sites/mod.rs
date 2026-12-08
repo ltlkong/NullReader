@@ -1,3 +1,4 @@
+use nr_shared::model::Country;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -15,18 +16,18 @@ fn sites(yaml: &str) -> Result<Sites, String> {
 fn named(name: &str, yaml: &str) -> NamedSet {
     NamedSet {
         name: name.into(),
-        docs: [(PlannerSeed::DOCUMENTS[0].to_string(), yaml.to_string())].into(),
+        files: [(PlannerSeed::DOCUMENTS[0].to_string(), yaml.to_string())].into(),
     }
 }
 
 fn task(url: &str, actions: Vec<Action>) -> TaskSpec {
     TaskSpec {
         id: Uuid::nil(),
-        url: url.into(),
-        original_url: url.into(),
-        origin: "https://video.example".into(),
+        url: Some(url.into()),
+        original_url: Some(url.into()),
+        origin: Some("https://video.example".into()),
         formats: Vec::new(),
-        country: "US".into(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions,
         selectors: BTreeMap::new(),
@@ -36,6 +37,7 @@ fn task(url: &str, actions: Vec<Action>) -> TaskSpec {
         type_spec: nr_shared::model::TaskTypeSpec::Scrape,
         parent: None,
         traffic_limit_bytes: nr_shared::tasks::TRAFFIC_LIMIT_BYTES,
+        max_age_ms: 0,
     }
 }
 
@@ -112,6 +114,31 @@ fn site_actions_that_could_never_run_or_match_are_refused() {
     assert!(e.contains("takes no snapshot"), "{e}");
     let e = sites("- id: a\n  site: x\n  steps: [{ type: click, selector: ' ' }]\n").unwrap_err();
     assert_eq!(e, "site actions \"a\": step 0: selector is empty");
+    // A loop's actions are held to the same.
+    let looped = |step: &str| {
+        format!("- id: a\n  site: x\n  steps: [{{ type: loop, times: 3, actions: [{step}] }}]\n")
+    };
+    let e = sites(&looped("{ type: wait, ms: 500 }")).unwrap_err();
+    assert!(e.contains("step 0: a seeded step does not wait"), "{e}");
+    let e = sites(&looped("{ type: capture, name: page1 }")).unwrap_err();
+    assert!(e.contains("takes no snapshot"), "{e}");
+    let e = sites(&looped("{ type: click, selector: ' ' }")).unwrap_err();
+    assert_eq!(
+        e,
+        "site actions \"a\": step 0: action 0 of the loop: selector is empty"
+    );
+    assert!(sites(&looped("{ type: click, selector: a.next }")).is_ok());
+    // A judge waits for what a click loaded, in a loop or out of one.
+    assert!(
+        sites(&looped(
+            "{ type: click, selector: a.next }, { type: judge }"
+        ))
+        .is_ok()
+    );
+    assert!(
+        sites("- id: a\n  site: x\n  steps: [{ type: click, selector: a }, { type: judge }]\n")
+            .is_ok()
+    );
     let e = sites("- id: a\n  site: x\n  on: {}\n  steps: [{ type: scroll }]\n").unwrap_err();
     assert!(
         e.starts_with("base/sites.yaml: "),
@@ -125,7 +152,7 @@ fn site_actions_that_could_never_run_or_match_are_refused() {
     // A set may hold none.
     let none = NamedSet {
         name: "none".into(),
-        docs: BTreeMap::default(),
+        files: BTreeMap::default(),
     };
     assert!(PlannerSeed::merge(&[none]).unwrap().is_empty());
 }
@@ -137,7 +164,7 @@ fn the_base_opens_a_youtube_videos_transcript() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seed/planner");
     let set = NamedSet {
         name: "base".into(),
-        docs: read_dir(&base).unwrap(),
+        files: read_dir(&base).unwrap(),
     };
     let set = PlannerSeed::compile(PlannerSeed::merge(&[set]).unwrap()).unwrap();
     for url in [

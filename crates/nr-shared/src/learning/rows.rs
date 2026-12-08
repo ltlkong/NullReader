@@ -2,26 +2,17 @@
 
 use std::collections::HashMap;
 
+use strum::VariantArray as _;
+
 use crate::model::{GroupKey, ScraperKind};
 
 /// What a scraper was to the site when its step went.
 pub use crate::model::RouteState as State;
 
 impl State {
-    /// Every state.
-    pub const ALL: [State; 3] = [State::New, State::Session, State::Warm];
-
     /// Its name in a field of the store.
     pub fn as_str(self) -> &'static str {
-        match self {
-            State::New => "new",
-            State::Session => "session",
-            State::Warm => "warm",
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|state| state.as_str() == s)
+        self.into()
     }
 
     /// Whether a pass of `other` speaks for this state.
@@ -119,7 +110,7 @@ impl Row {
         match of {
             "kind" => Some(Row::Kind {
                 scraper: kind,
-                state: State::parse(rest)?,
+                state: rest.parse().ok()?,
             }),
             "exit" => {
                 let (kept, seed) = rest.split_once(':')?;
@@ -154,21 +145,37 @@ impl Row {
 }
 
 /// What a row counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    strum::IntoStaticStr,
+    strum::EnumString,
+    strum::VariantArray,
+)]
+#[strum(serialize_all = "snake_case")]
 pub enum Counter {
     /// The site let the visitor in.
     Passed,
     /// The site turned the visitor away.
     Refused,
+    /// The time to those ends, added up: each refused step's whole time (owner, 2026-12-08: what
+    /// a failure costs).
+    RefusedMs,
     /// The visitor collected its page to its end: delivered, or come not whole.
     Collected,
     /// Of those, a page the judge found whole, delivered.
     Whole,
     /// The time to those pages ready, added up.
     WholeMs,
-    /// The documents that came through an exit.
+    /// The documents that came to a kind's visitor not turned away, but on a warm page (a kind's
+    /// row alone).
     Documents,
-    /// The time to those documents, added up.
+    /// The time to those documents whole and parsed, from the scraper taking the step, added up
+    /// (`Timings::document_ms`).
     DocumentMs,
     /// Steps stopped before they collected their page, once their page was judged.
     Stopped,
@@ -177,37 +184,9 @@ pub enum Counter {
 }
 
 impl Counter {
-    /// Every counter.
-    pub const ALL: [Counter; 9] = [
-        Counter::Passed,
-        Counter::Refused,
-        Counter::Collected,
-        Counter::Whole,
-        Counter::WholeMs,
-        Counter::Documents,
-        Counter::DocumentMs,
-        Counter::Stopped,
-        Counter::StoppedMs,
-    ];
-
     /// Its name in a field of the store.
     pub fn as_str(self) -> &'static str {
-        match self {
-            Counter::Passed => "passed",
-            Counter::Refused => "refused",
-            Counter::Collected => "collected",
-            Counter::Whole => "whole",
-            Counter::WholeMs => "whole_ms",
-            Counter::Documents => "documents",
-            Counter::DocumentMs => "document_ms",
-            Counter::Stopped => "stopped",
-            Counter::StoppedMs => "stopped_ms",
-        }
-    }
-
-    /// A counter by the name [`Counter::as_str`] gives it.
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|c| c.as_str() == s)
+        self.into()
     }
 }
 
@@ -219,15 +198,17 @@ pub struct Counts {
     pub passed: f64,
     /// The times the site turned the visitor away.
     pub refused: f64,
+    /// The time to those ends, added up (ms).
+    pub refused_ms: f64,
     /// The pages collected to their end, delivered or not whole.
     pub collected: f64,
     /// Of those, the pages the judge found whole.
     pub whole: f64,
     /// The time to those pages ready, added up (ms).
     pub whole_ms: f64,
-    /// The documents that came through an exit.
+    /// The documents that came to a kind's visitor not turned away, but on a warm page.
     pub documents: f64,
-    /// The time to those documents, added up (ms).
+    /// The time to those documents whole and parsed, added up (ms).
     pub document_ms: f64,
     /// The steps stopped before they collected their page.
     pub stopped: f64,
@@ -241,6 +222,7 @@ impl Counts {
         match counter {
             Counter::Passed => self.passed,
             Counter::Refused => self.refused,
+            Counter::RefusedMs => self.refused_ms,
             Counter::Collected => self.collected,
             Counter::Whole => self.whole,
             Counter::WholeMs => self.whole_ms,
@@ -253,9 +235,20 @@ impl Counts {
 
     /// Add `by` to one counter.
     pub fn add(&mut self, counter: Counter, by: f64) {
-        let slot = match counter {
+        *self.slot(counter) += by;
+    }
+
+    /// Set one counter to `total`.
+    pub fn set(&mut self, counter: Counter, total: f64) {
+        *self.slot(counter) = total;
+    }
+
+    /// One counter's place.
+    fn slot(&mut self, counter: Counter) -> &mut f64 {
+        match counter {
             Counter::Passed => &mut self.passed,
             Counter::Refused => &mut self.refused,
+            Counter::RefusedMs => &mut self.refused_ms,
             Counter::Collected => &mut self.collected,
             Counter::Whole => &mut self.whole,
             Counter::WholeMs => &mut self.whole_ms,
@@ -263,22 +256,21 @@ impl Counts {
             Counter::DocumentMs => &mut self.document_ms,
             Counter::Stopped => &mut self.stopped,
             Counter::StoppedMs => &mut self.stopped_ms,
-        };
-        *slot += by;
+        }
     }
 
     /// Every counter added, `weight` times.
     pub fn add_all(&mut self, other: &Counts, weight: f64) {
-        for counter in Counter::ALL {
+        for &counter in Counter::VARIANTS {
             self.add(counter, other.get(counter) * weight);
         }
     }
 
     /// The counters that are not zero.
     pub fn counted(&self) -> impl Iterator<Item = (Counter, f64)> + '_ {
-        Counter::ALL
-            .into_iter()
-            .map(|c| (c, self.get(c)))
+        Counter::VARIANTS
+            .iter()
+            .map(|&c| (c, self.get(c)))
             .filter(|(_, by)| *by != 0.0)
     }
 

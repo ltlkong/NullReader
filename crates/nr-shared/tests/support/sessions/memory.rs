@@ -6,8 +6,9 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use nr_shared::bus::{BusError, Hear, Heard};
+use nr_shared::model::Country;
 use nr_shared::sessions::{Change, KnownLifetime, PooledSession, SessionStore, SiteSessions};
+use nr_shared::stores::{BusError, Hear, Heard};
 
 /// The session store in process memory, for tests.
 #[derive(Default)]
@@ -123,7 +124,7 @@ impl SessionStore for MemorySessionStore {
             .flat_map(|(origin, held)| {
                 held.sessions
                     .iter()
-                    .filter(|s| s.exit.proxy.id == seed_id)
+                    .filter(|s| s.exit.id == seed_id)
                     .map(move |s| (origin.clone(), s.storage_key().to_string()))
             })
             .collect();
@@ -136,7 +137,7 @@ impl SessionStore for MemorySessionStore {
     async fn set_lifetime(
         &self,
         origin: &str,
-        country: &str,
+        country: Country,
         lifetime: Option<KnownLifetime>,
     ) -> Result<(), BusError> {
         let mut state = self.lock();
@@ -147,7 +148,7 @@ impl SessionStore for MemorySessionStore {
             .set_lifetime(country, lifetime);
         state.say(Change::Lifetime {
             origin: origin.to_string(),
-            country: country.to_ascii_uppercase(),
+            country,
             lifetime,
         });
         Ok(())

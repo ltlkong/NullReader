@@ -1,0 +1,209 @@
+--- a/src/conn.rs
++++ b/src/conn.rs
+@@ -805,19 +805,18 @@
+                     Some(Ok(WsMessage::Text(text))) => {
+                         // Zero-copy enqueue. The small-frame fast
+                         // path decodes inline *now* (borrowing
+-                        // `text`, keeping the `raw_text_for_logging`
+-                        // preview); the large-frame path moves the
++                        // `text`); the large-frame path moves the
+                         // `Utf8Bytes` (`Send + 'static`) directly
+                         // into `spawn_blocking` without an
+                         // intermediate allocation.
+                         if text.len() >= LARGE_FRAME_THRESHOLD {
+                             in_flight.push_back(InFlightDecode::Blocking(
+                                 tokio::task::spawn_blocking(move || {
+-                                    decode_message::<T>(text.as_bytes(), None)
++                                    decode_message::<T>(text.as_bytes())
+                                 }),
+                             ));
+                         } else {
+-                            let res = decode_message::<T>(text.as_bytes(), Some(&text));
++                            let res = decode_message::<T>(text.as_bytes());
+                             in_flight.push_back(InFlightDecode::Ready(Some(res)));
+                         }
+                     }
+@@ -829,11 +828,11 @@
+                         if buf.len() >= LARGE_FRAME_THRESHOLD {
+                             in_flight.push_back(InFlightDecode::Blocking(
+                                 tokio::task::spawn_blocking(move || {
+-                                    decode_message::<T>(&buf, None)
++                                    decode_message::<T>(&buf)
+                                 }),
+                             ));
+                         } else {
+-                            let res = decode_message::<T>(&buf, None);
++                            let res = decode_message::<T>(&buf);
+                             in_flight.push_back(InFlightDecode::Ready(Some(res)));
+                         }
+                     }
+@@ -1136,7 +1135,7 @@
+         loop {
+             match ready!(pin.ws.poll_next_unpin(cx)) {
+                 Some(Ok(WsMessage::Text(text))) => {
+-                    match decode_message::<T>(text.as_bytes(), Some(&text)) {
++                    match decode_message::<T>(text.as_bytes()) {
+                         Ok(msg) => return Poll::Ready(Some(Ok(msg))),
+                         Err(err) => {
+                             tracing::debug!(
+@@ -1147,7 +1146,7 @@
+                         }
+                     }
+                 }
+-                Some(Ok(WsMessage::Binary(buf))) => match decode_message::<T>(&buf, None) {
++                Some(Ok(WsMessage::Binary(buf))) => match decode_message::<T>(&buf) {
+                     Ok(msg) => return Poll::Ready(Some(Ok(msg))),
+                     Err(err) => {
+                         tracing::debug!(
+@@ -1181,46 +1180,49 @@
+     }
+ }
+ 
+-/// Shared decode path for both text and binary WS frames.
+-/// `raw_text_for_logging` is only provided for textual frames so we can log the original
+-/// payload on parse failure if desired.
+-#[cfg(not(feature = "serde_stacker"))]
+-fn decode_message<T: EventMessage>(
+-    bytes: &[u8],
+-    raw_text_for_logging: Option<&str>,
+-) -> Result<Box<Message<T>>> {
+-    match serde_json::from_slice::<Box<Message<T>>>(bytes) {
++/// Shared decode path for both text and binary WS frames. A message is read
++/// as Chrome writes it, a lone surrogate's escape as U+FFFD
++/// ([`replace_lone_surrogates`]). One that still cannot be read is dropped
++/// and logged at `warn` with its method (an event's) or id (a response's):
++/// a dropped `Fetch.requestPaused` leaves its request paused for good, a
++/// dropped response leaves its command unanswered.
++fn decode_message<T: EventMessage>(bytes: &[u8]) -> Result<Box<Message<T>>> {
++    let bytes = replace_lone_surrogates(bytes);
++    match parse_message::<T>(&bytes) {
+         Ok(msg) => {
+             tracing::trace!("Received {:?}", msg);
+             Ok(msg)
+         }
+         Err(err) => {
+-            if let Some(txt) = raw_text_for_logging {
+-                let preview = &txt[..txt.len().min(512)];
+-                tracing::debug!(
+-                    target: "chromey::conn::raw_ws::parse_errors",
+-                    msg_len = txt.len(),
+-                    "Skipping unrecognized WS message {err} preview={preview}",
+-                );
+-            } else {
+-                tracing::debug!(
+-                    target: "chromey::conn::raw_ws::parse_errors",
+-                    "Skipping unrecognized binary WS message {err}",
+-                );
+-            }
++            let named = serde_json::from_slice::<Named<'_>>(&bytes).ok();
++            tracing::warn!(
++                target: "chromey::conn::raw_ws::parse_errors",
++                method = named.as_ref().and_then(|named| named.method.as_deref()),
++                id = named.as_ref().and_then(|named| named.id),
++                msg_len = bytes.len(),
++                "Dropping a WS message that could not be read: {err}",
++            );
+             Err(err.into())
+         }
+     }
+ }
+ 
+-/// Shared decode path for both text and binary WS frames.
+-/// `raw_text_for_logging` is only provided for textual frames so we can log the original
+-/// payload on parse failure if desired.
++/// What names a CDP message, read for the log of one that could not be read
++/// whole: an event's method, a response's id.
++#[derive(serde::Deserialize)]
++struct Named<'a> {
++    #[serde(borrow)]
++    method: Option<std::borrow::Cow<'a, str>>,
++    id: Option<u64>,
++}
++
++#[cfg(not(feature = "serde_stacker"))]
++fn parse_message<T: EventMessage>(bytes: &[u8]) -> serde_json::Result<Box<Message<T>>> {
++    serde_json::from_slice::<Box<Message<T>>>(bytes)
++}
++
+ #[cfg(feature = "serde_stacker")]
+-fn decode_message<T: EventMessage>(
+-    bytes: &[u8],
+-    raw_text_for_logging: Option<&str>,
+-) -> Result<Box<Message<T>>> {
++fn parse_message<T: EventMessage>(bytes: &[u8]) -> serde_json::Result<Box<Message<T>>> {
+     use serde::Deserialize;
+     let mut de = serde_json::Deserializer::from_slice(bytes);
+ 
+@@ -1228,27 +1230,52 @@
+ 
+     let de = serde_stacker::Deserializer::new(&mut de);
+ 
+-    match Box::<Message<T>>::deserialize(de) {
+-        Ok(msg) => {
+-            tracing::trace!("Received {:?}", msg);
+-            Ok(msg)
+-        }
+-        Err(err) => {
+-            if let Some(txt) = raw_text_for_logging {
+-                let preview = &txt[..txt.len().min(512)];
+-                tracing::debug!(
+-                    target: "chromey::conn::raw_ws::parse_errors",
+-                    msg_len = txt.len(),
+-                    "Skipping unrecognized WS message {err} preview={preview}",
+-                );
+-            } else {
+-                tracing::debug!(
+-                    target: "chromey::conn::raw_ws::parse_errors",
+-                    "Skipping unrecognized binary WS message {err}",
+-                );
++    Box::<Message<T>>::deserialize(de)
++}
++
++/// `json` as JSON parsers read it: each `\u` escape of a lone UTF-16
++/// surrogate (one not in a pair) written as `\ufffd`, U+FFFD, the
++/// replacement character. Chrome writes a string as it holds it, a lone
++/// surrogate too: a request's binary body in `Fetch.requestPaused`'s
++/// `request.postData`, a page's string cut inside a pair. JSON parsers
++/// (`serde_json` among them) refuse such a message whole. The escape keeps
++/// its length, so `json` is copied only when it holds one, and borrowed as
++/// it came otherwise.
++///
++/// What reads a message Chrome carries inside another's string
++/// (`Target.receivedMessageFromTarget`) reads it through this too.
++pub fn replace_lone_surrogates(json: &[u8]) -> std::borrow::Cow<'_, [u8]> {
++    let mut read = std::borrow::Cow::Borrowed(json);
++    let mut at = 0;
++    while let Some(found) = json.get(at..).and_then(|rest| memchr::memchr(b'\\', rest)) {
++        let escape = at + found;
++        at = match utf16_unit(json, escape) {
++            // A pair: a leading surrogate, a trailing one right after it.
++            Some(0xD800..=0xDBFF)
++                if matches!(utf16_unit(json, escape + 6), Some(0xDC00..=0xDFFF)) =>
++            {
++                escape + 12
+             }
+-            Err(err.into())
+-        }
++            Some(0xD800..=0xDFFF) => {
++                read.to_mut()[escape + 2..escape + 6].copy_from_slice(b"fffd");
++                escape + 6
++            }
++            Some(_) => escape + 6,
++            // Any other escape: the backslash and the character it escapes.
++            None => escape + 2,
++        };
++    }
++    read
++}
++
++/// The UTF-16 code unit of the `\uXXXX` escape at `at` of `json`; none for
++/// any other.
++fn utf16_unit(json: &[u8], at: usize) -> Option<u16> {
++    match json.get(at..at.checked_add(6)?)? {
++        [b'\\', b'u', hex @ ..] => hex.iter().try_fold(0u16, |unit, &digit| {
++            Some((unit << 4) | char::from(digit).to_digit(16)? as u16)
++        }),
++        _ => None,
+     }
+ }
+ 

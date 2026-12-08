@@ -70,6 +70,11 @@ struct Lifted {
     generic: bool,
 }
 
+/// Where a page with no address is asked of the lists (`adblock` reads a page's rules by its
+/// address alone): at `invalid`, a name kept from every real host (RFC 6761), so no site's rule
+/// names it and the generic rules alone are in force.
+const NO_HOST: &str = "http://invalid/";
+
 impl Hiding {
     /// No rule: hides nothing.
     pub(super) fn empty() -> Self {
@@ -116,8 +121,10 @@ impl Hiding {
         self
     }
 
-    /// What the rules hide on the page at `url`.
-    pub(super) fn page(&self, url: &str) -> (Vec<String>, PageHiding) {
+    /// What the rules hide on the page at `url`; on a page with no address, what their generic
+    /// rules hide alone ([`NO_HOST`]).
+    pub(super) fn page(&self, url: Option<&str>) -> (Vec<String>, PageHiding) {
+        let url = url.unwrap_or(NO_HOST);
         let mut selectors = Vec::new();
         let mut page = PageHiding::default();
         let mut seen = HashSet::new();

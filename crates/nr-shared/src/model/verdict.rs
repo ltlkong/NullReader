@@ -2,13 +2,26 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::Refusal;
 use super::name::open_name;
 
 /// What a page is when a rule holds, strongest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::VariantArray,
+)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Means {
     /// A check to pass (a challenge, a captcha...).
     Challenged,
@@ -31,32 +44,9 @@ pub enum Means {
 }
 
 impl Means {
-    /// Every case, strongest first.
-    pub const ALL: [Means; 9] = [
-        Means::Challenged,
-        Means::AddressDenied,
-        Means::Blocked,
-        Means::RateLimited,
-        Means::Refused,
-        Means::NotFound,
-        Means::SentHome,
-        Means::Error,
-        Means::Incomplete,
-    ];
-
     /// The name as written (`rate_limited`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            Means::Challenged => "challenged",
-            Means::AddressDenied => "address_denied",
-            Means::Blocked => "blocked",
-            Means::RateLimited => "rate_limited",
-            Means::Refused => "refused",
-            Means::NotFound => "not_found",
-            Means::SentHome => "sent_home",
-            Means::Error => "error",
-            Means::Incomplete => "incomplete",
-        }
+        self.into()
     }
 }
 
@@ -101,24 +91,5 @@ impl Verdict {
     /// The page's content is not all there.
     pub fn is_incomplete(&self) -> bool {
         self.means == Some(Means::Incomplete)
-    }
-
-    /// The page is a check put before the page asked for.
-    pub fn is_challenge(&self) -> bool {
-        self.means == Some(Means::Challenged)
-    }
-
-    /// Whom the site turned away, when the page is a refusal: the visitor or the address it came
-    /// from.
-    pub fn refusal(&self) -> Option<Refusal> {
-        match self.means? {
-            Means::Challenged | Means::Blocked | Means::Refused => Some(Refusal::Visitor),
-            Means::AddressDenied => Some(Refusal::Address),
-            Means::RateLimited
-            | Means::NotFound
-            | Means::SentHome
-            | Means::Error
-            | Means::Incomplete => None,
-        }
     }
 }

@@ -1,0 +1,15 @@
+# The hand's seed: what the one hand of every input (the actions module's pace)
+# takes from seed data rather than from its constants. One set holds it.
+#
+# `strokes`: the strokes the hand makes over a page whose check measures it, as a
+# person's hand comes onto a page that is checking them. An anti-bot vendor's
+# sensor scores the visitor on such input and refuses one that never moves
+# (2026-12-07, the previous project's: Akamai's check on Home Depot failed 5 of 5
+# without them and passed 3 of 6 with them). A unit that waits for a sensor to
+# send what it measured makes them once it first did, before the page is asked for
+# again. Each stroke glides to a random point of the view's middle (`over`: the
+# least and most share of each side), then the hand pauses `pause_ms`.
+strokes:
+  count: 3
+  over: [0.3, 0.7]
+  pause_ms: 200

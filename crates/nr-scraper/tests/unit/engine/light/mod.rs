@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use http::header::{CONTENT_ENCODING, CONTENT_TYPE, SET_COOKIE, USER_AGENT};
 use http::{HeaderMap, HeaderValue, Method};
-use nr_shared::model::{ExitBinding, FailureReason, Means, Verb, WarmKey};
+use nr_shared::model::{FailureReason, Means, Verb, WarmKey};
 
 use super::*;
 use crate::engine::equipped::Equipped;
@@ -26,8 +26,6 @@ use crate::interfaces::bundle::{SessionCapture, SessionState};
 use crate::interfaces::tool::{HttpSession, Requester};
 use crate::interfaces::{NetError, Traffic};
 use crate::judge::Judge;
-
-const KEEP_ALIVE: Duration = Duration::from_secs(90);
 
 /// What a scripted response is: a body in chunks, or a send error.
 #[derive(Clone)]
@@ -58,6 +56,8 @@ struct Site {
     replies: HashMap<String, Reply>,
     /// Every request the HTTP client was asked to send, in order.
     sent: Vec<HttpRequest>,
+    /// Whether each visitor's connections are open, a visitor each time the client made new ones.
+    visitors: Vec<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 /// An HTTP client serving scripted replies by URL, from one shared log.
@@ -76,6 +76,70 @@ impl Http {
 
     fn sent(&self) -> Vec<HttpRequest> {
         self.0.lock().unwrap().sent.clone()
+    }
+
+    /// How many visitors' connections the client made.
+    fn visitors(&self) -> usize {
+        self.0.lock().unwrap().visitors.len()
+    }
+
+    /// The proxy or the site closes every connection open.
+    fn close(&self) {
+        for open in &self.0.lock().unwrap().visitors {
+            open.send_replace(false);
+        }
+    }
+}
+
+/// One visitor's connections to the scripted site: open once a request went out on them, until
+/// [`Http::close`].
+#[derive(Clone)]
+struct Connected {
+    http: Http,
+    open: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Connections for Connected {
+    fn session(
+        &self,
+        _ctx: &FetchContext,
+        _: &BrowserIdentity,
+    ) -> Result<Arc<dyn HttpSession>, ScrapeError> {
+        Ok(Arc::new(self.clone()))
+    }
+
+    fn bytes(&self) -> u64 {
+        1 << 10
+    }
+
+    fn closed(&self) -> futures::future::BoxFuture<'static, ()> {
+        let mut open = self.open.subscribe();
+        Box::pin(async move {
+            let _ = open.wait_for(|open| !open).await;
+        })
+    }
+}
+
+#[async_trait]
+impl HttpSession for Connected {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, ScrapeError> {
+        if req.kept_only && !*self.open.borrow() {
+            return Err(ScrapeError::network(
+                NetError::NotKept,
+                "no connection is kept to send it on",
+            ));
+        }
+        let resp = self.http.send(req).await?;
+        self.open.send_replace(true);
+        Ok(resp)
+    }
+
+    fn state(&self) -> Result<SessionState, ScrapeError> {
+        self.http.state()
+    }
+
+    fn cookies_for(&self, url: &str) -> Result<Vec<(String, String)>, ScrapeError> {
+        self.http.cookies_for(url)
     }
 }
 
@@ -136,21 +200,32 @@ impl HttpClient for Http {
         true
     }
 
-    fn session(
-        &self,
-        _ctx: &FetchContext,
-        _: &BrowserIdentity,
-    ) -> Result<Arc<dyn HttpSession>, ScrapeError> {
-        Ok(Arc::new(self.clone()))
-    }
-
-    fn keep_alive(&self) -> Duration {
-        KEEP_ALIVE
+    fn connections(&self) -> Result<Arc<dyn Connections>, ScrapeError> {
+        let open = Arc::new(tokio::sync::watch::Sender::new(false));
+        self.0.lock().unwrap().visitors.push(open.clone());
+        Ok(Arc::new(Connected {
+            http: self.clone(),
+            open,
+        }))
     }
 }
 
 /// One CA for the test process (generating one is not free).
 static CA: LazyLock<(String, String)> = LazyLock::new(crate::net::relay::made_ca::test_ca);
+
+/// Where the scripted renderer's client does its I/O through the relay: a runtime of its own, kept
+/// for the test binary's life. Awaited from a blocking task, which keeps a paused clock from
+/// advancing while the I/O (the relay's answer included) is in flight.
+fn real_io() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
+}
 
 /// What the scripted renderer was given and loaded.
 #[derive(Default)]
@@ -185,6 +260,8 @@ struct Page {
     moves: bool,
     /// Its document with the frames it shows read into it; none: it holds no frame.
     framed: Option<String>,
+    /// Its main thread answers no read of its document.
+    busy: bool,
 }
 
 impl Page {
@@ -199,6 +276,7 @@ impl Page {
             acted: Arc::default(),
             moves: false,
             framed: None,
+            busy: false,
         }
     }
 
@@ -233,6 +311,17 @@ impl Renderer for Page {
     }
     fn lays_out(&self) -> bool {
         false
+    }
+    fn scopes_styles(&self) -> bool {
+        true
+    }
+    /// It connects to the relay from loopback.
+    fn address(&self) -> crate::net::accept::BrowserAddress {
+        crate::net::accept::BrowserAddress::default()
+    }
+    /// It is always there.
+    async fn reach(&self) -> Result<(), ScrapeError> {
+        Ok(())
     }
 
     async fn open(&self, req: RenderRequest<'_>) -> Result<Box<dyn RenderPage>, ScrapeError> {
@@ -273,6 +362,9 @@ impl LivePage for Opened {
         Ok(())
     }
     async fn evaluate(&self, expression: &str) -> Result<serde_json::Value, ScrapeError> {
+        // Answered after a round trip, as a renderer answers: what the page told meanwhile is
+        // heard first.
+        tokio::task::yield_now().await;
         if expression.contains("__nrLocalStorage") {
             return Ok(match (&self.page.storage_report, self.planted) {
                 (Some(report), true) => report.clone(),
@@ -305,6 +397,9 @@ impl LivePage for Opened {
     async fn html(&self, _: &str) -> Result<(Bytes, serde_json::Value), ScrapeError> {
         if self.page.moves {
             return Err(ScrapeError::Moved("read document: gone".into()));
+        }
+        if self.page.busy {
+            return std::future::pending().await;
         }
         Ok((Bytes::from(self.page.html.clone()), serde_json::Value::Null))
     }
@@ -340,15 +435,15 @@ impl Opened {
         if document {
             asked = asked.header("sec-fetch-dest", "document");
         }
-        let resp = asked.send().await.unwrap();
-        let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
-        let body = resp.bytes().await.unwrap();
-        self.page
-            .run
-            .lock()
-            .unwrap()
-            .loads
-            .push((status, headers, body));
+        let loading = async move {
+            let resp = asked.send().await.unwrap();
+            let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+            (status, headers, resp.bytes().await.unwrap())
+        };
+        let loaded = tokio::task::spawn_blocking(move || real_io().block_on(loading))
+            .await
+            .unwrap();
+        self.page.run.lock().unwrap().loads.push(loaded);
     }
 
     #[expect(
@@ -362,11 +457,12 @@ impl Opened {
     }
 }
 
-/// A click is recorded, its target found; the rest is not for this renderer.
+/// A click is recorded as its target's box is read, its target found; the pointer goes where it
+/// is sent; the rest is not for this renderer.
 #[async_trait]
 impl crate::actions::Page for Opened {
-    async fn click(&self, selector: &str) -> Result<(), PageError> {
-        self.did(format!("click {selector}"))
+    fn pointer(&self) -> Option<(f64, f64)> {
+        None
     }
     async fn type_text(&self, _: &str) -> Result<(), PageError> {
         unreachable!("type_text")
@@ -378,13 +474,13 @@ impl crate::actions::Page for Opened {
         unreachable!("wheel")
     }
     async fn pointer_move(&self, _: f64, _: f64) -> Result<(), PageError> {
-        unreachable!("pointer_move")
+        Ok(())
     }
     async fn pointer_down(&self, _: f64, _: f64) -> Result<(), PageError> {
-        unreachable!("pointer_down")
+        Ok(())
     }
     async fn pointer_up(&self, _: f64, _: f64) -> Result<(), PageError> {
-        unreachable!("pointer_up")
+        Ok(())
     }
     async fn find(&self, _: &str, _: Instant) -> Result<crate::actions::Area, PageError> {
         unreachable!("find")
@@ -422,15 +518,26 @@ impl crate::actions::Page for Opened {
     async fn snapshot(&self, _: usize, _: Instant) -> Result<Bytes, PageError> {
         unreachable!("snapshot")
     }
-    async fn read(&self, _: &str) -> Result<serde_json::Value, PageError> {
-        unreachable!("read")
+    /// Only a click's aim: its target's box, and the view's size.
+    async fn read(&self, expression: &str) -> Result<serde_json::Value, PageError> {
+        let at = expression
+            .find("querySelector(")
+            .expect("only a click's aim is read")
+            + "querySelector(".len();
+        let selector: String = serde_json::Deserializer::from_str(&expression[at..])
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        self.did(format!("click {selector}"))?;
+        Ok(serde_json::json!([400.0, 300.0, 100.0, 40.0, 800.0, 600.0]))
     }
 }
 
 #[async_trait]
 impl RenderPage for Opened {
     async fn close(self: Box<Self>) {}
-    async fn goto(&mut self, url: &str) -> Result<(), ScrapeError> {
+    async fn goto(&mut self, url: &str, _: Instant) -> Result<(), ScrapeError> {
         self.page.run.lock().unwrap().url = Some(url.to_string());
         self.commit(url);
         if self.page.loading {
@@ -471,6 +578,7 @@ fn ctx(origin: &str) -> FetchContext {
         job,
         session: None,
         claimed_at_ms: 0,
+        clock: nr_shared::time::Clock::simulated(0),
         files: Vec::new(),
         deadline: tokio::time::Instant::now() + Duration::from_secs(30),
         notes: EngineNotes::default(),
@@ -503,7 +611,7 @@ fn config(dir: &std::path::Path) -> LightConfig {
 fn sizes() -> LightSizes {
     LightSizes {
         steps: nr_testing::machine::places(8),
-        warm_origins: 1 << 20,
+        connections: 1 << 20,
     }
 }
 
@@ -557,18 +665,33 @@ fn shell_site() -> (Http, Page) {
 
 /// The page's whole document (what its engine held of it, then the rest).
 async fn body(page: &mut FetchedPage) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut document = page.take_document();
-    while let Some(chunk) = document.next().await {
-        out.extend_from_slice(&chunk.unwrap_or_else(|_| panic!("body error")));
-    }
-    out
+    let held = page.judged.take().map_or_else(
+        || Held {
+            chunks: Vec::new(),
+            ended: false,
+            judgement: None,
+        },
+        |judged| judged.held,
+    );
+    let rest = std::mem::replace(&mut page.body, futures::stream::empty().boxed());
+    crate::engine::whole(held, rest)
+        .await
+        .unwrap_or_else(|_| panic!("body error"))
+        .to_vec()
 }
 
 fn reason(result: Result<FetchedPage, ScrapeError>) -> FailureReason {
     match result {
         Err(ScrapeError::Failed(f)) => f.reason,
         Err(other) => panic!("unexpected error {other:?}"),
+        Ok(_) => panic!("expected a failure"),
+    }
+}
+
+/// What a step's error comes to, as the runtime takes it.
+fn failed_as(result: Result<FetchedPage, ScrapeError>) -> FailureReason {
+    match result {
+        Err(err) => err.failure(crate::judge::outcome::Attempt::default()).reason,
         Ok(_) => panic!("expected a failure"),
     }
 }
@@ -640,7 +763,7 @@ async fn shell_is_rendered_from_the_document_already_fetched() {
     );
     assert!(sent[1].headers.get(USER_AGENT).is_none());
     // The renderer loaded the final URL through its relay and got that document, whole, from
-    // memory, its headers cleaned, with the session's cookies to put in.
+    // memory, its wire headers cleaned and its cookies kept, with the session's cookies to put in.
     {
         let run = page.run.lock().unwrap();
         assert_eq!(run.url.as_deref(), Some("https://a.com/landed"));
@@ -656,7 +779,8 @@ async fn shell_is_rendered_from_the_document_already_fetched() {
         assert_eq!(run.page_scripts, vec![CORRECTIONS.to_string()]);
         let (status, headers, doc) = &run.loads[0];
         assert_eq!((*status, doc.as_ref()), (200, shell.as_bytes()));
-        assert!(headers.get(CONTENT_ENCODING).is_none() && headers.get(SET_COOKIE).is_none());
+        assert!(headers.get(CONTENT_ENCODING).is_none());
+        assert_eq!(headers[SET_COOKIE], "sid=1");
         assert_eq!(headers[CONTENT_TYPE], "text/html");
         assert_eq!(run.loads[1].2, Bytes::from_static(b"1"));
     }
@@ -714,20 +838,24 @@ async fn a_steps_traffic_is_its_document_and_every_request_its_page_sent_with_th
     body(&mut fetched).await;
 
     // The document and the page's script went through the step's session, each counted as the
-    // client was handed it and as its reply came back whole.
+    // client was handed it and as its reply came back whole: as a step's session sending them
+    // again counts them.
     let sent = http.sent();
     assert_eq!(sent.len(), 2);
-    let recount = Traffic::default();
-    let session = traffic::CountedSession::new(Arc::new(http.clone()), recount.clone());
+    let recount = self::ctx("https://a.com");
+    let connections = http.connections().unwrap();
+    let session = identity::open(&recount, &http, connections.as_ref())
+        .unwrap()
+        .session;
     for req in sent {
         let resp = session.send(req).await.unwrap();
         resp.body.for_each(|_| async {}).await;
     }
-    assert!(recount.bytes() > SHELL.len() as u64 + 500);
-    assert_eq!(ctx.traffic.bytes(), recount.bytes());
+    assert!(recount.traffic.bytes() > SHELL.len() as u64 + 500);
+    assert_eq!(ctx.traffic.bytes(), recount.traffic.bytes());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_step_with_actions_renders_a_whole_page_and_acts_on_it() {
     let http = Http::default().reply(PAGE, html(&article()));
     let page = Page::new(article().concat(), Vec::new());
@@ -760,7 +888,7 @@ async fn a_render_is_taken_only_with_the_sessions_local_storage_in_it() {
         "https://a.com",
         0,
         SessionCapture {
-            identity: (*built_in_identity()).clone(),
+            identity: (*identity::built_in()).clone(),
             asked_hints: BTreeMap::default(),
             state,
         },
@@ -916,6 +1044,82 @@ async fn a_render_still_loading_at_its_time_fails_naming_the_rule() {
     );
 }
 
+/// The page's time is up with it still loading: the step fails there, and nothing more is done on
+/// the page.
+#[tokio::test(start_paused = true)]
+async fn a_render_still_loading_at_its_time_is_not_acted_on() {
+    let (http, _) = shell_site();
+    let page = Page {
+        loading: true,
+        ..Page::new(article().concat(), Vec::new())
+    };
+    let mut ctx = ctx("https://a.com");
+    ctx.job.actions = vec![nr_shared::model::Action::Click {
+        selector: "#more".into(),
+        optional: false,
+    }];
+    let started = Instant::now();
+    let failed = light(&http, Some(&page)).fetch(&ctx).await;
+    let cap = crate::judge::judges::base().set().ready().most();
+    assert_eq!(started.elapsed(), cap, "at its cap, not later");
+    assert_eq!(reason(failed), FailureReason::NotWhole);
+    assert!(page.acted().is_empty(), "{:?}", page.acted());
+}
+
+/// A page still loading at its time whose main thread answers no read of it is the site's page not
+/// whole, named by what held it, not a render the engine could not make.
+#[tokio::test(start_paused = true)]
+async fn a_render_still_loading_at_its_time_that_answers_no_read_is_not_whole() {
+    let (http, _) = shell_site();
+    let page = Page {
+        loading: true,
+        busy: true,
+        ..Page::new(article().concat(), Vec::new())
+    };
+    let started = Instant::now();
+    let failed = light(&http, Some(&page)).fetch(&ctx("https://a.com")).await;
+    let cap = crate::judge::judges::base().set().ready().most();
+    let waited = cap + ready::READ_TIME;
+    assert_eq!(started.elapsed(), waited, "the page's time and the read's");
+    let Err(ScrapeError::Failed(f)) = failed else {
+        panic!("expected a step failure");
+    };
+    assert_eq!(f.reason, FailureReason::NotWhole);
+    assert_eq!(
+        f.message,
+        format!(
+            "page still incomplete when its time to become ready ({} ms) ran out, {} ms after \
+             its first document's commit: rule `live-document-loading` still held (document_loaded false)",
+            cap.as_millis(),
+            waited.as_millis()
+        )
+    );
+}
+
+/// A page at rest whose main thread then answers no read of it is a render the engine could not
+/// make.
+#[tokio::test(start_paused = true)]
+async fn a_render_at_rest_that_answers_no_read_needs_a_heavier_scraper() {
+    let (http, _) = shell_site();
+    let page = Page {
+        busy: true,
+        ..Page::new(article().concat(), Vec::new())
+    };
+    let started = Instant::now();
+    let failed = light(&http, Some(&page)).fetch(&ctx("https://a.com")).await;
+    let cap = crate::judge::judges::base().set().ready().most();
+    assert_eq!(
+        started.elapsed(),
+        cap + ready::READ_TIME,
+        "the page's time and the read's"
+    );
+    let Err(ScrapeError::Failed(f)) = failed else {
+        panic!("expected a step failure");
+    };
+    assert_eq!(f.reason, FailureReason::RenderFailed);
+    assert_eq!(f.message, "the page responded to nothing past its time");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_render_still_loading_near_the_steps_deadline_fails_in_the_steps_time() {
     let (http, _) = shell_site();
@@ -1005,7 +1209,7 @@ async fn an_own_request_of_a_rendered_page_reaches_the_judge_and_a_rule_of_it_de
         ("own-data-refused-with-a-reason", Means::Blocked)
     );
     assert_eq!(
-        ctx.notes.noted().verdict.and_then(|v| v.rule).as_deref(),
+        ctx.notes.noted().verdict().and_then(|v| v.rule).as_deref(),
         Some("own-data-refused-with-a-reason")
     );
 
@@ -1134,8 +1338,96 @@ async fn a_pdf_is_fetched_as_its_kind_and_never_rendered() {
     }
 }
 
+/// Owner, 2026-12-08: a reply taken as it was sent, which nothing parses, has its document whole
+/// and parsed at its body's end, not at its head: a body that trickles in past the step's bound
+/// makes it late.
+#[tokio::test]
+async fn a_reply_taken_as_sent_is_its_document_parsed_at_its_bodys_end() {
+    const PDF: &str = "%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n";
+    let pdf = data(200, &[("content-type", "application/pdf")], PDF);
+    // Longer than what is held back to judge it, and a page whose whole body was held.
+    for (reply, held_whole) in [
+        (html(&article_of(20_000)), false),
+        (pdf, false),
+        (html(&[article().concat()]), true),
+    ] {
+        let http = Http::default().reply(PAGE, reply);
+        let renderer = Page::new("unused", Vec::new());
+        let ctx = ctx("https://a.com");
+        let mut page = light(&http, Some(&renderer)).fetch(&ctx).await.unwrap();
+        assert!(!renderer.rendered());
+        let noted = ctx.notes.noted();
+        assert!(noted.document_came, "its reply's head came");
+        assert_eq!(
+            noted.document_parsed.is_some(),
+            held_whole,
+            "parsed once its body came whole"
+        );
+        body(&mut page).await;
+        assert!(ctx.notes.noted().document_parsed.is_some(), "its body read");
+    }
+}
+
+/// A rendered page's document is parsed at the renderer's DOMContentLoaded, as a browser's.
+#[tokio::test]
+async fn a_rendered_document_is_parsed_at_the_renderers_dom_content_loaded() {
+    let (http, page) = shell_site();
+    let ctx = ctx("https://a.com");
+    light(&http, Some(&page)).fetch(&ctx).await.unwrap();
+    assert!(page.rendered());
+    assert!(ctx.notes.noted().document_parsed.is_some());
+}
+
+/// A document the renderer never finishes parsing is never parsed, its reply's head come though.
 #[tokio::test(start_paused = true)]
-async fn origin_is_warm_only_after_success_and_while_the_connection_is_kept() {
+async fn a_rendered_document_never_parsed_is_not() {
+    let (http, _) = shell_site();
+    let page = Page {
+        loading: true,
+        ..Page::new(article().concat(), Vec::new())
+    };
+    let ctx = ctx("https://a.com");
+    let failed = light(&http, Some(&page)).fetch(&ctx).await;
+    assert_eq!(reason(failed), FailureReason::NotWhole);
+    let noted = ctx.notes.noted();
+    assert!(noted.document_came && noted.document_parsed.is_none());
+}
+
+/// A warm route's step on `origin`.
+fn warm(origin: &str) -> FetchContext {
+    let mut ctx = ctx(origin);
+    ctx.job.route = nr_shared::model::Route::Warm {
+        instance: "light-a-1".into(),
+    };
+    ctx
+}
+
+/// A step of the session stored under `storage_key`, on `origin`.
+fn of_session(origin: &str, storage_key: &str) -> FetchContext {
+    let mut ctx = ctx(origin);
+    ctx.job.route = nr_shared::model::Route::Session(nr_shared::model::SessionRef {
+        storage_key: storage_key.into(),
+        scraper: nr_shared::model::ScraperKind::from_static("heavy-a"),
+        created_at_ms: 0,
+        expires_at_ms: u64::MAX,
+        proven: false,
+    });
+    ctx.session = Some(Arc::new(crate::interfaces::bundle::SessionBundle::new(
+        origin,
+        0,
+        SessionCapture {
+            identity: (*identity::built_in()).clone(),
+            asked_hints: BTreeMap::default(),
+            state: SessionState::default(),
+        },
+    )));
+    ctx
+}
+
+/// A new visitor's connections are its origin's warm state once its step went well, listed until
+/// a warm route takes them; a step that failed keeps none.
+#[tokio::test(start_paused = true)]
+async fn a_new_visitors_connections_are_kept_as_its_origins_warm_state_once_it_went_well() {
     let http = Http::default()
         .reply(PAGE, html(&article()))
         .reply("https://b.com/x", html(&article()));
@@ -1143,39 +1435,32 @@ async fn origin_is_warm_only_after_success_and_while_the_connection_is_kept() {
 
     let failed = engine.fetch(&ctx("https://b.com")).await.unwrap();
     drop(failed);
+    assert!(engine.warm().is_empty(), "a step that failed keeps none");
     let mut page = engine.fetch(&ctx("https://a.com")).await.unwrap();
+    assert!(engine.warm().is_empty(), "not until it went well");
     page.release.take().unwrap().finish(true);
     // Warm on its origin through the exit its step went out through, the local seed, since the step
     // was claimed.
-    assert_eq!(
-        engine.warm(),
-        vec![WarmKey {
-            origin: "https://a.com".into(),
-            exit: Some(ExitBinding {
-                proxy: ctx("https://a.com").job.proxy.unwrap(),
-                bound_at_ms: 0,
-            }),
-        }]
-    );
+    let listed = vec![WarmKey {
+        origin: "https://a.com".into(),
+        exit: ctx("https://a.com").job.proxy,
+    }];
+    assert_eq!(engine.warm(), listed);
 
-    tokio::time::advance(KEEP_ALIVE).await;
-    assert!(engine.warm().is_empty());
+    let mut page = engine.fetch(&warm("https://a.com")).await.unwrap();
+    assert!(engine.warm().is_empty(), "taken while its step runs");
+    page.release.take().unwrap().finish(true);
+    assert_eq!(engine.warm(), listed, "kept again once it went well");
 }
 
+/// A warm route's document goes out on the connections kept, never on new ones in their place:
+/// with them closed, the step is told it had no warm state, and the state is gone.
 #[tokio::test(start_paused = true)]
-async fn a_warm_route_on_a_kept_origin_is_told_warm_and_fails_on_one_not_kept() {
+async fn a_warm_route_runs_on_the_kept_connections_and_fails_once_they_closed() {
     let http = Http::default().reply(PAGE, html(&article()));
     let engine = light(&http, None);
-    let warm = || {
-        let mut ctx = ctx("https://a.com");
-        ctx.job.route = nr_shared::model::Route::Warm {
-            instance: "light-a-1".into(),
-        };
-        ctx
-    };
-    // Never run on a fresh connection in its place.
     assert_eq!(
-        reason(engine.fetch(&warm()).await),
+        reason(engine.fetch(&warm("https://a.com")).await),
         FailureReason::NoParkedPage,
         "the origin was not kept yet"
     );
@@ -1189,18 +1474,223 @@ async fn a_warm_route_on_a_kept_origin_is_told_warm_and_fails_on_one_not_kept() 
         "a new visitor's route"
     );
     page.release.take().unwrap().finish(true);
-    let kept = warm();
-    engine.fetch(&kept).await.unwrap();
+    let kept = warm("https://a.com");
+    let mut page = engine.fetch(&kept).await.unwrap();
     assert_eq!(
         kept.notes.noted().state,
         nr_shared::model::RouteState::Warm,
-        "the origin's kept connection"
+        "the origin's kept connections"
+    );
+    assert_eq!(http.visitors(), 1, "no new connections made for it");
+    assert!(http.sent()[1].kept_only, "its document only on them");
+    page.release.take().unwrap().finish(true);
+
+    http.close();
+    assert_eq!(
+        failed_as(engine.fetch(&warm("https://a.com")).await),
+        FailureReason::NoParkedPage,
+        "the connections kept were closed"
+    );
+    assert_eq!(http.sent().len(), 2, "nothing sent");
+    assert!(engine.warm().is_empty(), "nor listed any longer");
+}
+
+/// A warm state lasts while one of its connections is open (r19: listed 8.5 minutes after its exits
+/// had closed them, 60 warm routes ended `no_parked_page` at once): once the proxy or the site
+/// closed the last, it is withdrawn, told by the close itself with no time passing, before any warm
+/// route is planned on it, and nothing is sent to learn it.
+#[tokio::test(start_paused = true)]
+async fn a_kept_connection_the_peer_closes_withdraws_its_warm_state() {
+    let http = Http::default().reply(PAGE, html(&article()));
+    let engine = light(&http, None);
+    let changes = engine.warm_changes();
+    let mut page = engine.fetch(&ctx("https://a.com")).await.unwrap();
+    page.release.take().unwrap().finish(true);
+    changes.heard().await;
+    assert_eq!(engine.warm().len(), 1, "listed while its connection is open");
+
+    let at = Instant::now();
+    http.close();
+    let heard = tokio::time::timeout(Duration::from_secs(1), changes.heard()).await;
+    assert!(heard.is_ok() && Instant::now() == at, "told at the close");
+    assert!(engine.warm().is_empty(), "withdrawn");
+    assert_eq!(http.sent().len(), 1, "nothing sent to learn it");
+    assert_eq!(
+        reason(engine.fetch(&warm("https://a.com")).await),
+        FailureReason::NoParkedPage,
+        "none kept"
+    );
+}
+
+/// A session's steps go out on the connections its last step that went well kept, which no other
+/// visitor takes, nor are they listed as a warm state.
+#[tokio::test(start_paused = true)]
+async fn a_sessions_steps_share_their_connections_and_no_other_visitor_takes_them() {
+    let http = Http::default().reply(PAGE, html(&article()));
+    let engine = light(&http, None);
+    let mut page = engine
+        .fetch(&of_session("https://a.com", "s1"))
+        .await
+        .unwrap();
+    page.release.take().unwrap().finish(true);
+    assert!(engine.warm().is_empty(), "a session's connections are its own");
+    assert_eq!(
+        reason(engine.fetch(&warm("https://a.com")).await),
+        FailureReason::NoParkedPage
     );
 
-    tokio::time::advance(KEEP_ALIVE).await;
-    assert_eq!(
-        reason(engine.fetch(&warm()).await),
-        FailureReason::NoParkedPage,
-        "no longer kept"
+    let mut page = engine.fetch(&ctx("https://a.com")).await.unwrap();
+    page.release.take().unwrap().finish(true);
+    assert_eq!(http.visitors(), 2, "a new visitor's are new");
+    let mut page = engine
+        .fetch(&of_session("https://a.com", "s1"))
+        .await
+        .unwrap();
+    page.release.take().unwrap().finish(true);
+    engine
+        .fetch(&of_session("https://a.com", "s2"))
+        .await
+        .unwrap();
+    assert_eq!(http.visitors(), 3, "the session's own again, another's new");
+}
+
+/// A page never rendered whose parses read how it looks is read whole, and the style sheets it
+/// links to fetched through its session as the page would ask them, since nothing else loaded
+/// them; one not had is left out and noted.
+#[tokio::test(start_paused = true)]
+async fn the_sheets_of_a_page_never_rendered_are_fetched_as_the_page_would() {
+    let document = article().concat().replace(
+        "<head>",
+        r#"<head><link rel="stylesheet" href="/s.css"><link rel="stylesheet" href="/gone.css">"#,
     );
+    let mut css = HeaderMap::new();
+    css.insert(CONTENT_TYPE, HeaderValue::from_static("text/css"));
+    let http = Http::default()
+        .reply(PAGE, html(std::slice::from_ref(&document)))
+        .reply(
+            "https://a.com/s.css",
+            Reply::Ok {
+                status: 200,
+                headers: css,
+                final_url: None,
+                chunks: vec!["p{color:red}".into()],
+            },
+        );
+    let mut looks = ctx("https://a.com");
+    looks.job.sheets = true;
+    let mut page = light(&http, None).fetch(&looks).await.unwrap();
+    assert_eq!(page.sheets.len(), 1);
+    assert_eq!(page.sheets[0].url, "https://a.com/s.css");
+    assert_eq!(page.sheets[0].body, "p{color:red}");
+    assert_eq!(body(&mut page).await, document.as_bytes());
+    let asked = http
+        .sent()
+        .into_iter()
+        .find(|r| r.url == "https://a.com/s.css")
+        .expect("the sheet was asked for");
+    assert_eq!(asked.headers["sec-fetch-dest"], "style");
+    assert_eq!(asked.headers["referer"], PAGE);
+    let notes = looks.notes.noted().notes;
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].starts_with("style sheet https://a.com/gone.css left out: its request failed")
+    );
+
+    // A step none of whose parses reads how the page looks asks for no sheet.
+    let http = Http::default().reply(PAGE, html(&[document]));
+    let page = light(&http, None)
+        .fetch(&ctx("https://a.com"))
+        .await
+        .unwrap();
+    assert!(page.sheets.is_empty());
+    assert_eq!(http.sent().len(), 1);
+}
+
+/// A rendered page's style sheets are those its relay brought the renderer: one the renderer's load
+/// of failed, or that it never asked for, is left out and noted, never fetched again (owner,
+/// 2026-12-08).
+#[tokio::test(start_paused = true)]
+async fn the_sheets_of_a_rendered_page_are_those_its_renderer_loaded() {
+    let rendered = article().concat().replace(
+        "<head>",
+        r#"<head><link rel="stylesheet" href="/s.css"><link rel="stylesheet" href="/gone.css"><link rel="stylesheet" href="/never.css">"#,
+    );
+    let mut css = HeaderMap::new();
+    css.insert(CONTENT_TYPE, HeaderValue::from_static("text/css"));
+    // The site answers the sheet; `/gone.css` it never answers.
+    let http = Http::default().reply(PAGE, html(&[SHELL.into()])).reply(
+        "https://a.com/s.css",
+        Reply::Ok {
+            status: 200,
+            headers: css,
+            final_url: None,
+            chunks: vec!["p{color:red}".into()],
+        },
+    );
+    let renderer = Page::new(
+        rendered,
+        vec!["https://a.com/s.css", "https://a.com/gone.css"],
+    );
+    let mut looks = ctx("https://a.com");
+    looks.job.sheets = true;
+    let page = light(&http, Some(&renderer)).fetch(&looks).await.unwrap();
+    assert!(renderer.rendered());
+    assert_eq!(page.sheets.len(), 1);
+    assert_eq!(page.sheets[0].url, "https://a.com/s.css");
+    assert_eq!(page.sheets[0].body, "p{color:red}");
+    // Each asked once, by the renderer; the one it did not ask for, never.
+    let asked = |url: &str| http.sent().iter().filter(|r| r.url == url).count();
+    assert_eq!(asked("https://a.com/s.css"), 1);
+    assert_eq!(asked("https://a.com/gone.css"), 1);
+    assert_eq!(asked("https://a.com/never.css"), 0);
+    let notes: Vec<String> = looks
+        .notes
+        .noted()
+        .notes
+        .into_iter()
+        .filter(|n| n.starts_with("style sheet "))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "style sheet https://a.com/gone.css left out: the page's request failed",
+            "style sheet https://a.com/never.css left out: the page did not load it",
+        ]
+    );
+}
+
+#[test]
+fn declared() {
+    use crate::content::CONTENT;
+    use strum::VariantArray as _;
+
+    let plain = declaration(None);
+    assert_eq!(plain.class(), Some(EngineClass::Http), "no renderer: plain HTTP");
+    assert_eq!(
+        plain.features(),
+        [Feature::Proxy, Feature::Session, Feature::WarmPages]
+    );
+    assert_eq!(plain.outputs, vec![CONTENT]);
+    assert_eq!(
+        plain.kinds().len(),
+        Kind::ALL.len(),
+        "it fetches every kind"
+    );
+    assert!(plain.acts().is_empty());
+    let rendering = declaration(Some(&verbs(Verb::VARIANTS)));
+    assert_eq!(rendering.class(), Some(EngineClass::Light));
+    assert!(rendering.features().contains(&Feature::Render));
+    assert!(rendering.acts().contains(&Verb::Click));
+    assert!(!rendering.acts().contains(&Verb::Reload));
+    assert!(!rendering.acts().contains(&Verb::Visit));
+}
+
+#[test]
+fn a_renderer_runs_no_reload_and_no_visit() {
+    use strum::VariantArray as _;
+
+    let verbs = verbs(Verb::VARIANTS);
+    assert!(verbs.contains(&Verb::Click));
+    assert!(!verbs.contains(&Verb::Reload));
+    assert!(!verbs.contains(&Verb::Visit));
 }

@@ -6,7 +6,7 @@
 )]
 
 use nr_shared::model::{
-    Artifact, CountryChoice, Format, LiveState, ScraperKind, TaskId, TaskResult, TaskSpec,
+    Artifact, Country, CountryChoice, Format, LiveState, ScraperKind, TaskId, TaskResult, TaskSpec,
 };
 use nr_shared::records::{Db, migrator};
 use nr_shared::tasks::TaskSnapshot;
@@ -92,11 +92,11 @@ pub fn spec(id: TaskId) -> TaskSpec {
         id,
         type_spec: nr_shared::model::TaskTypeSpec::Scrape,
         parent: None,
-        url: "http://nr-bench-origin/page.html".into(),
-        original_url: "http://nr-bench-origin/page.html".into(),
-        origin: "http://nr-bench-origin".into(),
+        url: Some("http://nr-bench-origin/page.html".into()),
+        original_url: Some("http://nr-bench-origin/page.html".into()),
+        origin: Some("http://nr-bench-origin".into()),
         formats: vec![Format::parse("text-a").unwrap()],
-        country: "US".into(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions: vec![],
         selectors: std::collections::BTreeMap::new(),
@@ -104,6 +104,7 @@ pub fn spec(id: TaskId) -> TaskSpec {
         traffic_limit_bytes: nr_shared::tasks::TRAFFIC_LIMIT_BYTES,
         created_at_ms: 1_790_000_000_000,
         reply_to: None,
+        max_age_ms: 0,
     }
 }
 
@@ -121,6 +122,8 @@ pub fn succeeded(id: TaskId) -> TaskResult {
         total_ms: 120,
         pages: Vec::new(),
         not_made: Vec::new(),
+        results: Vec::new(),
+        served_from: None,
     }
 }
 
@@ -142,9 +145,6 @@ pub fn snapshot(spec: &TaskSpec, result: &TaskResult) -> TaskSnapshot {
         traffic_bytes: 0,
         child_ends: Vec::new(),
         parent_state: None,
-        leader: None,
-        replied: None,
-        followers: Vec::new(),
     }
 }
 

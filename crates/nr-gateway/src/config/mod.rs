@@ -19,8 +19,10 @@ pub struct Config {
     pub addr: SocketAddr,
     /// The longest a forwarded request's answer is waited for.
     pub forward_timeout: Duration,
-    /// API and MCP requests processed at once.
+    /// API and MCP requests processed at once, but the files uploaded to be parsed.
     pub in_flight: usize,
+    /// Files uploaded to be parsed (`POST /v1/parse`) forwarded at once.
+    pub uploads_in_flight: usize,
     /// Extra hostnames or authorities accepted by the MCP transport.
     pub mcp_allowed_hosts: Vec<String>,
 }
@@ -73,6 +75,7 @@ impl Config {
             addr: s.addr,
             forward_timeout: Duration::from_millis(s.forward_timeout_ms),
             in_flight: machine::in_flight(machine),
+            uploads_in_flight: machine::uploads_in_flight(machine),
             mcp_allowed_hosts: s.mcp_allowed_hosts,
         })
     }

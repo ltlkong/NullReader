@@ -33,6 +33,12 @@ wreq-util = { workspace = true, features = ["emulation-serde", "emulation-compre
 # wreq's HTTP/2 layer, for its error type: a stream the site reset
 # (`src/wreq/fetch/errors.rs`).
 http2.workspace = true
+# The connector layer that keeps a request to the connections open
+# (`src/wreq/fetch/connections.rs`).
+tower.workspace = true
+# wreq's protocol layer, for its executor trait: the client's tasks counted
+# while they run, its connections' among them (`src/wreq/fetch/connections.rs`).
+wreq-proto.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

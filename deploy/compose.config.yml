@@ -21,4 +21,9 @@ services:
     environment:
       NR_CONFIG: /etc/nullreader.yaml
       NR_RELAY_HOST: auto
+  scraper-wreqmoli:
+    <<: *runtime-config
+    environment:
+      NR_CONFIG: /etc/nullreader.yaml
+      NR_RELAY_HOST: auto
   scraper-chrome: *runtime-config

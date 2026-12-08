@@ -7,7 +7,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::bus::{BusError, Heard};
+use crate::stores::{BusError, Heard};
 
 /// Sets of `a.txt` and `b.txt`, merged into one line per document.
 struct Lines;
@@ -21,7 +21,7 @@ impl SeedKind for Lines {
     fn merge(sets: &[NamedSet]) -> Result<String, String> {
         let mut merged = String::new();
         for set in sets {
-            for (doc, text) in &set.docs {
+            for (doc, text) in &set.files {
                 if text.contains("bad") {
                     return Err(format!("{}/{doc}: it says bad", set.name));
                 }
@@ -42,7 +42,7 @@ impl SeedKind for Lines {
 
 /// A directory of the test's own holding `docs`.
 fn dir(docs: &[(&str, &str)]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nr-seed-{}", uuid::Uuid::now_v7()));
+    let dir = std::env::temp_dir().join(format!("nr-seed-{}", crate::time::Clock::Wall.new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, text) in docs {
         std::fs::write(dir.join(name), text).unwrap();
@@ -60,7 +60,7 @@ fn set_dir(name: &str, dir: &Path) -> SetDir {
 fn named(name: &str, docs: &[(&str, &str)]) -> NamedSet {
     NamedSet {
         name: name.into(),
-        docs: docs
+        files: docs
             .iter()
             .map(|(n, t)| (n.to_string(), t.to_string()))
             .collect(),
@@ -356,19 +356,18 @@ fn configured_sets_have_valid_names_written_once() {
 #[tokio::test]
 async fn a_listing_is_the_sets_as_stored_in_their_order() {
     let (store, seeds, ..) = world();
-    assert_eq!(SetsListed::of(&stored(&store)).unwrap(), None);
-    let (version, _) = written(seeds.start().await.unwrap());
-    let listed = SetsListed::of(&stored(&store)).unwrap().unwrap();
-    assert_eq!(listed.version, version);
-    let names: Vec<&str> = listed.sets.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(listed(&stored(&store)).unwrap(), None);
+    seeds.start().await.unwrap();
+    let sets = listed(&stored(&store)).unwrap().unwrap();
+    let names: Vec<&str> = sets.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["one", "two"]);
-    assert_eq!(listed.sets[1].files, named("two", &[("a.txt", "2a")]).docs);
+    assert_eq!(sets[1], named("two", &[("a.txt", "2a")]));
 }
 
 #[tokio::test]
 async fn a_reader_does_not_start_without_sets_that_check() {
     let store = MemorySeedStore::new();
-    let err = load::<Lines>(&store).await.unwrap_err().to_string();
+    let err = Held::<Lines>::load(&store).await.unwrap_err().to_string();
     assert!(
         err.contains("no lines seed set in the store") && err.contains("worker.seeds.lines"),
         "{err}"
@@ -378,54 +377,65 @@ async fn a_reader_does_not_start_without_sets_that_check() {
         .start()
         .await
         .unwrap();
-    let err = load::<Lines>(&store).await.unwrap_err().to_string();
+    let err = Held::<Lines>::load(&store).await.unwrap_err().to_string();
     assert_eq!(err, "the lines seed sets do not check: it is raw");
-}
-
-/// What a holder put, in order.
-type Put = Arc<Mutex<Vec<usize>>>;
-
-fn holder(
-    store: &MemorySeedStore,
-    version: Option<String>,
-) -> (HeldSet<Lines, MemorySeedStore>, Put) {
-    let put = Put::default();
-    let into = put.clone();
-    let holder = HeldSet::new(store.clone(), version, move |n| {
-        into.lock().unwrap().push(n);
-    });
-    (holder, put)
 }
 
 #[tokio::test]
 async fn a_holder_takes_new_sets_and_keeps_its_own_when_they_do_not_check() {
     let (store, seeds, ..) = world();
     seeds.start().await.unwrap();
-    let (n, version) = load::<Lines>(&store).await.unwrap();
-    assert_eq!(n, 3);
-    let (mut holder, put) = holder(&store, version);
+    let (held, mut taker) = Held::<Lines>::hold(store.clone()).await.unwrap();
+    assert_eq!(*held.now(), 3);
+    assert!(taker.takes(Lines::NAME) && !taker.takes("other"));
 
     // The same stamp: nothing is taken.
-    holder.take().await;
-    assert!(put.lock().unwrap().is_empty());
+    taker.take().await;
+    assert_eq!(*held.now(), 3);
 
     upload(&store, named("two", &[])).await.unwrap();
-    holder.take().await;
-    assert_eq!(*put.lock().unwrap(), [2]);
+    taker.take().await;
+    assert_eq!(*held.now(), 2);
 
     // Refused until they change again.
     for refused in [("a.txt", "raw"), ("a.txt", "bad"), ("c.txt", "x")] {
-        let refused = upload(&store, named("two", &[refused])).await.unwrap();
-        holder.take().await;
-        assert_eq!(*put.lock().unwrap(), [2]);
-        assert_eq!(holder.version(), Some(refused.as_str()));
-        holder.take().await;
+        upload(&store, named("two", &[refused])).await.unwrap();
+        taker.take().await;
+        assert_eq!(*held.now(), 2);
+        taker.take().await;
     }
     upload(&store, named("two", &[("a.txt", "x")]))
         .await
         .unwrap();
-    holder.take().await;
-    assert_eq!(*put.lock().unwrap(), [2, 3]);
+    taker.take().await;
+    assert_eq!(*held.now(), 3);
+}
+
+#[tokio::test]
+async fn sets_that_check_are_taken_only_once_accepted_and_read_again_until_then() {
+    let (store, seeds, ..) = world();
+    seeds.start().await.unwrap();
+    let (_, version) = Held::<Lines>::load(&store).await.unwrap();
+    let mut following = Following::<Lines, _>::new(store.clone(), version.clone());
+    assert!(following.changed().await.is_none(), "the same stamp");
+
+    let newer = upload(&store, named("two", &[])).await.unwrap();
+    let changed = following.changed().await.expect("newer sets");
+    assert_eq!(*changed.held(), 2);
+    // Not accepted: still those in use, and read again.
+    assert_eq!(following.taken(), version.as_deref());
+    let changed = following.changed().await.expect("read again");
+    assert_eq!(following.accept(changed), 2);
+    assert_eq!(following.taken(), Some(newer.as_str()));
+    assert!(following.changed().await.is_none());
+
+    // Sets that do not check by themselves stay refused until they change again.
+    let refused = upload(&store, named("two", &[("a.txt", "bad")]))
+        .await
+        .unwrap();
+    assert!(following.changed().await.is_none());
+    assert_eq!(following.taken(), Some(refused.as_str()));
+    assert!(following.changed().await.is_none());
 }
 
 /// A store that cannot be reached.
@@ -441,33 +451,20 @@ impl SeedStore for Unreached {
         Err(BusError::Unreached("connection refused".into()))
     }
 
-    async fn sets(
-        &self,
-        _: &str,
-        _: &[String],
-    ) -> Result<(Option<String>, Vec<Option<String>>), BusError> {
-        Err(BusError::Unreached("connection refused".into()))
-    }
-
     async fn swap(&self, _: &str, _: &Swap<'_>) -> Result<bool, BusError> {
         Err(BusError::Unreached("connection refused".into()))
     }
 
-    fn follow(&self, _: CancellationToken, _: crate::bus::Hear<String>) {}
+    fn follow(&self, _: CancellationToken, _: crate::stores::Hear<String>) {}
 }
 
 #[tokio::test]
 async fn a_holder_that_reads_no_new_set_says_so_as_an_error_and_keeps_its_own() {
     let errors = nr_testing::logs::errors();
     // None stored: the store lost what the holder read.
-    let (mut emptied, put) = holder(&MemorySeedStore::new(), Some("1".into()));
-    emptied.take().await;
-    assert!(put.lock().unwrap().is_empty());
-    assert_eq!(
-        emptied.version(),
-        Some("1"),
-        "read again at the next change"
-    );
+    let mut emptied = Following::<Lines, _>::new(MemorySeedStore::new(), Some("1".into()));
+    assert!(emptied.changed().await.is_none());
+    assert_eq!(emptied.taken(), Some("1"), "read again at the next change");
     assert!(
         errors.said(&["seed set: none stored", "kind=lines"]),
         "{:?}",
@@ -475,11 +472,9 @@ async fn a_holder_that_reads_no_new_set_says_so_as_an_error_and_keeps_its_own() 
     );
 
     // The store not read.
-    let mut unread = HeldSet::<Lines, _>::new(Unreached, Some("1".into()), |_| {
-        panic!("nothing new was read")
-    });
-    unread.take().await;
-    assert_eq!(unread.version(), Some("1"));
+    let mut unread = Following::<Lines, _>::new(Unreached, Some("1".into()));
+    assert!(unread.changed().await.is_none());
+    assert_eq!(unread.taken(), Some("1"));
     assert!(
         errors.said(&[
             "the store was not read",
@@ -492,13 +487,12 @@ async fn a_holder_that_reads_no_new_set_says_so_as_an_error_and_keeps_its_own() 
     // Sets that do not check are not taken, and said so with the set.
     let (store, seeds, ..) = world();
     seeds.start().await.unwrap();
-    let (_, version) = load::<Lines>(&store).await.unwrap();
-    let (mut holder, put) = holder(&store, version);
+    let (held, mut taker) = Held::<Lines>::hold(store.clone()).await.unwrap();
     upload(&store, named("two", &[("a.txt", "bad")]))
         .await
         .unwrap();
-    holder.take().await;
-    assert!(put.lock().unwrap().is_empty());
+    taker.take().await;
+    assert_eq!(*held.now(), 3);
     assert!(
         errors.said(&["does not check: not taken", "error=two/a.txt: it says bad"]),
         "{:?}",
@@ -511,12 +505,36 @@ struct Counting(&'static [&'static str], Arc<Mutex<usize>>);
 
 #[async_trait::async_trait]
 impl Take for Counting {
-    fn kinds(&self) -> &[&'static str] {
-        self.0
+    fn takes(&self, kind: &str) -> bool {
+        self.0.contains(&kind)
     }
 
     async fn take(&mut self) {
         *self.1.lock().unwrap() += 1;
+    }
+}
+
+/// A holder's taker that tells what it holds each time that changes.
+struct Told {
+    taker: Box<dyn Take>,
+    held: Held<Lines>,
+    told: usize,
+    put: tokio::sync::mpsc::UnboundedSender<usize>,
+}
+
+#[async_trait::async_trait]
+impl Take for Told {
+    fn takes(&self, kind: &str) -> bool {
+        self.taker.takes(kind)
+    }
+
+    async fn take(&mut self) {
+        self.taker.take().await;
+        let now = *self.held.now();
+        if now != self.told {
+            self.told = now;
+            self.put.send(now).unwrap();
+        }
     }
 }
 
@@ -531,8 +549,15 @@ async fn settle() {
 async fn a_change_reaches_the_takers_of_its_kind_when_heard_and_nothing_polls() {
     let (store, seeds, ..) = world();
     seeds.start().await.unwrap();
-    let (_, version) = load::<Lines>(&store).await.unwrap();
-    let (holder, put) = holder(&store, version);
+    let (held, taker) = Held::<Lines>::hold(store.clone()).await.unwrap();
+    // What the holder holds, told as it changes: its sets compile off the runtime's threads.
+    let (put, mut taken) = tokio::sync::mpsc::unbounded_channel();
+    let holder = Told {
+        taker,
+        held,
+        told: 3,
+        put,
+    };
     let (others, both) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
     let takers: Vec<Box<dyn Take>> = vec![
         Box::new(holder),
@@ -548,12 +573,12 @@ async fn a_change_reaches_the_takers_of_its_kind_when_heard_and_nothing_polls() 
     tokio::time::advance(std::time::Duration::from_hours(24)).await;
     settle().await;
     assert_eq!(counts(), (1, 1));
-    assert!(put.lock().unwrap().is_empty(), "the same stamp");
+    assert!(taken.try_recv().is_err(), "the same stamp");
 
     // A set is uploaded: its kind's takers take it.
     upload(&store, named("two", &[])).await.unwrap();
+    assert_eq!(taken.recv().await, Some(2));
     settle().await;
-    assert_eq!(*put.lock().unwrap(), [2]);
     assert_eq!(counts(), (1, 2), "only the takers of its kind");
 
     // Another kind's change; a lost subscription reads nothing; one made again has every taker
@@ -565,9 +590,8 @@ async fn a_change_reaches_the_takers_of_its_kind_when_heard_and_nothing_polls() 
     store.tell(Heard::Subscribed);
     settle().await;
     assert_eq!(counts(), (3, 4));
-    assert_eq!(
-        *put.lock().unwrap(),
-        [2],
+    assert!(
+        taken.try_recv().is_err(),
         "the same stamp is not taken again"
     );
     shutdown.cancel();

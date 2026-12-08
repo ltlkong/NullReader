@@ -111,3 +111,29 @@ fn each_capture_the_requests_actions_take_is_read_by_a_selector() {
     assert_eq!(unread, "no selector reads the capture \"page2\"");
     assert!(check(&Selectors::new(), &[capture("page1")]).is_err());
 }
+
+#[test]
+fn the_captures_a_loop_takes_are_read_and_named_as_any() {
+    let pager = Action::Loop {
+        times: 3,
+        actions: vec![
+            Action::Capture {
+                name: "page".into(),
+            },
+            Action::Click {
+                selector: "a.next".into(),
+                optional: false,
+            },
+        ],
+    };
+    let reads = selectors(json!({ "titles": { "css": "h2", "all": true, "capture": "page" } }));
+    assert!(check(&reads, std::slice::from_ref(&pager)).is_ok());
+    let unread = check(&Selectors::new(), std::slice::from_ref(&pager)).unwrap_err();
+    assert_eq!(unread, "no selector reads the capture \"page\"");
+    let other = selectors(json!({ "titles": { "css": "h2", "capture": "other" } }));
+    let none = check(&other, &[pager]).unwrap_err();
+    assert_eq!(
+        none,
+        "selector \"titles\": the request's actions take no capture \"other\""
+    );
+}

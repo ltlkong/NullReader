@@ -2,15 +2,18 @@
 //! the pages opened in one.
 
 mod cookies;
+mod window;
 
-use chromey::cdp::browser_protocol::browser::{BrowserContextId, PermissionType};
+use chromey::cdp::browser_protocol::browser::{
+    BrowserContextId, PermissionDescriptor, PermissionSetting, SetPermissionParams,
+};
 use chromey::cdp::browser_protocol::storage::{GetCookiesParams, SetCookiesParams};
-use chromey::cdp::browser_protocol::target::{CreateBrowserContextParams, CreateTargetParams};
-use chromey::types::MethodId;
-use chromey::{Command, Method};
-use serde::{Deserialize, Serialize};
-
+use chromey::cdp::browser_protocol::target::{
+    CreateBrowserContextParams, CreateTargetParams, DisposeBrowserContextParams,
+    GetBrowserContextsParams,
+};
 pub use self::cookies::{Cookie, SameSite, SetCookie};
+pub use self::window::Window;
 use crate::browser::Browser;
 use crate::error::{Error, Result, chain};
 use crate::page::Page;
@@ -46,33 +49,44 @@ pub enum Permission {
 }
 
 impl Permission {
-    fn cdp(self) -> PermissionType {
+    /// Its name in the Permissions API.
+    fn name(self) -> &'static str {
         match self {
-            Permission::Geolocation => PermissionType::Geolocation,
+            Permission::Geolocation => "geolocation",
         }
     }
 }
 
-/// `Browser.grantPermissions`, for which chromey has no type.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GrantPermissions {
-    permissions: Vec<PermissionType>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    browser_context_id: Option<BrowserContextId>,
-}
+/// A context's id in its browser, the same over every connection to it: what disposes a context its
+/// connection was lost under ([`Browser::dispose_context`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextId(BrowserContextId);
 
-#[derive(Debug, Deserialize)]
-struct GrantPermissionsReturns {}
-
-impl Method for GrantPermissions {
-    fn identifier(&self) -> MethodId {
-        "Browser.grantPermissions".into()
+impl Browser {
+    /// Dispose the context `id`, made over another connection to this browser, for a browser that
+    /// keeps a context past the connection that made it. A browser that holds no such context any
+    /// more (it went with that connection, or the browser started again) has nothing to dispose.
+    ///
+    /// # Errors
+    /// [`Error::Transport`] when the connection is gone, [`Error::Timeout`] when the browser does
+    /// not answer in time, [`Error::Unsupported`] when it does not implement
+    /// `Target.disposeBrowserContext` or `Target.getBrowserContexts`, [`Error::Refused`] when it
+    /// refuses to dispose a context it holds.
+    pub async fn dispose_context(&self, id: &ContextId) -> Result<()> {
+        let refused = match self
+            .call(DisposeBrowserContextParams::new(id.0.clone()))
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(refused @ Error::Refused { .. }) => refused,
+            Err(err) => return Err(err),
+        };
+        let held = self.call(GetBrowserContextsParams::default()).await?;
+        if held.browser_context_ids.contains(&id.0) {
+            return Err(refused);
+        }
+        Ok(())
     }
-}
-
-impl Command for GrantPermissions {
-    type Response = GrantPermissionsReturns;
 }
 
 /// One browser context. Disposed explicitly, or from `Drop` in the background; holding it keeps the
@@ -101,6 +115,15 @@ impl Context {
         self.id.clone()
     }
 
+    /// Its id in its browser, to dispose it over another connection when its own was lost.
+    pub fn context_id(&self) -> ContextId {
+        ContextId(
+            self.id
+                .clone()
+                .expect("a context has its id until it is disposed"),
+        )
+    }
+
     /// A new page in the context, on `about:blank`.
     ///
     /// # Errors
@@ -122,8 +145,50 @@ impl Context {
     /// # }
     /// ```
     pub async fn new_page(&self) -> Result<Page> {
+        self.open(self.target()).await
+    }
+
+    /// A new page in a window of its own, on `about:blank`: the window made with the bounds
+    /// `window` gives (`Target.createTarget`'s `newWindow`), and the page told it has the focus
+    /// (`Emulation.setFocusEmulationEnabled`), as a person's window in front is, before it is
+    /// handed over. Left to itself, a page in a window the browser's focus is not on reads
+    /// `document.hasFocus()` false.
+    ///
+    /// # Errors
+    /// [`Error::Transport`] when the connection is gone, [`Error::Timeout`] when the browser does
+    /// not answer in time, [`Error::Unsupported`] when it does not implement `Target.createTarget`
+    /// or `Emulation.setFocusEmulationEnabled`, [`Error::Refused`] when it refuses either.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use cdp_pilot::{Context, Window};
+    ///
+    /// # async fn example(context: Context) -> cdp_pilot::Result<()> {
+    /// let page = context
+    ///     .new_window(Window::sized(1611, 934).at(137, 61))
+    ///     .await?;
+    /// page.goto("https://example.com/").await?.loaded().await?;
+    /// let focused: bool = page.evaluate("document.hasFocus()").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn new_window(&self, window: Window) -> Result<Page> {
+        let mut target = self.target();
+        window.bound(&mut target);
+        let page = self.open(target).await?;
+        page.emulate_focus().await?;
+        Ok(page)
+    }
+
+    /// `about:blank` in the context.
+    fn target(&self) -> CreateTargetParams {
         let mut target = CreateTargetParams::new("about:blank");
         target.browser_context_id = self.id();
+        target
+    }
+
+    async fn open(&self, target: CreateTargetParams) -> Result<Page> {
         let page = self
             .browser
             .cdp()
@@ -165,18 +230,21 @@ impl Context {
             .collect())
     }
 
-    /// Grant `permissions` to every origin of the context, and deny it the others.
+    /// Grant `permission` to every origin of the context (`Browser.setPermission`), leaving every
+    /// other permission as a new context has it. `Browser.grantPermissions` would deny every
+    /// permission it is not given, and a page would read notifications denied, as no browser
+    /// shows them before its person was asked (measured on Chrome 158: a new context reads them
+    /// `default`, `prompt` to a query).
     ///
     /// # Errors
     /// [`Error::Transport`] when the connection is gone, [`Error::Timeout`] when the browser does
     /// not answer in time, [`Error::Unsupported`] when it does not implement
-    /// `Browser.grantPermissions`, [`Error::Refused`] when it refuses it.
-    pub async fn grant_permissions(&self, permissions: &[Permission]) -> Result<()> {
-        let grant = GrantPermissions {
-            permissions: permissions.iter().map(|p| p.cdp()).collect(),
-            browser_context_id: self.id(),
-        };
-        self.browser.call(grant).await.map(|_| ())
+    /// `Browser.setPermission`, [`Error::Refused`] when it refuses it.
+    pub async fn grant(&self, permission: Permission) -> Result<()> {
+        self.browser
+            .call(granted(permission, self.id()))
+            .await
+            .map(|_| ())
     }
 
     /// Close the context and every page in it.
@@ -191,6 +259,17 @@ impl Context {
             None => Ok(()),
         }
     }
+}
+
+/// `permission` granted to every origin of the context `id` (the browser's default context when
+/// none).
+fn granted(permission: Permission, id: Option<BrowserContextId>) -> SetPermissionParams {
+    let mut params = SetPermissionParams::new(
+        PermissionDescriptor::new(permission.name()),
+        PermissionSetting::Granted,
+    );
+    params.browser_context_id = id;
+    params
 }
 
 async fn dispose(browser: &Browser, id: BrowserContextId) -> Result<()> {

@@ -1,6 +1,10 @@
 //! The judge a scraper judges by, shared by its engine and its runtime.
 
-pub(crate) mod judgement;
+mod address;
+mod document;
+mod eval;
+mod hold;
+mod judgement;
 
 use std::sync::Arc;
 
@@ -9,19 +13,26 @@ use bytes::Bytes;
 use futures::Stream;
 use http::HeaderMap;
 use nr_shared::model::Failure;
+use nr_shared::seed::Held as HeldSeed;
 use nr_shared::site::UrlCleaner;
 use nr_shared::time::Clock;
 
-use self::judgement::{Held, Judging, Reply, Unjudged, hold};
+pub(crate) use self::address::{check_address, sent_home};
+pub(crate) use self::document::Document;
+pub(crate) use self::eval::{Eval, Replied, Slot, Tri, Unanswered};
+pub use self::hold::Held;
+pub(crate) use self::hold::hold;
+pub use self::judgement::{Judgement, Judging, Look, Reply};
 use crate::content::charset;
 use crate::judge::compile::Compiled;
-use crate::judge::facts::{Measurements, OwnRequest};
+use crate::judge::facts::Measurements;
 use crate::judge::inspect::Inspector;
-use crate::judge::outcome::{self, Answer, Attempt, Replied};
+use crate::judge::outcome::{self, Answer, Attempt, Unjudged};
+use crate::judge::own::OwnRequest;
 use crate::judge::page::Drawing;
 use crate::judge::ready::{Activity, Runs};
 use crate::judge::requests::{BlockLists, Interception, ListParts};
-use crate::judge::seed::DocumentKind;
+use crate::judge::seed::{DocumentKind, JudgeSeed};
 
 /// How much of a document is read to judge it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +40,9 @@ pub struct Limits {
     /// A document is held back (not passed on) at most this long while its judgement is not
     /// settled.
     pub hold_bytes: usize,
-    /// Document prefix inspected at all.
+    /// The most of a document's markup inspected at all: the content of its scripts and style
+    /// sheets and what a tag carries beyond its first KiB are not counted, as the texts window
+    /// counts.
     pub inspect_max_bytes: usize,
 }
 
@@ -52,7 +65,7 @@ pub struct Judged {
 /// What a scraper judges replies and pages by, shared by its engine and its runtime.
 #[derive(Clone)]
 pub struct Judge {
-    set: Arc<ArcSwap<Compiled>>,
+    set: HeldSeed<JudgeSeed>,
     /// The filter lists the set's interception names, as compiled.
     lists: Arc<ArcSwap<BlockLists>>,
     limits: Limits,
@@ -74,11 +87,16 @@ impl std::fmt::Debug for Judge {
 }
 
 impl Judge {
-    /// A judge by `set` and no filter lists yet, reading `limits` of a document, telling tracking
-    /// parameters by `cleaner` and dates by `clock`.
-    pub fn new(set: Compiled, limits: Limits, cleaner: Arc<dyn UrlCleaner>, clock: Clock) -> Self {
+    /// A judge by the set `set` holds and no filter lists yet, reading `limits` of a document,
+    /// telling tracking parameters by `cleaner` and dates by `clock`.
+    pub fn new(
+        set: HeldSeed<JudgeSeed>,
+        limits: Limits,
+        cleaner: Arc<dyn UrlCleaner>,
+        clock: Clock,
+    ) -> Self {
         Self {
-            set: Arc::new(ArcSwap::from_pointee(set)),
+            set,
             lists: Arc::new(ArcSwap::from_pointee(BlockLists::none())),
             limits,
             cleaner,
@@ -86,14 +104,19 @@ impl Judge {
         }
     }
 
+    /// How much of a document it reads.
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
     /// The set now.
     pub fn set(&self) -> Arc<Compiled> {
-        self.set.load_full()
+        self.set.now()
     }
 
     /// Judge by `set` from now on; documents and pages being judged keep theirs.
     pub fn replace(&self, set: Compiled) {
-        self.set.store(Arc::new(set));
+        self.set.replace(set);
     }
 
     /// The filter lists as compiled now.
@@ -185,11 +208,33 @@ impl Judge {
         })
     }
 
+    /// What a live page's reply alone shows, in reply to `reply`, by the set now, with what was
+    /// `measured` of the page: read as its document commits, before any of the document is
+    /// ([`Judging::by_reply`]). A page is judged in full once it is read.
+    ///
+    /// # Errors
+    /// [`Unjudged`] when a rule's address cannot be read.
+    pub fn replied(
+        &self,
+        reply: Reply<'_>,
+        measured: Measurements,
+    ) -> Result<Option<Judgement>, Unjudged> {
+        Judging::new(
+            self.set(),
+            reply,
+            Some(DocumentKind::Drawn),
+            self.clock.now_ms(),
+            self.cleaner.clone(),
+        )
+        .measured(measured)
+        .by_reply()
+    }
+
     /// What a judged reply is to the step that made the attempt `at`.
     ///
     /// # Errors
     /// The [`Failure`] the reply is to the step, with its reason and whom it blames.
-    pub fn outcome(&self, replied: Replied<'_>, at: Attempt) -> Result<Answer, Failure> {
+    pub fn outcome(&self, replied: outcome::Replied<'_>, at: Attempt) -> Result<Answer, Failure> {
         outcome::reply(&self.set().lists, replied, at)
     }
 
@@ -213,7 +258,12 @@ impl Judge {
     /// The activity of a live page `runs` runs, by the set now (one per page).
     pub fn activity(&self, runs: Runs) -> Activity {
         let set = self.set();
-        Activity::new(set.activity(), runs, set.reads_own_bodies())
+        Activity::new(
+            set.activity(),
+            set.intercept.own_sites(),
+            runs,
+            set.reads_own_bodies(),
+        )
     }
 
     /// What the in-page probe is called with, by the set now.

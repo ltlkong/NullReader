@@ -21,7 +21,7 @@ planner:
   default_formats: [markdown]
   # default_country: US
   # Scrapers that serve requests, lightest first.
-  ladder: [wreqlightpanda, chrome]
+  ladder: [wreqlightpanda, wreqmoli, chrome]
   formats:
     links: links
     sitemap: sitemap
@@ -36,6 +36,10 @@ planner:
 
 worker:
   # addr: 0.0.0.0:8092
+  # What a proxy check asks (its small reply: the exit's place) and what it
+  # downloads, its time the exit's speed.
+  proxy_check_url: https://ipinfo.io/json
+  proxy_speed_url: https://speed.cloudflare.com/__down?bytes=262144
   proxies_file: /var/lib/nullreader/proxies.yaml
   seeds:
     judge:
@@ -48,6 +52,29 @@ worker:
       - { name: base, dir: /opt/nullreader/seed/url-clean }
     parser:
       - { name: base, dir: /opt/nullreader/seed/parser }
+  # The block lists (EasyList format), each downloaded daily: what a page is
+  # kept from sending. Their request rules block only another site's requests.
+  block_lists:
+    # EasyList: ads.
+    - https://raw.githubusercontent.com/ghostery/adblocker/master/packages/adblocker/assets/easylist/easylist.txt
+    # EasyPrivacy: trackers and analytics.
+    - https://raw.githubusercontent.com/ghostery/adblocker/master/packages/adblocker/assets/easylist/easyprivacy.txt
+    # Peter Lowe's list: ad and tracking servers, by host.
+    - https://raw.githubusercontent.com/ghostery/adblocker/master/packages/adblocker/assets/peter-lowe/serverlist.txt
+    # EasyList's chat widgets (uBlock Origin's copy): the support chats a page loads.
+    - https://ublockorigin.github.io/uAssets/thirdparties/easylist-chat.txt
+  # The notice lists (EasyList format, uBlock Origin's copies), each downloaded
+  # daily: what their element-hiding rules hide, the parsers leave out of
+  # results as a notice.
+  notice_lists:
+    # Cookie and consent notices.
+    - https://ublockorigin.github.io/uAssets/thirdparties/easylist-cookies.txt
+    # Newsletter sign-up boxes.
+    - https://ublockorigin.github.io/uAssets/thirdparties/easylist-newsletters.txt
+    # Notification prompts.
+    - https://ublockorigin.github.io/uAssets/thirdparties/easylist-notifications.txt
+    # Chat widgets.
+    - https://ublockorigin.github.io/uAssets/thirdparties/easylist-chat.txt
   # Results are stored in the `s3` container. Keep exactly one endpoint line.
   stores:
     local:
@@ -57,8 +84,8 @@ worker:
         access_key: nullreader
         secret_key: nullreader-secret
 
-# Relay for rendered pages. entrypoint.sh sets host to the container name;
-# keep exactly one host line. The CA comes from the relay-ca service.
+# Relay for rendered pages. entrypoint.sh sets host to the container's address
+# on the renderers' network; keep exactly one host line. The CA comes from the relay-ca service.
 light:
   relay:
     host: 127.0.0.1
@@ -68,6 +95,10 @@ light:
 # Renderer of the wreqlightpanda scraper.
 lightpanda:
   cdp_url: ws://lightpanda:9222/
+
+# Renderer of the wreqmoli scraper (moli accepts only IP or *.localhost hosts).
+moli:
+  cdp_url: http://moli.localhost:9222
 
 # Full browser address on the renderer network.
 chrome:

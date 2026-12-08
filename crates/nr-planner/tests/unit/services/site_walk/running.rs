@@ -6,6 +6,7 @@ use uuid::Uuid;
 use super::*;
 use crate::services::parent::sample::{TEXT, collected, failed, key_of, parent};
 use crate::services::site_walk::sample::{LINKS, SITEMAP, crawl_of, map_of, rules};
+use crate::services::site_walk::sitemaps::FileRead;
 
 /// Ids given out in order, from 100.
 fn ids() -> impl FnMut() -> TaskId {
@@ -49,7 +50,7 @@ fn a_scrape_is_no_parent() {
     );
     let patterns = Patterns::default();
     let err = Running::begin(&rules(&spec, &patterns), &mut ids()).unwrap_err();
-    assert!(matches!(err, SiteWalkError::Kind));
+    assert!(matches!(err, ParentError::Kind));
 }
 
 #[test]
@@ -91,9 +92,10 @@ fn a_page_whose_links_were_not_made_brings_none() {
     );
 }
 
-/// A file read for its sitemap that succeeded without it is an error.
+/// A file read for its sitemap that succeeded without it gave nothing, and says why, as a page whose
+/// links were not made brings none: it does not stop the parent.
 #[test]
-fn a_file_that_succeeded_without_the_artifact_asked_is_an_error() {
+fn a_file_that_succeeded_without_the_artifact_asked_gave_nothing() {
     let spec = parent(
         Uuid::from_u128(1),
         "https://example.com/",
@@ -103,8 +105,15 @@ fn a_file_that_succeeded_without_the_artifact_asked_is_an_error() {
     let rules = rules(&spec, &patterns);
     let (running, made) = begin(&rules, &mut ids());
     let end = collected(made[0].0, "https://example.com/robots.txt", None, &[TEXT]);
-    let err = running.pending(&rules, &[end]).unwrap_err();
-    assert!(matches!(err, SiteWalkError::End { .. }), "{err:?}");
+    let pending = running.pending(&rules, &[end]).unwrap();
+    let [Pending::File(Err(failure))] = pending.as_slice() else {
+        panic!("not a file that gave nothing: {pending:?}");
+    };
+    assert_eq!(failure.reason, FailureReason::NotMade);
+    assert_eq!(
+        failure.message,
+        format!("its {SITEMAP} artifact was not made")
+    );
 }
 
 #[test]
@@ -187,7 +196,10 @@ fn a_cut_turn_takes_what_came_and_asks_nothing() {
         reason: FailureReason::Timeout,
     };
     let heard = [(start, Heard::Page(vec![page("https://example.com/a")]))];
-    let Decided::Over(Over::Pages { pages, words }) = running
+    let Decided::Over(Over::Delivered {
+        delivered: Walked::Pages(pages),
+        words,
+    }) = running
         .turn(&rules, heard, Some(&cut), &mut new_id, &mut Vec::new())
         .unwrap()
     else {
@@ -198,5 +210,49 @@ fn a_cut_turn_takes_what_came_and_asks_nothing() {
         words,
         "1 pages collected, 0 failed; stopped: its task's time ran out (600000 ms), \
          0 pages still out or not begun; 1 addresses found were not followed"
+    );
+}
+
+/// A cut counts the pages still out, not the sitemap files open: a map at its deadline, its start
+/// page and its robots.txt open, has one page still out.
+#[test]
+fn a_cut_counts_its_pages_still_out_not_its_files() {
+    let spec = parent(
+        Uuid::from_u128(1),
+        "https://example.com/",
+        TaskTypeSpec::Map(map_of(10, SitemapUse::Include)),
+    );
+    let patterns = Patterns::default();
+    let rules = rules(&spec, &patterns);
+    let mut new_id = ids();
+    let (running, made) = begin(&rules, &mut new_id);
+    // robots.txt, /sitemap.xml, then the start page.
+    assert_eq!(made.len(), 3);
+    assert_eq!(made[2].1.purpose, Purpose::Start);
+    let sitemap = collected(
+        made[1].0,
+        "https://example.com/sitemap.xml",
+        None,
+        &[SITEMAP],
+    );
+    let read = FileRead {
+        urls: vec!["https://example.com/a".to_owned()],
+        ..FileRead::default()
+    };
+    let cut = Cut {
+        why: "its task's time ran out (600000 ms)".to_owned(),
+        reason: FailureReason::Timeout,
+    };
+    let heard = [(sitemap, Heard::File(FileEnd::Read(read)))];
+    let Decided::Over(Over::Delivered { words, .. }) = running
+        .turn(&rules, heard, Some(&cut), &mut new_id, &mut Vec::new())
+        .unwrap()
+    else {
+        panic!("not delivered");
+    };
+    assert_eq!(
+        words,
+        "1 addresses listed, and the site has more; \
+         its task's time ran out (600000 ms), 1 pages still out"
     );
 }

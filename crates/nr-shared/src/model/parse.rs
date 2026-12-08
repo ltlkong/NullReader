@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{Artifact, ContentKind, Failure, Format, StepId, StoredSnapshot, TaskId};
+use super::{Artifact, ContentKind, Failure, Format, StepId, StoredSheet, StoredSnapshot, TaskId};
 
 /// A parse a step's win set: one parser's share of the winning step's document (its plan's
 /// `Step::work`), kept in the task and set in the parser's pool (`pool::parses`).
@@ -16,8 +16,10 @@ pub struct ParseSpec {
     /// (`Conversion::content`).
     #[serde(rename = "kind")]
     pub content: ContentKind,
-    /// The page's address after redirects, which relative links resolve against.
-    pub url: String,
+    /// The page's address after redirects, which relative links resolve against; none for a file
+    /// uploaded to be parsed, which has no address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// The key the document is stored under, by which the parser reads it.
     pub storage_key: String,
     /// The charset the document is written in, where known (the step's
@@ -33,26 +35,26 @@ pub struct ParseSpec {
     /// them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snapshots: Vec<StoredSnapshot>,
+    /// The style sheets the page links to (the step's [`super::StoredDocument::sheets`]), read
+    /// with the document by a parser that reads how the page looks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheets: Vec<StoredSheet>,
 }
 
-/// What a parse did: its parser's report (the first one kept), or its being given up at its lease's
-/// end.
+/// What a parse did: its parser's report (the first one kept).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParseRecord {
     /// The step whose document it parsed.
     pub step_id: StepId,
     /// The parser type.
     pub parser: String,
-    /// The parser instance that ran it (its registry id); none for a parse given up.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<String>,
+    /// The parser instance that ran it (its registry id).
+    pub instance: String,
     /// What it made and stored, one per format asked of it when it succeeded.
     #[serde(default)]
     pub artifacts: Vec<Artifact>,
-    /// From its parser's claim until the worker confirmed its last output; none for a parse given
-    /// up.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
+    /// From its parser's claim until the worker confirmed its last output.
+    pub duration_ms: u64,
     /// Why it failed; none when it made every format asked of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,

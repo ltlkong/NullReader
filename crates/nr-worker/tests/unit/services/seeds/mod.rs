@@ -18,7 +18,10 @@ fn seed(path: &str) -> PathBuf {
 
 /// A directory of the test's own holding `files`.
 fn layer(files: &[(&str, &str)]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nr-worker-seed-{}", uuid::Uuid::now_v7()));
+    let dir = std::env::temp_dir().join(format!(
+        "nr-worker-seed-{}",
+        nr_shared::time::Clock::Wall.new_id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, text) in files {
         std::fs::write(dir.join(name), text).unwrap();
@@ -77,7 +80,7 @@ async fn a_restart_does_not_overwrite_an_uploaded_set_from_its_files() {
     // An upload, as the seed routes make it.
     let uploaded = NamedSet {
         name: "mine".into(),
-        docs: [("rules.yaml".to_string(), "b".to_string())].into(),
+        files: [("rules.yaml".to_string(), "b".to_string())].into(),
     };
     let version = upload(&store, RULES, uploaded).await.unwrap();
     assert_eq!(Some(&version), store.stored(RULES).version.as_ref());
@@ -95,7 +98,10 @@ async fn a_restart_does_not_overwrite_an_uploaded_set_from_its_files() {
 #[tokio::test]
 async fn a_directory_that_cannot_be_read_is_a_startup_error_and_writes_nothing() {
     let store = MemorySeedStore::new();
-    let gone = std::env::temp_dir().join(format!("nr-worker-seed-gone-{}", uuid::Uuid::now_v7()));
+    let gone = std::env::temp_dir().join(format!(
+        "nr-worker-seed-gone-{}",
+        nr_shared::time::Clock::Wall.new_id()
+    ));
     let err = seeds(&store, vec![set("base", gone)])
         .start()
         .await

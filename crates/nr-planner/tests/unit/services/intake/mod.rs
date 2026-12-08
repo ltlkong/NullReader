@@ -1,11 +1,11 @@
 //! Pick -> decide -> plan or end, on the in-memory pool, task backend and records, with paused
 //! time.
 
+use nr_shared::model::Country;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use nr_shared::bus::{BusError, Changes};
 use nr_shared::cancel::CancelSignal;
 use nr_shared::model::{
     Artifact, CountryChoice, Ended, Failure, FailureReason, Format, LiveState, ParseRecord,
@@ -14,8 +14,10 @@ use nr_shared::model::{
 };
 use nr_shared::pool::{self, Claimed, ItemState, PoolItem, PoolStore};
 use nr_shared::producer::{Assignment, Conversion};
+use nr_shared::proxy_pool::TokenDrop;
+use nr_shared::stores::{BusError, Changes};
 use nr_shared::tasks::{
-    Counters, End, Ending, GiveUp, GiveUpParse, LiveTask, ParseEnd, PickedParse, PickedStep,
+    Counters, End, Ending, GiveUp, LiveTask, ParseEnd, ParseOffer, PickedParse, PickedStep,
     PlanWrite, StepItem, StepStart, Stored as Wiped, TaskDue, TaskStore, Traces, Turn, Win,
     WinDone, item_id,
 };
@@ -26,7 +28,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::records::memory::MemoryRecords;
-use crate::services::child_files::sample::MemoryFiles;
+use crate::services::parent::files::sample::MemoryFiles;
 use crate::services::search::sample::search_service;
 use crate::services::site_walk::sample::site_walk_service;
 use nr_testing::kinds::{heavy_a, light_a};
@@ -43,11 +45,11 @@ fn spec(n: u128) -> TaskSpec {
         id: Uuid::from_u128(n),
         type_spec: TaskTypeSpec::Scrape,
         parent: None,
-        url: "https://a.example/p".into(),
-        original_url: "https://a.example/p".into(),
-        origin: "https://a.example".into(),
+        url: Some("https://a.example/p".into()),
+        original_url: Some("https://a.example/p".into()),
+        origin: Some("https://a.example".into()),
         formats: vec![text_a()],
-        country: "US".into(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions: vec![],
         selectors: std::collections::BTreeMap::new(),
@@ -55,6 +57,7 @@ fn spec(n: u128) -> TaskSpec {
         traffic_limit_bytes: nr_shared::tasks::TRAFFIC_LIMIT_BYTES,
         created_at_ms: 0,
         reply_to: None,
+        max_age_ms: 0,
     }
 }
 
@@ -68,10 +71,12 @@ fn sync_spec(n: u128) -> TaskSpec {
 
 fn step(id: u16, kind: ScraperKind) -> Step {
     Step {
+        sheets: false,
         id,
         scraper: kind,
         class: nr_shared::model::EngineClass::Light,
         late_after_ms: None,
+        exit_late_after_ms: None,
         proxy: None,
         route: nr_shared::model::Route::New,
         capture_session: false,
@@ -100,7 +105,7 @@ fn parsed_step(id: u16) -> Step {
 fn plan(spec: &TaskSpec, steps: Vec<Step>) -> Plan {
     Plan {
         site: SiteKeys {
-            origin: spec.origin.clone(),
+            origin: spec.origin.clone().unwrap(),
             template: None,
         },
         steps,
@@ -116,29 +121,33 @@ fn plan(spec: &TaskSpec, steps: Vec<Step>) -> Plan {
 fn step_record(spec: &TaskSpec, set: &Step, failure: Option<Failure>) -> StepRecord {
     let ok = failure.is_none();
     StepRecord {
+        notes: Vec::new(),
         task_id: spec.id,
         step_id: set.id,
         scraper: set.scraper.clone(),
         instance: format!("{}-1", set.scraper),
         claimed_at_ms: 0,
-        url: spec.url.clone(),
+        url: spec.url.clone().unwrap(),
         site: SiteKeys {
-            origin: spec.origin.clone(),
+            origin: spec.origin.clone().unwrap(),
             template: None,
         },
         proxy_id: None,
-        sticky_session: false,
+        site_token: None,
         state: nr_shared::model::RouteState::New,
         identity: None,
         http_status: Some(200),
         verdict: ok.then(Verdict::whole),
         page_opened: ok,
+        passed_check: None,
+        stopped_on: None,
         failure,
         timings: Timings::default(),
         bytes: 1_000,
         traffic_bytes: 1_000,
         artifacts: Vec::new(),
         document: ok.then(|| StoredDocument {
+            sheets: Vec::new(),
             content: nr_testing::formats::PAGE,
             storage_key: format!("d/{}/{}", spec.id, set.id),
             size: 1_000,
@@ -150,6 +159,9 @@ fn step_record(spec: &TaskSpec, set: &Step, failure: Option<Failure>) -> StepRec
         answer: None,
         requests: None,
         not_made: Vec::new(),
+        loops: Vec::new(),
+        late: None,
+        served_from: None,
     }
 }
 
@@ -157,19 +169,23 @@ fn step_record(spec: &TaskSpec, set: &Step, failure: Option<Failure>) -> StepRec
 fn record(parse: &ParseSpec, failure: Option<Failure>) -> ParseRecord {
     let artifacts = match failure {
         Some(_) => Vec::new(),
-        None => vec![Artifact {
-            format: text_a(),
-            storage_key: format!("a/{}/text-a", parse.task_id),
-            size: 10,
-            content_type: "text/plain".into(),
-        }],
+        None => parse
+            .formats
+            .iter()
+            .map(|format| Artifact {
+                format: format.clone(),
+                storage_key: format!("a/{}/{format}", parse.task_id),
+                size: 10,
+                content_type: "text/plain".into(),
+            })
+            .collect(),
     };
     ParseRecord {
         step_id: parse.step_id,
         parser: parse.parser.clone(),
-        instance: Some("parser-a-1".into()),
+        instance: "parser-a-1".into(),
         artifacts,
-        duration_ms: Some(5),
+        duration_ms: 5,
         failure,
     }
 }
@@ -201,11 +217,16 @@ impl PlanSource for Fixed {
                 Some((read, plan)) => {
                     self.read.store(read, Ordering::SeqCst);
                     let from = plan.steps.len();
-                    Planned::Write { plan, from }
+                    Planned::Write {
+                        plan,
+                        from,
+                        stored: None,
+                    }
                 }
                 None => Planned::Write {
                     plan: plan(spec, vec![step(0, light_a()), step(1, heavy_a())]),
                     from: 0,
+                    stored: None,
                 },
             },
         )
@@ -265,8 +286,10 @@ impl Stores {
             self.tasks.clone(),
             planner,
             self.records.clone(),
+            self.files.clone(),
             site_walk_service(self.files.clone()),
             search_service(self.files.clone()),
+            crate::services::batch::sample::batch_service(),
         )
     }
 
@@ -456,131 +479,6 @@ async fn a_task_that_is_gone_is_done_with() {
     assert_eq!(planner.calls.load(Ordering::SeqCst), 0);
 }
 
-/// Task 1, made by the planner's own write, then task `n` of the same request, a sync one, made
-/// while task 1 is open.
-async fn led(t: &Stores, n: u128) -> (TaskSpec, TaskSpec) {
-    let (leader, follower) = (spec(1), sync_spec(n));
-    for made in [&leader, &follower] {
-        t.records.insert(made).await.unwrap();
-        t.tasks.create(made, 0).await.unwrap();
-    }
-    let task = TaskStore::snapshot(&*t.store, follower.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(task.leader, Some(leader.id), "a follower");
-    (leader, follower)
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_follower_whose_leader_is_open_is_left_to_it() {
-    let t = Stores::new();
-    let planner = Arc::new(Fixed::default());
-    let intake = t.intake(planner.clone());
-    let (_, follower) = led(&t, 3).await;
-    assert_eq!(
-        intake.handle(&t.picked(follower.id).await).await.unwrap(),
-        Handled::Done
-    );
-    let task = TaskStore::snapshot(&*t.store, follower.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        task.result.is_none() && task.plan.is_none(),
-        "nothing written"
-    );
-    assert!(t.records.held(follower.id).is_none());
-    assert_eq!(
-        planner.calls.load(Ordering::SeqCst),
-        0,
-        "never the route choice"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_follower_whose_leader_is_gone_ends_failed_saying_so() {
-    let t = Stores::new();
-    let planner = Arc::new(Fixed::default());
-    let intake = t.intake(planner.clone());
-    let (leader, follower) = led(&t, 3).await;
-    // A crash lost the leader before its store set the follower to end.
-    t.store.wipe(leader.id);
-    assert_eq!(
-        intake.handle(&t.picked(follower.id).await).await.unwrap(),
-        Handled::Removed
-    );
-    let held = t.records.held(follower.id).unwrap();
-    assert_eq!(held.status(), Ended::Failed);
-    assert_eq!(
-        held.failure(),
-        Some((&decide::leader_lost(leader.id), &TaskEnd::LeaderLost))
-    );
-    assert!(!t.live(follower.id));
-    t.store.inspect(|s| {
-        assert!(same(&answer(s).1, &held), "its caller answered");
-        assert!(s.ended.is_empty(), "a follower's end is announced nowhere");
-    });
-    assert_eq!(planner.calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_follower_ends_with_its_leaders_result_once_its_leader_is_stored() {
-    let t = Stores::new();
-    let planner = Arc::new(Fixed::default());
-    let intake = t.intake(planner.clone());
-    let (leader, follower) = led(&t, 3).await;
-    let done = TaskResult::Success {
-        task_id: leader.id,
-        artifacts: vec![Artifact {
-            format: text_a(),
-            storage_key: format!("a/{}/text-a", leader.id),
-            size: 10,
-            content_type: "text/plain".into(),
-        }],
-        scraper: None,
-        total_ms: 1,
-        pages: Vec::new(),
-        not_made: Vec::new(),
-    };
-    let read = TaskStore::snapshot(&*t.store, leader.id)
-        .await
-        .unwrap()
-        .unwrap();
-    let ending = t.tasks.end(&read, None, &done, 1).await.unwrap();
-    assert!(matches!(ending, Ending::Ended { now: true, .. }));
-
-    // The leader written and stored: its follower set to end, offered.
-    assert_eq!(
-        intake.handle(&t.picked(leader.id).await).await.unwrap(),
-        Handled::Removed
-    );
-    assert!(!t.live(leader.id));
-    assert_eq!(
-        t.pool.open_len(pool::TASKS),
-        1,
-        "the follower, for a planner"
-    );
-
-    // The follower written and stored with the leader's result.
-    assert_eq!(
-        intake.handle(&t.picked(follower.id).await).await.unwrap(),
-        Handled::Removed
-    );
-    let held = t.records.held(follower.id).unwrap();
-    assert_eq!(
-        (held.task_id(), held.status(), held.artifacts()),
-        (follower.id, Ended::Success, done.artifacts())
-    );
-    assert!(!t.live(follower.id));
-    t.store.inspect(|s| {
-        assert!(same(&answer(s).1, &held));
-        let ended: Vec<TaskId> = s.ended.iter().map(|e| e.task_id).collect();
-        assert_eq!(ended, [leader.id], "the leader's end alone");
-    });
-    assert_eq!(planner.calls.load(Ordering::SeqCst), 0);
-}
-
 /// A win sets the parse its document needs.
 #[tokio::test(start_paused = true)]
 async fn a_winner_waits_for_its_parse_then_ends_with_it_even_past_its_deadline() {
@@ -750,7 +648,6 @@ async fn a_task_set_to_end_before_is_stored_with_the_result_it_holds() {
         result: &earlier,
         plan: None,
         read: None,
-        follow: None,
         now_ms: 1,
     };
     let ending = TaskStore::end(&*t.store, &end).await.unwrap();
@@ -866,8 +763,13 @@ impl TaskStore for PlansFail {
     fn pool(&self) -> Arc<dyn PoolStore> {
         self.0.pool()
     }
-    async fn create(&self, spec: &TaskSpec, now_ms: u64) -> Result<(), BusError> {
-        self.0.create(spec, now_ms).await
+    async fn create(
+        &self,
+        spec: &TaskSpec,
+        parses: &[ParseOffer],
+        now_ms: u64,
+    ) -> Result<(), BusError> {
+        self.0.create(spec, parses, now_ms).await
     }
     async fn statuses(&self, ids: &[TaskId]) -> Result<Vec<Option<LiveState>>, BusError> {
         self.0.statuses(ids).await
@@ -918,6 +820,9 @@ impl TaskStore for PlansFail {
     async fn planned(&self, _: TaskId, _: &PlanWrite<'_>) -> Result<Once, BusError> {
         Err(down())
     }
+    async fn release(&self, id: TaskId, read: Counters, at_ms: u64) -> Result<Once, BusError> {
+        self.0.release(id, read, at_ms).await
+    }
     async fn end(&self, e: &End<'_>) -> Result<Ending, BusError> {
         self.0.end(e).await
     }
@@ -943,9 +848,6 @@ impl TaskStore for PlansFail {
     }
     async fn parsed(&self, e: &ParseEnd<'_>) -> Result<Once, BusError> {
         self.0.parsed(e).await
-    }
-    async fn give_up_parse(&self, g: &GiveUpParse<'_>) -> Result<Option<ItemState>, BusError> {
-        self.0.give_up_parse(g).await
     }
     async fn deadline(&self, id: TaskId, now_ms: u64) -> Result<Once, BusError> {
         self.0.deadline(id, now_ms).await
@@ -984,8 +886,9 @@ impl TaskStore for PlansFail {
         &self,
         o: &StepRecord,
         item: StepItem<'_>,
+        drop: Option<&TokenDrop>,
     ) -> Result<(), BusError> {
-        self.0.background_reported(o, item).await
+        self.0.background_reported(o, item, drop).await
     }
     async fn background_result(&self, id: TaskId) -> Result<Option<StepRecord>, BusError> {
         self.0.background_result(id).await
@@ -1009,8 +912,10 @@ async fn a_task_whose_planning_keeps_failing_fails_at_once_with_the_error() {
         ),
         Arc::new(Fixed::default()),
         records.clone(),
+        Arc::new(MemoryFiles::default()),
         site_walk_service(Arc::default()),
         search_service(Arc::default()),
+        crate::services::batch::sample::batch_service(),
     );
     let id = Uuid::from_u128(1);
     records.insert(&spec(1)).await.unwrap();
@@ -1073,3 +978,239 @@ async fn a_store_not_read_fails_the_planning_and_after_its_tries_the_task() {
 
 /// A crawl's and a map's picks, and their children still open running on after them.
 mod parent;
+
+/// Parse task `n` of an uploaded page, asking text-a of parser-a, for a sync request this planner
+/// holds, with the file it was made of.
+fn parse_task(n: u128) -> (TaskSpec, nr_shared::model::UploadSpec) {
+    let id = Uuid::from_u128(n);
+    let file = nr_shared::model::UploadSpec {
+        name: Some("page.html".into()),
+        kind: nr_testing::formats::PAGE,
+        content_type: "text/html; charset=utf-8".into(),
+        charset: Some("utf-8".into()),
+        size: 4,
+        storage_key: format!("a/20231114/{id}/0/content.html"),
+    };
+    let spec = TaskSpec {
+        type_spec: TaskTypeSpec::Parse(file.clone()),
+        url: None,
+        original_url: None,
+        origin: None,
+        traffic_limit_bytes: 0,
+        ..sync_spec(n)
+    };
+    (spec, file)
+}
+
+/// Parse task `n` made as the planner makes it: its row, then the task with its parses set.
+async fn make_parse_task(t: &Stores, n: u128) -> TaskSpec {
+    let (spec, file) = parse_task(n);
+    let conversions = [Conversion {
+        parser: "parser-a".into(),
+        content: nr_testing::formats::PAGE,
+        formats: vec![text_a()],
+    }];
+    t.records.insert(&spec).await.unwrap();
+    t.tasks
+        .create_parsing(&spec, &file, &conversions, START_MS)
+        .await
+        .unwrap();
+    spec
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parse_task_is_made_with_its_parses_and_ends_with_what_they_made() {
+    let t = Stores::new();
+    let planner = Arc::new(Fixed::default());
+    let intake = t.intake(planner.clone());
+    let spec = make_parse_task(&t, 1).await;
+    let id = spec.id;
+    assert_eq!(t.pool.open_len(pool::TASKS), 0, "no planner is asked of it");
+    assert_eq!(
+        t.store.inspect(|s| s.tasks[&id].status),
+        Some(LiveState::Running)
+    );
+    let parses = t.parses(id).await;
+    assert_eq!(parses.len(), 1);
+    let parse = &parses[0];
+    assert_eq!(
+        (
+            parse.step_id,
+            parse.parser.as_str(),
+            parse.url.as_deref(),
+            parse.storage_key.as_str(),
+            parse.charset.as_deref(),
+        ),
+        (
+            0,
+            "parser-a",
+            None,
+            format!("a/20231114/{id}/0/content.html").as_str(),
+            Some("utf-8"),
+        ),
+        "the uploaded file, which has no address"
+    );
+    assert_eq!(t.pool.open_len(&pool::parses("parser-a")), 1);
+
+    t.tasks
+        .parse_finished(parse, &record(parse, None), 2)
+        .await
+        .unwrap();
+    assert_eq!(t.pool.open_len(pool::TASKS), 1, "its parse handed it back");
+    assert_eq!(
+        intake.handle(&t.picked(id).await).await.unwrap(),
+        Handled::Removed
+    );
+    let held = t.records.held(id).unwrap();
+    assert_eq!(held.status(), Ended::Success);
+    assert_eq!(held.scraper(), None, "no scraper made it");
+    let made: Vec<&Format> = held.artifacts().iter().map(|a| &a.format).collect();
+    assert_eq!(made, [&text_a()]);
+    assert!(!t.live(id), "stored: its live data wiped");
+    t.store.inspect(|s| {
+        let (planner, answered) = answer(s);
+        assert_eq!(planner, "planner-1");
+        assert!(same(&answered, &held));
+        assert!(s.ended.is_empty(), "no route of a site to learn of");
+    });
+    assert_eq!(planner.calls.load(Ordering::SeqCst), 0, "nothing planned");
+}
+
+/// Parse task `n` made as the planner makes it, with a parse for parser-a (text-a) and one for
+/// parser-b (text-b): its spec and its parses.
+async fn make_two_parse_task(t: &Stores, n: u128) -> (TaskSpec, Vec<ParseSpec>) {
+    let (spec, file) = parse_task(n);
+    let conversions = [
+        Conversion {
+            parser: "parser-a".into(),
+            content: nr_testing::formats::PAGE,
+            formats: vec![text_a()],
+        },
+        Conversion {
+            parser: "parser-b".into(),
+            content: nr_testing::formats::PAGE,
+            formats: vec![Format::from_static("text-b")],
+        },
+    ];
+    t.records.insert(&spec).await.unwrap();
+    t.tasks
+        .create_parsing(&spec, &file, &conversions, START_MS)
+        .await
+        .unwrap();
+    let parses = t.parses(spec.id).await;
+    (spec, parses)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parse_task_waits_for_every_parse() {
+    let t = Stores::new();
+    let intake = t.intake(Arc::new(Fixed::default()));
+    let (spec, parses) = make_two_parse_task(&t, 1).await;
+    t.tasks
+        .parse_finished(&parses[0], &record(&parses[0], None), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        intake.handle(&t.picked(spec.id).await).await.unwrap(),
+        Handled::Removed,
+        "the other parse still runs: let go"
+    );
+    assert_eq!(t.pool.open_len(pool::TASKS), 0, "the write took it out");
+    assert!(t.records.held(spec.id).is_none(), "not ended");
+    assert!(t.live(spec.id));
+}
+
+/// The second parse records while a planner holds the task, reading it still out: the planner's
+/// letting go offers the task again, so it ends then, not at its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_parse_that_records_while_its_task_is_weighed_brings_it_back() {
+    let t = Stores::new();
+    let intake = t.intake(Arc::new(Fixed::default()));
+    let (spec, parses) = make_two_parse_task(&t, 1).await;
+    t.tasks
+        .parse_finished(&parses[0], &record(&parses[0], None), 2)
+        .await
+        .unwrap();
+    let claimed = TaskStore::claim_tasks(&*t.store, 10, 2).await.unwrap();
+    assert_eq!(claimed.len(), 1, "a planner holds it");
+    let read = t.picked(spec.id).await;
+    t.tasks
+        .parse_finished(&parses[1], &record(&parses[1], None), 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        t.pool.open_len(pool::TASKS),
+        0,
+        "its hand-back finds it held"
+    );
+
+    assert_eq!(intake.handle(&read).await.unwrap(), Handled::Removed);
+    assert!(
+        t.records.held(spec.id).is_none(),
+        "not ended on what it read"
+    );
+    assert_eq!(
+        t.pool.open_len(pool::TASKS),
+        1,
+        "offered again for the parse that came since"
+    );
+    assert_eq!(
+        intake.handle(&t.picked(spec.id).await).await.unwrap(),
+        Handled::Removed
+    );
+    assert_eq!(t.records.held(spec.id).unwrap().status(), Ended::Success);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parse_task_whose_parse_failed_fails_with_the_parsers_failure() {
+    let t = Stores::new();
+    let intake = t.intake(Arc::new(Fixed::default()));
+    let spec = make_parse_task(&t, 1).await;
+    let parses = t.parses(spec.id).await;
+    let failure = Failure::new(FailureReason::Parser, "the document is encrypted");
+    t.tasks
+        .parse_finished(&parses[0], &record(&parses[0], Some(failure)), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        intake.handle(&t.picked(spec.id).await).await.unwrap(),
+        Handled::Removed
+    );
+    let held = t.records.held(spec.id).unwrap();
+    let (error, ended) = held.failure().unwrap();
+    assert_eq!(*ended, TaskEnd::Parse);
+    assert_eq!(error.reason, FailureReason::Parser);
+    assert_eq!(error.message, "parser parser-a: the document is encrypted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parse_task_past_its_deadline_fails_naming_its_parse() {
+    let t = Stores::new();
+    let intake = t.intake(Arc::new(Fixed::default()));
+    let spec = make_parse_task(&t, 1).await;
+    t.tasks
+        .run_due(&TaskDue::Deadline { task: spec.id }, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        intake.handle(&t.picked(spec.id).await).await.unwrap(),
+        Handled::Removed
+    );
+    let held = t.records.held(spec.id).unwrap();
+    let (error, ended) = held.failure().unwrap();
+    assert_eq!(*ended, TaskEnd::Deadline);
+    assert_eq!(error.reason, FailureReason::Timeout);
+    assert!(
+        error.message.contains("the parse of the uploaded file"),
+        "{}",
+        error.message
+    );
+    t.store.inspect(|s| {
+        assert!(
+            s.cancels
+                .iter()
+                .any(|c| c.task_id == spec.id && c.step_id == 0),
+            "its parse cancelled"
+        );
+    });
+}

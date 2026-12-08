@@ -1,5 +1,6 @@
 //! Notice lists: filter lists whose element-hiding rules identify a page's notices
-//! ([`PageNotices`]).
+//! ([`PageNotices`]), as the worker downloaded them: compiled for the page side to tell notices by,
+//! each list on its own, and held as every fetched kind is ([`HeldFetched`]).
 
 mod adapt;
 
@@ -11,24 +12,68 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use html_markdown::{Chosen, SelectorSet};
+use doc_markdown::{Chosen, SelectorSet};
+use nr_shared::seed::fetched::{FetchedKind, NOTICE_LISTS};
+use nr_shared::seed::{HeldFetched, SeedStore};
 use url::Url;
 
-use self::adapt::{Hiding, PageHiding};
-/// A list whose text does not compile: it tells no notice until a copy of it that compiles comes.
-pub use nr_shared::seed::fetched::Refused;
+use self::adapt::{Hiding, PageHiding, Rule};
+use super::Pages;
+
+/// One notice list's text compiled: its element hiding and the rules it read.
+#[derive(Debug)]
+pub struct NoticeList {
+    hiding: Hiding,
+    rules: Vec<Rule>,
+}
+
+impl NoticeList {
+    /// One list's `text` compiled.
+    ///
+    /// # Errors
+    /// Why it does not compile.
+    pub fn compile(text: &str) -> Result<Self, String> {
+        let (hiding, rules) = Hiding::compile(text)?;
+        Ok(Self { hiding, rules })
+    }
+}
 
 /// The notice lists, compiled from the text the worker downloaded.
 #[derive(Debug)]
 pub struct NoticeLists {
-    /// The addresses whose text is compiled.
-    compiled: Vec<String>,
-    /// The lists that do not compile.
-    refused: Vec<Refused>,
     hiding: Arc<Hiding>,
     selectors: Arc<Selectors>,
     /// The hiding rules that tell nothing.
     unread: usize,
+}
+
+impl FetchedKind for NoticeLists {
+    const NAME: &'static str = NOTICE_LISTS;
+    const REFUSED_DOES: &'static str = "TELLS NO NOTICE";
+    type List = NoticeList;
+
+    fn compile(text: &str) -> Result<NoticeList, String> {
+        NoticeList::compile(text)
+    }
+
+    fn merge(lists: Vec<NoticeList>) -> Self {
+        NoticeLists::of(lists)
+    }
+}
+
+/// The lists `pages` tells notices by, taken from `store` now and, once given to
+/// [`nr_shared::seed::follow`], at each write of them.
+pub(crate) async fn hold<S: SeedStore>(store: S, pages: Pages) -> HeldFetched<NoticeLists, S> {
+    HeldFetched::start(store, move |lists: NoticeLists| {
+        if lists.unread() > 0 {
+            tracing::warn!(
+                rules = lists.unread(),
+                "notice lists: hiding rules that are no CSS the parser reads tell no notice"
+            );
+        }
+        pages.replace_notices(lists);
+    })
+    .await
 }
 
 /// Every plain CSS selector the lists' element-hiding rules and exceptions name, compiled once per
@@ -77,34 +122,22 @@ impl NoticeLists {
     /// No list: no notice is told by a list.
     pub fn none() -> Self {
         Self {
-            compiled: Vec::new(),
-            refused: Vec::new(),
             hiding: Arc::new(Hiding::empty()),
             selectors: Arc::new(Selectors::default()),
             unread: 0,
         }
     }
 
-    /// The lists `texts` hold, each by its address.
-    pub fn compile(texts: &[(String, String)]) -> Self {
-        let mut lists = Self::none();
+    /// The lists compiled, in their order, made one.
+    pub fn of(lists: Vec<NoticeList>) -> Self {
         let mut hiding = Hiding::empty();
         let mut rules = Vec::new();
-        for (address, text) in texts {
-            match Hiding::compile(text) {
-                Ok((list, read)) => {
-                    hiding = hiding.with(list);
-                    rules.extend(read);
-                    lists.compiled.push(address.clone());
-                }
-                Err(why) => lists.refused.push(Refused {
-                    list: address.clone(),
-                    why,
-                }),
-            }
+        for list in lists {
+            hiding = hiding.with(list.hiding);
+            rules.extend(list.rules);
         }
         let selectors = Selectors::compile(rules.iter().filter_map(|rule| rule.css.as_deref()));
-        lists.unread = rules
+        let unread = rules
             .iter()
             .filter(|rule| {
                 rule.hides
@@ -114,19 +147,11 @@ impl NoticeLists {
                         .is_some_and(|css| selectors.compiled(css))
             })
             .count();
-        lists.hiding = Arc::new(hiding);
-        lists.selectors = Arc::new(selectors);
-        lists
-    }
-
-    /// The addresses of the lists compiled.
-    pub fn compiled(&self) -> &[String] {
-        &self.compiled
-    }
-
-    /// The lists that do not compile: each tells no notice.
-    pub fn refused(&self) -> &[Refused] {
-        &self.refused
+        Self {
+            hiding: Arc::new(hiding),
+            selectors: Arc::new(selectors),
+            unread,
+        }
     }
 
     /// How many of the lists' hiding rules tell nothing: no CSS selector, or none the parsers read.
@@ -134,9 +159,10 @@ impl NoticeLists {
         self.unread
     }
 
-    /// What the lists tell of the notices of the page at `url`.
-    pub fn page(&self, url: &Url) -> PageNotices {
-        let (selectors, page) = self.hiding.page(url.as_str());
+    /// What the lists tell of the notices of the page at `url`; with no address, what their
+    /// generic rules alone tell.
+    pub fn page(&self, url: Option<&Url>) -> PageNotices {
+        let (selectors, page) = self.hiding.page(url.map(Url::as_str));
         let places = selectors
             .iter()
             .filter_map(|css| {

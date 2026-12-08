@@ -4,6 +4,7 @@ mod agent;
 mod body;
 mod events;
 mod find;
+mod frame_session;
 mod framed;
 mod frames;
 mod input;
@@ -20,9 +21,9 @@ mod world;
 use std::sync::Arc;
 
 use chromey::cdp::browser_protocol::emulation::{
-    SetGeolocationOverrideParams, SetTimezoneOverrideParams,
+    SetFocusEmulationEnabledParams, SetGeolocationOverrideParams, SetTimezoneOverrideParams,
 };
-use chromey::cdp::browser_protocol::network::{self, SetCookiesParams};
+use chromey::cdp::browser_protocol::network::{self, GetCookiesParams, SetCookiesParams};
 use chromey::cdp::browser_protocol::page::{
     EventFrameNavigated, RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier,
 };
@@ -44,7 +45,7 @@ pub use self::storage::{CookieReader, LocalStorage};
 pub use self::traffic::{Crossing, Crossings};
 use self::world::World;
 use crate::browser::Browser;
-use crate::context::SetCookie;
+use crate::context::{Cookie, SetCookie};
 use crate::error::{Error, Result};
 
 /// The serialized document: its doctype, written from its fields as the DOM serializes one, and its
@@ -92,7 +93,9 @@ pub struct Geolocation {
 /// page.goto("https://example.com/").await?.loaded().await?;
 /// let until = Instant::now() + Duration::from_secs(10);
 /// page.wait_for("input[name=q]", until).await?;
-/// page.click("input[name=q]").await?;
+/// let field = page.find("input[name=q]", until).await?;
+/// page.mouse_down(field.x, field.y).await?;
+/// page.mouse_up(field.x, field.y).await?;
 /// page.type_text("rust").await?;
 /// page.press("Enter").await?;
 /// let (html, title): (String, String) = page.html_with("document.title").await?;
@@ -299,6 +302,12 @@ impl Page {
         Ok(self.session.page.url().await?)
     }
 
+    /// The page's documents are told they have the focus, whichever window the browser's focus is
+    /// on ([`crate::Context::new_window`]).
+    pub(crate) async fn emulate_focus(&self) -> Result<()> {
+        self.send(SetFocusEmulationEnabledParams::new(true)).await
+    }
+
     /// The page's documents tell `zone` (IANA) as their time zone.
     ///
     /// # Errors
@@ -310,7 +319,7 @@ impl Page {
     }
 
     /// The page's geolocation API reports `position` (the permission to read it is the context's:
-    /// [`crate::Context::grant_permissions`]).
+    /// [`crate::Context::grant`]).
     ///
     /// # Errors
     /// [`Error::Transport`] when the connection is gone, [`Error::Timeout`] when the browser does
@@ -358,6 +367,21 @@ impl Page {
             cookies.iter().map(SetCookie::cdp).collect(),
         ))
         .await
+    }
+
+    /// The cookies the browser sends with a request to any of `urls`, through the page's own
+    /// session (`Network.getCookies`).
+    ///
+    /// # Errors
+    /// [`Error::Transport`] when the connection is gone, [`Error::Timeout`] when the browser does
+    /// not answer in time, [`Error::Unsupported`] when it does not implement `Network.getCookies`,
+    /// [`Error::Refused`] when it refuses it.
+    pub async fn cookies(&self, urls: &[String]) -> Result<Vec<Cookie>> {
+        let params = GetCookiesParams {
+            urls: Some(urls.to_vec()),
+        };
+        let answer = self.session.call(params).await?;
+        Ok(answer.cookies.iter().map(Cookie::from_cdp).collect())
     }
 
     /// Keep the bodies of the page's replies for reading once they were received
@@ -420,8 +444,8 @@ impl Page {
         Interception::start(self, handler).await
     }
 
-    /// Run `command` in each cross-site iframe of the page as it attaches, for as long as the
-    /// returned watch lives.
+    /// Run `command` in each cross-site iframe of the page as it attaches, before the frame runs,
+    /// for as long as the page lives; the returned watch changes it and tells what became of it.
     ///
     /// # Errors
     /// [`Error::Transport`] when the connection is gone, [`Error::Timeout`] when it is too busy to

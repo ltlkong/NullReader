@@ -1,8 +1,9 @@
-//! What a tool's adaptor fails with ([`ToolError`]).
+//! What a tool's adaptor fails with, and what an engine is not assembled for ([`ToolError`]).
 
 use std::error::Error;
 
-/// What a tool's adaptor could not do, with why as its source when something it called said.
+/// What a tool's adaptor could not do, or what an engine was not assembled for (`LightEngine::new`),
+/// with why as its source when something it called said.
 #[derive(Debug, thiserror::Error)]
 #[error("{what}")]
 pub struct ToolError {

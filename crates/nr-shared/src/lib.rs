@@ -9,15 +9,11 @@ extern crate self as nr_shared;
 
 pub mod api;
 #[cfg(feature = "server")]
-pub mod bus;
-#[cfg(feature = "server")]
 pub mod cancel;
-#[cfg(feature = "server")]
-pub mod clients;
 #[cfg(feature = "server")]
 pub mod config;
 #[cfg(feature = "server")]
-pub mod counts;
+pub mod content;
 #[cfg(feature = "server")]
 pub mod element_traces;
 pub mod error;
@@ -27,8 +23,6 @@ pub mod held;
 pub mod http;
 #[cfg(feature = "server")]
 pub mod learning;
-#[cfg(feature = "server")]
-pub mod lease;
 #[cfg(feature = "server")]
 pub mod lifecycle;
 #[cfg(feature = "server")]
@@ -56,13 +50,11 @@ pub mod sessions;
 #[cfg(feature = "server")]
 pub mod site;
 #[cfg(feature = "server")]
-pub mod storage_key;
+pub mod storage;
 #[cfg(feature = "server")]
 pub mod stores;
 #[cfg(feature = "server")]
 pub mod tasks;
-#[cfg(feature = "server")]
-pub mod telemetry;
 #[cfg(feature = "server")]
 pub mod templates;
 #[cfg(feature = "server")]

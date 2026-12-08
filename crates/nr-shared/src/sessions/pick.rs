@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::model::PooledSession;
-use crate::model::{EngineClass, ProxyKind, ScraperKind};
+use crate::model::{Country, EngineClass, ProxyKind, ScraperKind};
 use crate::proxy_pool::choice::{self, Exits, ProxyCandidate};
 use crate::proxy_pool::{ProxyState, Standing};
 
@@ -11,7 +11,7 @@ use crate::proxy_pool::{ProxyState, Standing};
 #[derive(Debug, Clone, Copy)]
 pub struct Ask<'a> {
     /// The request's country.
-    pub country: &'a str,
+    pub country: Country,
     /// The healthy seeds that may carry traffic to the site, with their marks on it.
     pub seeds: &'a [ProxyCandidate],
     /// Which kinds of exit the site may go out through.
@@ -57,7 +57,7 @@ impl Picked {
     ) -> Option<&Arc<PooledSession>> {
         self.usable.iter().find(|s| {
             s.carried_by(kind, class)
-                && (through_proxies || s.exit.proxy.kind == ProxyKind::Local)
+                && (through_proxies || s.exit.kind == ProxyKind::Local)
                 && !dead.iter().any(|key| key == s.storage_key())
         })
     }
@@ -99,7 +99,7 @@ pub(super) fn standing(
     let mut lendable: Vec<Arc<PooledSession>> = sessions
         .into_iter()
         .filter(|s| s.ends_at_ms() > now)
-        .filter(|s| ask.exits.allows(s.exit.proxy.kind))
+        .filter(|s| ask.exits.allows(s.exit.kind))
         .filter(|s| lifetime_ms.is_none_or(|life| s.session.age_at(now) < life))
         .collect();
     of_country(
@@ -118,7 +118,7 @@ pub(super) fn standing(
             .iter()
             .map(|s| LeftOut {
                 storage_key: s.storage_key().to_string(),
-                seed: s.exit.proxy.id.clone(),
+                seed: s.exit.id.clone(),
             })
             .collect(),
     }
@@ -127,10 +127,10 @@ pub(super) fn standing(
 /// Keep of `sessions` (a site's) those of a request of `country`.
 pub fn of_country<'a>(
     sessions: &mut Vec<Arc<PooledSession>>,
-    country: &str,
+    country: Country,
     seeds: impl IntoIterator<Item = &'a ProxyState>,
 ) {
-    let is = |c: Option<&str>| c.is_some_and(|c| c.eq_ignore_ascii_case(country));
+    let is = |c: Option<Country>| c == Some(country);
     let served = choice::serves(seeds, country) || sessions.iter().any(|s| is(s.country()));
     if served {
         sessions.retain(|s| is(s.country()));

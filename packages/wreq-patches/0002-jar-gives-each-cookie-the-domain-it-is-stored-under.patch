@@ -1,0 +1,98 @@
+--- a/src/cookie/jar.rs
++++ b/src/cookie/jar.rs
+@@ -100,26 +100,53 @@
+     /// }
+     /// ```
+     pub fn get_all(&self) -> impl Iterator<Item = Cookie<'static>> {
++        self.get_all_with_domain().map(|(_, cookie)| cookie)
++    }
++
++    /// Returns all unexpired cookies in the jar, each with the domain it is stored under.
++    ///
++    /// The domain is the cookie's domain in the [RFC 6265 storage model]: the canonical `Domain`
++    /// attribute of a `Domain` cookie, and the canonical host it was received from for a host-only
++    /// cookie, the one host it is sent to. The cookies are the snapshots [`get_all`](Self::get_all)
++    /// returns, so a host-only cookie is the one whose `Domain` attribute is absent. Snapshots are
++    /// returned in creation order.
++    ///
++    /// # Example
++    /// ```
++    /// use wreq::cookie::Jar;
++    /// let jar = Jar::default();
++    /// jar.add("session=abc", "http://www.example.com/");
++    /// let (domain, cookie) = jar.get_all_with_domain().next().unwrap();
++    /// assert_eq!(domain, "www.example.com");
++    /// assert_eq!(cookie.domain(), None);
++    /// ```
++    ///
++    /// [RFC 6265 storage model]: https://www.rfc-editor.org/rfc/rfc6265.html#section-5.3
++    pub fn get_all_with_domain(&self) -> impl Iterator<Item = (String, Cookie<'static>)> {
+         let now = OffsetDateTime::now_utc();
+         let mut cookies = self
+             .0
+             .read()
+             .cookies
+-            .values()
+-            .flat_map(|path_map| {
+-                path_map.values().flat_map(|cookie_map| {
+-                    cookie_map.values().filter_map(|entry| {
++            .iter()
++            .flat_map(|(domain, path_map)| {
++                path_map.values().flat_map(move |cookie_map| {
++                    cookie_map.values().filter_map(move |entry| {
+                         if cookie_is_expired(&entry.cookie, now) {
+                             return None;
+                         }
+ 
+-                        Some((entry.creation_index, Cookie::from(entry.cookie.clone())))
++                        Some((
++                            entry.creation_index,
++                            domain.to_string(),
++                            Cookie::from(entry.cookie.clone()),
++                        ))
+                     })
+                 })
+             })
+             .collect::<Vec<_>>();
+-        cookies.sort_unstable_by_key(|(creation_index, _)| *creation_index);
+-        cookies.into_iter().map(|(_, cookie)| cookie)
++        cookies.sort_unstable_by_key(|(creation_index, _, _)| *creation_index);
++        cookies.into_iter().map(|(_, domain, cookie)| (domain, cookie))
+     }
+ 
+     /// Returns the number of unexpired cookies in the jar.
+@@ -491,6 +518,34 @@
+         assert_eq!(b.name(), "b");
+         assert_eq!(b.domain(), None);
+         assert_eq!(b.path(), Some("/fixed"));
++    }
++
++    #[test]
++    fn jar_get_all_with_domain_gives_each_cookie_its_stored_domain() {
++        let jar = Jar::default();
++        jar.add("a=1", "http://www.example.com/");
++        jar.add("a=1", "http://api.example.com/");
++        jar.add("b=2; Domain=example.com", "http://www.example.com/");
++
++        let cookies = jar
++            .get_all_with_domain()
++            .map(|(domain, cookie)| {
++                let attribute = cookie.domain().map(str::to_owned);
++                (domain, cookie.name().to_owned(), attribute)
++            })
++            .collect::<Vec<_>>();
++        assert_eq!(
++            cookies,
++            vec![
++                ("www.example.com".to_owned(), "a".to_owned(), None),
++                ("api.example.com".to_owned(), "a".to_owned(), None),
++                (
++                    "example.com".to_owned(),
++                    "b".to_owned(),
++                    Some("example.com".to_owned())
++                ),
++            ]
++        );
+     }
+ 
+     #[test]

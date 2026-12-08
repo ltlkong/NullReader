@@ -8,34 +8,24 @@ use super::ParseError;
 
 /// Write side of one output format.
 #[derive(Debug, Clone)]
-pub struct OutputSink(pub FileSink);
+pub(crate) struct OutputSink(pub(crate) FileSink);
 
 impl OutputSink {
     /// Send `chunk` on to storage, waiting while the store is slow.
     ///
     /// # Errors
     /// [`ParseError::OutputClosed`] when the receiving side went away.
-    pub async fn write(&self, chunk: impl Into<Bytes>) -> Result<(), ParseError> {
+    pub(crate) async fn write(&self, chunk: impl Into<Bytes>) -> Result<(), ParseError> {
         self.0
             .write(chunk)
             .await
-            .map_err(|_| ParseError::OutputClosed)
-    }
-
-    /// `write` for converters running on a blocking thread.
-    ///
-    /// # Errors
-    /// [`ParseError::OutputClosed`] when the receiving side went away.
-    pub fn blocking_write(&self, chunk: impl Into<Bytes>) -> Result<(), ParseError> {
-        self.0
-            .blocking_write(chunk)
             .map_err(|_| ParseError::OutputClosed)
     }
 }
 
 /// The sinks of every format this parser makes for one document.
 #[derive(Debug, Clone, Default)]
-pub struct Outputs {
+pub(crate) struct Outputs {
     sinks: HashMap<Format, OutputSink>,
 }
 
@@ -44,9 +34,10 @@ impl Outputs {
         self.sinks.insert(format, sink);
     }
 
-    /// The sink for `format`, if this parser makes it for the task.
-    pub fn get(&self, format: &Format) -> Option<OutputSink> {
-        self.sinks.get(format).cloned()
+    /// The sinks of `formats`, each where this parser makes it for the task; the others are let go,
+    /// so that each output stays open only through the handle that writes it.
+    pub(crate) fn take<const N: usize>(mut self, formats: [&Format; N]) -> [Option<OutputSink>; N] {
+        formats.map(|format| self.sinks.remove(format))
     }
 
     pub(crate) async fn finish(&self) {

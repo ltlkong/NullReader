@@ -25,11 +25,12 @@ use super::*;
 use crate::model::made_up_formats::{PAGE, TEXT_A, TEXT_B};
 use crate::model::made_up_kinds::{heavy_a, light_a};
 use crate::model::{
-    Artifact, ChildEnd, CrawlSpec, Ended, LiveState, ProxyKind, ProxyRef, Reach, ScraperKind,
-    SitemapUse, StoredDocument, TaskEnd, TaskTypeSpec, Timings, Verdict,
+    Artifact, ChildEnd, Country, CrawlSpec, Ended, Failure, FailureReason, LiveState, ParseRecord,
+    ParseSpec, Plan, ProxyKind, ProxyRef, Reach, ScrapeJob, ScraperKind, SitemapUse, Step, StepId,
+    StepRecord, StoredDocument, TaskEnd, TaskTypeSpec, Timings, Verdict, WaitedOn,
 };
-use crate::pool::{PoolStore, Work};
-use crate::producer::Assignment;
+use crate::pool::{self, ItemState, PoolStore, Work};
+use crate::producer::{Assignment, Conversion};
 
 /// The task's deadline in every scenario.
 pub(super) const DEADLINE: u64 = 100_000;
@@ -86,7 +87,6 @@ macro_rules! scenario_tests {
             a_step_that_settled_is_never_late_nor_one_of_a_task_won_or_set_to_end,
             a_win_sets_its_parses_and_the_task_ends_once_each_recorded,
             a_failed_parse_fails_the_task_with_it,
-            a_parse_no_parser_finished_is_given_up_at_its_lease_end,
             the_tasks_end_cancels_the_parses_it_still_has_out,
             a_step_runs_through_its_seed_from_its_set_until_it_ends,
             the_tasks_end_stops_its_steps_running_through_their_seeds,
@@ -97,10 +97,11 @@ macro_rules! scenario_tests {
             a_parents_end_leaves_its_children_still_open_running_on,
             a_parent_set_to_end_keeps_its_result_whatever_child_ends_after,
             a_crawls_pace_is_one_entry_whose_due_hands_it_back,
-            a_same_request_follows_the_open_task_of_it,
-            the_leaders_end_lets_its_request_go,
-            the_leaders_store_ends_its_followers_with_its_result,
-            a_crawls_child_follows_a_scrape_and_a_scrape_a_crawls_child
+            a_same_request_made_while_one_is_open_is_a_task_of_its_own,
+            a_parse_task_is_made_with_its_parses_set_and_ends_once_they_are_recorded,
+            a_planner_with_nothing_to_write_lets_the_task_go_unless_handed_back_since,
+            a_step_the_win_cancelled_leaves_no_lease_and_is_never_given_up,
+            a_turn_takes_the_child_ends_it_read_and_keeps_those_that_came_since
         );
     };
     (@each $rig:path, $attrs:tt, $($name:ident),*) => {
@@ -179,15 +180,16 @@ async fn task_item(r: &impl Rig, spec: &TaskSpec) -> ItemState {
 pub(super) fn report(spec: &TaskSpec, step: StepId, failure: Option<Failure>) -> StepRecord {
     let whole = failure.is_none();
     StepRecord {
+        notes: Vec::new(),
         task_id: spec.id,
         step_id: step,
         scraper: kind_of(step),
         instance: String::new(),
         claimed_at_ms: 0,
-        url: spec.url.clone(),
+        url: spec.url.clone().unwrap(),
         site: plan().site,
         proxy_id: None,
-        sticky_session: false,
+        site_token: None,
         state: crate::model::RouteState::Session,
         identity: None,
         http_status: Some(200),
@@ -198,6 +200,7 @@ pub(super) fn report(spec: &TaskSpec, step: StepId, failure: Option<Failure>) ->
             check: None,
         }),
         failure,
+        late: None,
         timings: Timings {
             total_ms: 500,
             ..Timings::default()
@@ -205,6 +208,8 @@ pub(super) fn report(spec: &TaskSpec, step: StepId, failure: Option<Failure>) ->
         bytes: 1_000,
         traffic_bytes: 0,
         page_opened: false,
+        passed_check: None,
+        stopped_on: None,
         artifacts: if whole {
             vec![Artifact {
                 format: TEXT_A.format,
@@ -221,6 +226,8 @@ pub(super) fn report(spec: &TaskSpec, step: StepId, failure: Option<Failure>) ->
         answer: None,
         requests: None,
         not_made: Vec::new(),
+        loops: Vec::new(),
+        served_from: None,
     }
 }
 
@@ -317,6 +324,9 @@ pub(super) enum Weighed {
     Gone,
     /// It wrote the plan: what the write found.
     Planned(Once),
+    /// It had nothing to write, the task waiting for its parses, and let it go: what the write
+    /// found.
+    Released(Once),
     /// It set the task to end: the task as it is then (what it writes to
     /// Postgres, then stores, [`store`]).
     Ended(Box<TaskSnapshot>),
@@ -329,6 +339,13 @@ impl Weighed {
         match self {
             Weighed::Planned(once) => once,
             other => panic!("not planned: {other:?}"),
+        }
+    }
+
+    fn released(self) -> Once {
+        match self {
+            Weighed::Released(once) => once,
+            other => panic!("not released: {other:?}"),
         }
     }
 
@@ -348,7 +365,8 @@ fn held(task: &TaskSnapshot) -> &TaskResult {
 /// The planner picks the task and weighs it at `now_ms`: it ends it when
 /// task management's rules say it ends (a result it holds already, its
 /// winner's parses all recorded, what its routes showed, its deadline
-/// passed), else writes the plan, adding `add`.
+/// passed), else lets it go while its winner's parses run, else writes the
+/// plan, adding `add`.
 pub(super) async fn weigh(r: &impl Rig, add: &[Step], now_ms: u64) -> Weighed {
     let picked = r.tasks().backend.claim_tasks(10, now_ms).await.unwrap();
     let Some(claimed) = picked.into_iter().next() else {
@@ -362,6 +380,7 @@ pub(super) async fn weigh(r: &impl Rig, add: &[Step], now_ms: u64) -> Weighed {
         return Weighed::Gone;
     };
     let won = decide::won(&task, now_ms);
+    let parsing = matches!(won, Some(Won::Parsing));
     let failure = match &won {
         Some(_) => None,
         None => decide::ended(&task),
@@ -377,6 +396,12 @@ pub(super) async fn weigh(r: &impl Rig, add: &[Step], now_ms: u64) -> Weighed {
     };
     match ending {
         Some(result) => end(r, &task, &result, now_ms).await,
+        None if parsing => Weighed::Released(
+            r.tasks()
+                .release(task.spec.id, task.counters(), now_ms)
+                .await
+                .unwrap(),
+        ),
         None => Weighed::Planned(write(r, &task, add, now_ms).await),
     }
 }
@@ -871,6 +896,13 @@ pub(super) async fn the_sweep_ends_a_task_with_what_it_waited_on(r: &impl Rig) {
         e.waited_on.as_deref(),
         Some(&WaitedOn::Step { scraper: light_a() })
     );
+    assert!(
+        e.message.starts_with(&format!(
+            "not finished {UNFINISHED_AFTER_MS} ms after its deadline: "
+        )),
+        "the sweep's time, as task management holds it: {}",
+        e.message
+    );
     assert!(e.message.contains("step 0 running on"), "{}", e.message);
     assert!(
         e.message.contains("step 1 waiting for a scraper"),
@@ -1201,6 +1233,7 @@ pub(super) fn with_document(spec: &TaskSpec, step: StepId) -> StepRecord {
     let mut o = report(spec, step, None);
     o.artifacts.clear();
     o.document = Some(StoredDocument {
+        sheets: Vec::new(),
         content: PAGE,
         storage_key: document_key(spec, step),
         size: 100,
@@ -1236,22 +1269,6 @@ async fn parse_state(r: &impl Rig, spec: &TaskSpec, parser: &str) -> ItemState {
         .unwrap()[0]
 }
 
-/// The parse leases in the timetable: each parser with when its lease
-/// ends.
-async fn parse_leases(r: &impl Rig) -> Vec<(String, u64)> {
-    let mut leases: Vec<(String, u64)> = r
-        .timetable()
-        .await
-        .into_iter()
-        .filter_map(|(d, at)| match d {
-            TaskDue::ParseLease { parser, .. } => Some((parser, at)),
-            _ => None,
-        })
-        .collect();
-    leases.sort();
-    leases
-}
-
 /// A parse's record: every format asked of it made, unless `failure`.
 fn parse_record(parse: &ParseSpec, failure: Option<Failure>) -> ParseRecord {
     let artifacts = if failure.is_none() {
@@ -1271,9 +1288,9 @@ fn parse_record(parse: &ParseSpec, failure: Option<Failure>) -> ParseRecord {
     ParseRecord {
         step_id: parse.step_id,
         parser: parse.parser.clone(),
-        instance: Some(format!("{}-1", parse.parser)),
+        instance: format!("{}-1", parse.parser),
         artifacts,
-        duration_ms: Some(40),
+        duration_ms: 40,
         failure,
     }
 }
@@ -1324,16 +1341,9 @@ pub(super) async fn a_win_sets_its_parses_and_the_task_ends_once_each_recorded(r
         "a parse for each parser's share of its document"
     );
     assert_eq!(r.cancelled(spec.id).await, [0]);
-    assert_eq!(
-        parse_leases(r).await,
-        [
-            ("parser-a".to_string(), lease_end(DEADLINE)),
-            ("parser-b".to_string(), lease_end(DEADLINE)),
-        ]
-    );
 
     // The planner weighs the win: its parses are not recorded, so it waits.
-    assert_eq!(weigh(r, &[], 3_100).await.planned(), Once::Now);
+    assert_eq!(weigh(r, &[], 3_100).await.released(), Once::Now);
     assert_eq!(task_item(r, &spec).await, ItemState::Absent);
 
     // Each parser takes its parse, read from the task.
@@ -1354,16 +1364,12 @@ pub(super) async fn a_win_sets_its_parses_and_the_task_ends_once_each_recorded(r
     parse_finished(r, &a[0].spec, None, 3_550).await;
     assert_eq!(live(r, &spec).await.ends, 2, "a replay hands nothing back");
     assert_eq!(
-        weigh(r, &[], 3_600).await.planned(),
+        weigh(r, &[], 3_600).await.released(),
         Once::Now,
         "still parsing"
     );
 
     parse_finished(r, &b[0].spec, None, 4_000).await;
-    assert!(
-        parse_leases(r).await.is_empty(),
-        "each record took its lease out"
-    );
     let ended = weigh(r, &[], 4_100).await.ended();
     let result = held(&ended);
     assert_eq!(
@@ -1435,80 +1441,10 @@ pub(super) async fn a_failed_parse_fails_the_task_with_it(r: &impl Rig) {
     store(r, &ended).await;
 }
 
-pub(super) async fn a_parse_no_parser_finished_is_given_up_at_its_lease_end(r: &impl Rig) {
-    let spec = planned_to_parse(r).await;
-    step_finished(r, &with_document(&spec, 1), 3_000).await;
-    assert_eq!(weigh(r, &[], 3_100).await.planned(), Once::Now);
-    // Parser b takes its parse and stops; no parser of type a takes its.
-    assert_eq!(take_parses(r, "parser-b").await.len(), 1);
-
-    let lease = |parser: &str| TaskDue::ParseLease {
-        task: spec.id,
-        step: 1,
-        parser: parser.into(),
-    };
-    due(r, lease("parser-a"), lease_end(DEADLINE)).await;
-    let task = live(r, &spec).await;
-    let given_up = task.parses[0].record.as_ref().expect("given up");
-    let f = given_up.failure.as_ref().expect("failed");
-    assert_eq!(
-        (f.reason, f.waited_on.as_deref()),
-        (
-            FailureReason::NotTaken,
-            Some(&WaitedOn::Parser {
-                parser: "parser-a".into()
-            })
-        )
-    );
-    assert!(
-        f.message
-            .contains("was not taken by a parser of type parser-a"),
-        "{}",
-        f.message
-    );
-    assert_eq!(parse_state(r, &spec, "parser-a").await, ItemState::Absent);
-    assert_eq!(task_item(r, &spec).await, ItemState::Open, "handed back");
-    assert_eq!(r.cancelled(spec.id).await, [0], "no parser held it");
-
-    due(r, lease("parser-b"), lease_end(DEADLINE)).await;
-    let task = live(r, &spec).await;
-    let f = task.parses[1]
-        .record
-        .as_ref()
-        .unwrap()
-        .failure
-        .clone()
-        .unwrap();
-    assert_eq!(f.reason, FailureReason::Lost);
-    assert!(
-        f.message.contains("its parser did not report"),
-        "{}",
-        f.message
-    );
-    assert_eq!(parse_state(r, &spec, "parser-b").await, ItemState::Absent);
-    assert_eq!(
-        r.cancelled(spec.id).await,
-        [0, 1],
-        "its parser told to stop"
-    );
-    // A lease end of a parse that has its record does nothing.
-    due(r, lease("parser-a"), lease_end(DEADLINE) + 1).await;
-    assert_eq!(live(r, &spec).await.ends, task.ends);
-
-    let ended = weigh(r, &[], lease_end(DEADLINE) + 2).await.ended();
-    assert!(
-        error(held(&ended))
-            .message
-            .starts_with("parser parser-a: the parse of step 1 was not taken"),
-        "{}",
-        error(held(&ended)).message
-    );
-}
-
 pub(super) async fn the_tasks_end_cancels_the_parses_it_still_has_out(r: &impl Rig) {
     let spec = planned_to_parse(r).await;
     step_finished(r, &with_document(&spec, 1), 3_000).await;
-    assert_eq!(weigh(r, &[], 3_100).await.planned(), Once::Now);
+    assert_eq!(weigh(r, &[], 3_100).await.released(), Once::Now);
     // Parser a runs its parse; parser b's waits.
     assert_eq!(take_parses(r, "parser-a").await.len(), 1);
 
@@ -1533,7 +1469,6 @@ pub(super) async fn the_tasks_end_cancels_the_parses_it_still_has_out(r: &impl R
     for parser in ["parser-a", "parser-b"] {
         assert_eq!(parse_state(r, &spec, parser).await, ItemState::Absent);
     }
-    assert!(parse_leases(r).await.is_empty());
     assert_eq!(
         r.cancelled(spec.id).await,
         [0, 1],
@@ -1564,6 +1499,7 @@ fn seed(id: &str) -> ProxyRef {
         place: None,
         group: None,
         exit_ip: None,
+        token: None,
     }
 }
 
@@ -1663,13 +1599,14 @@ pub(super) async fn a_background_step_runs_through_its_seed_until_it_reports_or_
     r: &impl Rig,
 ) {
     let job = |id: u128, proxy: Option<ProxyRef>| ScrapeJob {
+        sheets: false,
         task_id: uuid::Uuid::from_u128(id),
         step_id: 0,
         delivers: crate::model::Delivers::Session,
         loads: crate::model::Loads::Least,
         url: "https://a.example/p".into(),
         site: plan().site,
-        country: "US".into(),
+        country: Some(Country::from_static("US")),
         proxy,
         route: crate::model::Route::New,
         capture_session: true,
@@ -1749,8 +1686,8 @@ fn child(parent: &TaskSpec, n: u128) -> TaskSpec {
     TaskSpec {
         id: TaskId::from_u128(n),
         parent: Some(parent.id),
-        url: format!("https://a.example/{n}"),
-        original_url: format!("https://a.example/{n}"),
+        url: Some(format!("https://a.example/{n}")),
+        original_url: Some(format!("https://a.example/{n}")),
         ..spec(DEADLINE)
     }
 }
@@ -1785,6 +1722,7 @@ async fn paced_turn(
         plan: &plan,
         state,
         read: read.counters(),
+        heard: read.child_ends.len(),
         at_ms: now_ms,
         children,
         pace_due_at_ms,
@@ -1885,34 +1823,45 @@ pub(super) async fn a_childs_end_reaches_its_parent_and_its_next_turn_hears_it(r
         task.child_ends,
         [ChildEnd {
             task_id: first.id,
-            url: first.url.clone(),
+            url: first.url.clone().unwrap(),
             replied_url: None,
             status: Ended::Failed,
             artifacts: Vec::new(),
             error: result.failure().map(|(f, _)| f.clone()),
             traffic_bytes: 300,
+            scraper: None,
+            total_ms: result.total_ms(),
+            not_made: Vec::new(),
+            ended: result.failure().map(|(_, ended)| ended.clone()),
         }]
     );
 
-    // A turn on what the planner read before is refused, the parent left
-    // in the task pool; one on what it reads now hears the end.
+    // A turn on what the planner read before the end came is written: it
+    // takes out no end it did not read, and the parent is offered again for
+    // the end that came since. One on what it reads now hears the end.
     assert_eq!(
         turn(r, &before, r#"{"turn":2}"#, &[], 2_200).await,
-        Once::Before
+        Once::Now
     );
-    assert_eq!(task_item(r, &parent).await, ItemState::Open);
-    let read = live(r, &parent).await;
     assert_eq!(
-        read.parent_state.as_deref(),
-        Some(r#"{"turn":1}"#),
-        "nothing written"
+        task_item(r, &parent).await,
+        ItemState::Open,
+        "offered again"
     );
-    assert_eq!(turn(r, &read, r#"{"turn":2}"#, &[], 2_300).await, Once::Now);
+    let read = live(r, &parent).await;
+    assert_eq!(read.parent_state.as_deref(), Some(r#"{"turn":2}"#));
+    assert_eq!(read.child_ends.len(), 1, "the end it did not read stays");
+    assert_eq!(
+        turn(r, &before, r#"{"turn":"stale"}"#, &[], 2_250).await,
+        Once::Before,
+        "a read from before the last turn's write is refused"
+    );
+    assert_eq!(turn(r, &read, r#"{"turn":3}"#, &[], 2_300).await, Once::Now);
     let task = live(r, &parent).await;
     assert!(task.child_ends.is_empty(), "heard");
     assert_eq!(
         (task.parent_state.as_deref(), task.planned),
-        (Some(r#"{"turn":2}"#), 2)
+        (Some(r#"{"turn":3}"#), 3)
     );
     assert_eq!(task_item(r, &parent).await, ItemState::Absent);
 
@@ -1929,7 +1878,7 @@ pub(super) async fn a_childs_end_reaches_its_parent_and_its_next_turn_hears_it(r
     let heard = &task.child_ends[0];
     assert_eq!(
         (heard.task_id, heard.status, heard.replied_url.as_deref()),
-        (second.id, Ended::Success, Some(second.url.as_str()))
+        (second.id, Ended::Success, second.url.as_deref())
     );
     assert_eq!(heard.artifacts, result.artifacts());
 }
@@ -1943,6 +1892,8 @@ fn closed(parent: &TaskSpec, now_ms: u64) -> TaskResult {
         scraper: None,
         pages: Vec::new(),
         not_made: Vec::new(),
+        results: Vec::new(),
+        served_from: None,
     }
 }
 
@@ -2118,7 +2069,8 @@ pub(super) async fn a_crawls_pace_is_one_entry_whose_due_hands_it_back(r: &impl 
     assert_eq!(task_item(r, &parent).await, ItemState::Absent, "planned");
 
     // It falls due: the crawl is handed back, for a planner's turn to make
-    // the child; a turn on what the planner read before is refused.
+    // the child. A turn on what the planner read before is written, and the
+    // crawl offered again for the due it did not read.
     let before = live(r, &parent).await;
     due(r, TaskDue::Pace { task: parent.id }, 5_000).await;
     let task = live(r, &parent).await;
@@ -2126,13 +2078,18 @@ pub(super) async fn a_crawls_pace_is_one_entry_whose_due_hands_it_back(r: &impl 
     assert_eq!(task_item(r, &parent).await, ItemState::Open, "handed back");
     assert_eq!(
         paced_turn(r, &before, r#"{"turn":4}"#, &[], 5_100, None).await,
-        Once::Before
+        Once::Now
+    );
+    assert_eq!(
+        task_item(r, &parent).await,
+        ItemState::Open,
+        "offered again for its pace"
     );
     let read = live(r, &parent).await;
     let made = [child(&parent, 73)];
     let next = Some(7_000);
     assert_eq!(
-        paced_turn(r, &read, r#"{"turn":4}"#, &made, 5_200, next).await,
+        paced_turn(r, &read, r#"{"turn":5}"#, &made, 5_200, next).await,
         Once::Now
     );
     assert_eq!(
@@ -2158,267 +2115,286 @@ pub(super) async fn a_crawls_pace_is_one_entry_whose_due_hands_it_back(r: &impl 
     assert!(paces(r).await.is_empty(), "taken out with the crawl");
 }
 
-// ---- same requests follow one task -------------------------------------
+// ---- every task its own ----------------------------------------------------
 
-/// Scrape `spec` made by the planner's own write at its creation (holding
-/// the key of its request), then planned at 1 s: its first routes set.
-async fn leading(r: &impl Rig, spec: &TaskSpec) {
-    r.tasks().create(spec, spec.created_at_ms).await.unwrap();
-    assert_eq!(
-        r.tasks()
-            .planned(spec, &first_routes(), 0, Counters::default(), 1_000)
-            .await
-            .unwrap(),
-        Once::Now
-    );
-}
-
-/// Task `n` of `spec`'s request, made at `at_ms` by the planner's own
-/// write, with a deadline of its own later than `spec`'s.
-async fn same_request(r: &impl Rig, spec: &TaskSpec, n: u128, at_ms: u64) -> TaskSpec {
-    let same = TaskSpec {
-        id: TaskId::from_u128(n),
-        created_at_ms: at_ms,
-        deadline_at_ms: at_ms + 2 * DEADLINE,
-        ..spec.clone()
+/// A scrape made while one of the same request is open is a task of its
+/// own: todo, in the task pool, its own deadline in the timetable.
+pub(super) async fn a_same_request_made_while_one_is_open_is_a_task_of_its_own(r: &impl Rig) {
+    let first = spec(DEADLINE);
+    r.tasks().create(&first, first.created_at_ms).await.unwrap();
+    let second = TaskSpec {
+        id: TaskId::from_u128(8),
+        created_at_ms: 1_500,
+        deadline_at_ms: 1_500 + 2 * DEADLINE,
+        ..first.clone()
     };
-    r.tasks().create(&same, at_ms).await.unwrap();
-    same
-}
-
-/// The deadlines in the timetable.
-async fn deadlines(r: &impl Rig) -> Vec<TaskDue> {
-    r.timetable()
+    r.tasks().create(&second, 1_500).await.unwrap();
+    for task in [&first, &second] {
+        let made = live(r, task).await;
+        assert_eq!(
+            (made.status, made.spec.deadline_at_ms),
+            (Some(LiveState::Todo), task.deadline_at_ms)
+        );
+        assert_eq!(task_item(r, task).await, ItemState::Open);
+    }
+    let mut deadlines: Vec<TaskDue> = r
+        .timetable()
         .await
         .into_iter()
         .map(|(d, _)| d)
         .filter(|d| matches!(d, TaskDue::Deadline { .. }))
-        .collect()
+        .collect();
+    deadlines.sort_by_key(TaskDue::member);
+    let mut expected = vec![
+        TaskDue::Deadline { task: first.id },
+        TaskDue::Deadline { task: second.id },
+    ];
+    expected.sort_by_key(TaskDue::member);
+    assert_eq!(deadlines, expected, "each its own");
 }
 
-pub(super) async fn a_same_request_follows_the_open_task_of_it(r: &impl Rig) {
-    let leader = spec(DEADLINE);
-    leading(r, &leader).await;
-    let follower = same_request(r, &leader, 8, 1_500).await;
+// ---- a parse task ----------------------------------------------------------
 
-    let made = live(r, &follower).await;
+/// A parse task of an uploaded page, made at 1 s with a parse for each of
+/// `parsers` (each its type and the format it makes): its spec and its
+/// file.
+async fn parse_task(
+    r: &impl Rig,
+    parsers: &[(&str, crate::model::Format)],
+) -> (TaskSpec, crate::model::UploadSpec) {
+    let base = spec(DEADLINE);
+    let file = crate::model::UploadSpec {
+        name: Some("page.html".into()),
+        kind: PAGE,
+        content_type: "text/html".into(),
+        charset: Some("utf-8".into()),
+        size: 100,
+        storage_key: format!("a/20260101/{}/0/content.html", base.id),
+    };
+    let spec = TaskSpec {
+        type_spec: TaskTypeSpec::Parse(file.clone()),
+        url: None,
+        original_url: None,
+        origin: None,
+        formats: parsers.iter().map(|(_, format)| format.clone()).collect(),
+        traffic_limit_bytes: 0,
+        ..base
+    };
+    let conversions: Vec<Conversion> = parsers
+        .iter()
+        .map(|(parser, format)| Conversion {
+            parser: (*parser).into(),
+            content: PAGE,
+            formats: vec![format.clone()],
+        })
+        .collect();
+    r.tasks()
+        .create_parsing(&spec, &file, &conversions, 1_000)
+        .await
+        .unwrap();
+    (spec, file)
+}
+
+pub(super) async fn a_parse_task_is_made_with_its_parses_set_and_ends_once_they_are_recorded(
+    r: &impl Rig,
+) {
+    let (spec, file) = parse_task(r, &[("parser-a", TEXT_A.format)]).await;
     assert_eq!(
-        (made.status, made.leader, made.spec.deadline_at_ms),
-        (Some(LiveState::Todo), Some(leader.id), DEADLINE),
-        "todo, its deadline its leader's"
-    );
-    assert!(made.plan.is_none() && made.followers.is_empty());
-    assert_eq!(
-        task_item(r, &follower).await,
+        task_item(r, &spec).await,
         ItemState::Absent,
-        "no route of its own"
+        "no planner is asked of it"
     );
-    let led = live(r, &leader).await;
     assert_eq!(
-        (led.leader, led.followers.as_slice()),
+        r.tasks().status(spec.id).await.unwrap(),
+        Some(LiveState::Running)
+    );
+    assert!(
+        r.timetable()
+            .await
+            .contains(&(TaskDue::Deadline { task: spec.id }, DEADLINE)),
+        "its deadline"
+    );
+
+    // Its parser takes the uploaded file, which has no address.
+    let a = take_parses(r, "parser-a").await;
+    assert_eq!(a.len(), 1);
+    assert_eq!(
         (
+            a[0].spec.step_id,
+            a[0].spec.url.clone(),
+            a[0].spec.storage_key.clone(),
+            a[0].spec.charset.clone(),
+            a[0].spec.formats.clone(),
+        ),
+        (
+            UPLOAD_STEP,
             None,
-            &[Follower {
-                id: follower.id,
-                created_at_ms: 1_500
-            }][..]
+            file.storage_key.clone(),
+            Some("utf-8".to_string()),
+            vec![TEXT_A.format],
         )
     );
+    parse_finished(r, &a[0].spec, None, 2_000).await;
     assert_eq!(
-        deadlines(r).await,
-        [TaskDue::Deadline { task: leader.id }],
-        "the leader's alone"
+        task_item(r, &spec).await,
+        ItemState::Open,
+        "its parse handed it back"
     );
 
-    // Another request (another format) makes a task of its own.
-    let other = TaskSpec {
-        id: TaskId::from_u128(9),
-        formats: vec![TEXT_A.format, TEXT_B.format],
-        ..leader.clone()
+    // The planner reads it ended by its parses alone.
+    let picked = r.tasks().backend.claim_tasks(10, 2_100).await.unwrap();
+    let Some(Work::Read(PickedTask {
+        task: Some(task), ..
+    })) = picked.into_iter().next().map(|claimed| claimed.work)
+    else {
+        panic!("the task reads")
     };
-    r.tasks().create(&other, 1_600).await.unwrap();
-    let made = live(r, &other).await;
-    assert_eq!((made.leader, made.spec.deadline_at_ms), (None, DEADLINE));
-    assert_eq!(task_item(r, &other).await, ItemState::Open);
-    assert!(
-        deadlines(r)
+    let Won::Done(result) = decide::uploaded(&task, 2_100) else {
+        panic!("its parse recorded")
+    };
+    assert_eq!(
+        (result.status(), result.scraper().cloned()),
+        (Ended::Success, None)
+    );
+    assert_eq!(
+        result
+            .artifacts()
+            .iter()
+            .map(|a| a.format.clone())
+            .collect::<Vec<_>>(),
+        [TEXT_A.format]
+    );
+    let ended = end(r, &task, &result, 2_100).await.ended();
+    store(r, &ended).await;
+    assert!(r.snapshot(spec.id).await.is_none());
+    assert!(r.timetable().await.is_empty());
+}
+
+/// A planner that read a parse still out has nothing to write: it lets the
+/// task go, and a parse that recorded while it held the task offers it
+/// again rather than being lost until the deadline.
+pub(super) async fn a_planner_with_nothing_to_write_lets_the_task_go_unless_handed_back_since(
+    r: &impl Rig,
+) {
+    let (spec, _) = parse_task(
+        r,
+        &[("parser-a", TEXT_A.format), ("parser-b", TEXT_B.format)],
+    )
+    .await;
+    let a = take_parses(r, "parser-a").await;
+    let b = take_parses(r, "parser-b").await;
+    parse_finished(r, &a[0].spec, None, 2_000).await;
+    assert_eq!(task_item(r, &spec).await, ItemState::Open, "handed back");
+
+    // A planner holds it, reading parse b still out; parse b records
+    // meanwhile, and its hand-back finds the task held.
+    assert_eq!(take_tasks(r).await, 1);
+    let read = live(r, &spec).await;
+    assert!(matches!(decide::uploaded(&read, 2_100), Won::Parsing));
+    parse_finished(r, &b[0].spec, None, 2_200).await;
+    assert_eq!(task_item(r, &spec).await, ItemState::Claimed);
+
+    // Letting it go sets it open again, for what the planner did not read.
+    assert_eq!(
+        r.tasks()
+            .release(spec.id, read.counters(), 2_300)
             .await
-            .contains(&TaskDue::Deadline { task: other.id })
+            .unwrap(),
+        Once::Before
     );
-}
-
-pub(super) async fn the_leaders_end_lets_its_request_go(r: &impl Rig) {
-    let leader = spec(DEADLINE);
-    leading(r, &leader).await;
-
-    // A follower's own end leaves the request with its leader.
-    let first = same_request(r, &leader, 8, 1_500).await;
-    let read = live(r, &first).await;
-    let lost = decide::failed(
-        &first,
-        decide::leader_lost(leader.id),
-        TaskEnd::LeaderLost,
-        1_600,
-    );
-    store(r, &end(r, &read, &lost, 1_600).await.ended()).await;
-    let second = same_request(r, &leader, 9, 1_700).await;
-    assert_eq!(live(r, &second).await.leader, Some(leader.id));
-
-    // The leader set to end lets it go: the next request makes a task of
-    // its own, which the one after follows.
-    let read = live(r, &leader).await;
-    let over = decide::failed(
-        &leader,
-        Failure::internal("over"),
-        TaskEnd::Unplanned,
-        2_000,
-    );
-    let ended = end(r, &read, &over, 2_000).await.ended();
-    let third = same_request(r, &leader, 10, 2_100).await;
-    let made = live(r, &third).await;
-    assert_eq!(
-        (made.leader, made.spec.deadline_at_ms),
-        (None, third.deadline_at_ms)
-    );
-    assert_eq!(task_item(r, &third).await, ItemState::Open);
-    let fourth = same_request(r, &leader, 11, 2_200).await;
-    assert_eq!(live(r, &fourth).await.leader, Some(third.id));
-
-    // The old leader's store ends its follower still open, and leaves the
-    // request with the new leader.
-    store(r, &ended).await;
-    let ended_with = live(r, &second).await;
-    let got = held(&ended_with);
-    assert_eq!(
-        (got.task_id(), got.status(), got.failure()),
-        (second.id, Ended::Failed, over.failure())
-    );
-    let fifth = same_request(r, &leader, 12, 2_300).await;
-    assert_eq!(live(r, &fifth).await.leader, Some(third.id));
-}
-
-pub(super) async fn the_leaders_store_ends_its_followers_with_its_result(r: &impl Rig) {
-    let leader = spec(DEADLINE);
-    leading(r, &leader).await;
-    let followers = [
-        same_request(r, &leader, 8, 1_500).await,
-        same_request(r, &leader, 9, 1_600).await,
-    ];
-
-    // The leader's light route wins, having spent 300 bytes.
-    let mut won = report(&leader, 0, None);
-    won.traffic_bytes = 300;
-    step_finished(r, &won, 2_000).await;
-    let read = live(r, &leader).await;
-    let Some(Won::Done(result)) = decide::won(&read, 2_100) else {
-        panic!("won")
+    assert_eq!(task_item(r, &spec).await, ItemState::Open, "offered again");
+    let read = live(r, &spec).await;
+    let Won::Done(result) = decide::uploaded(&read, 2_400) else {
+        panic!("both parses recorded")
     };
-    let ended = end(r, &read, &result, 2_100).await.ended();
-    for f in &followers {
-        assert!(live(r, f).await.result.is_none(), "not before it is stored");
-    }
-    store(r, &ended).await;
-    assert!(r.snapshot(leader.id).await.is_none(), "stored and wiped");
+    assert_eq!(result.status(), Ended::Success);
 
-    let stores = stores(r).await;
-    for f in &followers {
-        let task = live(r, f).await;
-        let got = held(&task);
-        assert_eq!(
-            (got.task_id(), got.status(), got.artifacts(), got.failure()),
-            (f.id, Ended::Success, result.artifacts(), None),
-            "the leader's result, its storage keys"
-        );
-        assert_eq!(
-            (task.status, task.leader, task.traffic_bytes),
-            (Some(LiveState::Ending), Some(leader.id), 0),
-            "no traffic spent"
-        );
-        assert!(task.plan.is_none() && task.attempts.is_empty());
-        assert_eq!(task_item(r, f).await, ItemState::Open, "for a planner");
-        assert!(
-            stores
-                .iter()
-                .any(|(d, _)| *d == TaskDue::Store { task: f.id }),
-            "its store due"
-        );
-    }
-
-    // The planner writes and stores each as any task set to end.
-    for f in &followers {
-        let read = live(r, f).await;
-        let set = end(r, &read, held(&read), 3_000).await.ended();
-        assert_eq!(set.leader, Some(leader.id));
-        store(r, &set).await;
-        assert!(r.snapshot(f.id).await.is_none());
-        assert_eq!(task_item(r, f).await, ItemState::Absent);
-    }
+    // Let go on what is still so, its item leaves the task pool and nothing
+    // of it is written.
+    assert_eq!(take_tasks(r).await, 1);
+    assert_eq!(
+        r.tasks()
+            .release(spec.id, read.counters(), 2_500)
+            .await
+            .unwrap(),
+        Once::Now
+    );
+    assert_eq!(task_item(r, &spec).await, ItemState::Absent);
+    let after = live(r, &spec).await;
+    assert_eq!(after.counters(), read.counters(), "nothing written");
 }
 
-pub(super) async fn a_crawls_child_follows_a_scrape_and_a_scrape_a_crawls_child(r: &impl Rig) {
-    // Page n of the crawl, asked by a scrape of its own (task 100 + n).
-    let page = |n: u128| TaskSpec {
-        id: TaskId::from_u128(100 + n),
-        parent: None,
-        ..child(&crawl(), n)
-    };
-    let scrape = page(71);
-    leading(r, &scrape).await;
+/// The win cancels the steps no scraper took: their leases go with them,
+/// and a lease's entry that ran anyway gives up no step of a task won.
+pub(super) async fn a_step_the_win_cancelled_leaves_no_lease_and_is_never_given_up(r: &impl Rig) {
+    let spec = planned_to_parse(r).await;
+    step_finished(r, &with_document(&spec, 1), 3_000).await;
+    assert_eq!(r.cancelled(spec.id).await, [0], "the step no scraper took");
+    assert!(
+        leases(r, &spec, 0).await.is_empty(),
+        "its lease left with it"
+    );
+    assert_eq!(weigh(r, &[], 3_100).await.released(), Once::Now);
+    let before = live(r, &spec).await;
+
+    // Its lease's entry, taken from the timetable before the win, runs.
+    due(
+        r,
+        TaskDue::ScrapeLease {
+            task: spec.id,
+            step: 0,
+        },
+        lease_end(6_000),
+    )
+    .await;
+    let task = live(r, &spec).await;
+    assert!(task.given_up.is_empty(), "{:?}", task.given_up);
+    assert_eq!(task.ends, before.ends, "nothing handed back");
+    assert_eq!(task_item(r, &spec).await, ItemState::Absent);
+}
+
+/// Child `spec`, planned, fails at `now_ms` and is ended and stored: its
+/// end reaches its parent.
+async fn child_failed(r: &impl Rig, spec: &TaskSpec, now_ms: u64) {
+    finished(r, spec, 0, blocked(), now_ms).await;
+    let read = live(r, spec).await;
+    let failure = Failure::new(FailureReason::Blocked, "blocked");
+    let result = decide::failed(spec, failure, TaskEnd::Unplanned, now_ms);
+    store(r, &end(r, &read, &result, now_ms).await.ended()).await;
+}
+
+/// A child's end that comes while a planner turns its parent does not
+/// throw the turn away: the turn takes out the ends it read, the one that
+/// came since stays, and the parent is offered again for it.
+pub(super) async fn a_turn_takes_the_child_ends_it_read_and_keeps_those_that_came_since(
+    r: &impl Rig,
+) {
     let (parent, [first, second]) = crawling(r).await;
+    plan_child(r, &first, 1_500).await;
+    plan_child(r, &second, 1_600).await;
+    child_failed(r, &first, 2_000).await;
+    assert_eq!(take_tasks(r).await, 1, "a planner holds the parent");
+    let read = live(r, &parent).await;
+    assert_eq!(read.child_ends.len(), 1);
 
-    // Page 71 follows the scrape; page 72 leads.
-    let follows = live(r, &first).await;
+    child_failed(r, &second, 2_200).await;
+    assert_eq!(task_item(r, &parent).await, ItemState::Claimed);
     assert_eq!(
-        (follows.leader, follows.spec.parent),
-        (Some(scrape.id), Some(parent.id))
+        turn(r, &read, r#"{"turn":2}"#, &[], 2_300).await,
+        Once::Now,
+        "written, though an end came since it was read"
     );
-    assert_eq!(task_item(r, &first).await, ItemState::Absent);
-    assert_eq!(live(r, &second).await.leader, None);
-    assert_eq!(task_item(r, &second).await, ItemState::Open);
-    let later = same_request(r, &page(72), 172, 1_200).await;
-    assert_eq!(live(r, &later).await.leader, Some(second.id));
-
-    // The scrape wins, its page redirected: page 71 ends with its result,
-    // and its end reaches the crawl with where the page replied.
-    let mut won = report(&scrape, 0, None);
-    won.url = "https://b.example/71".into();
-    step_finished(r, &won, 2_000).await;
-    let read = live(r, &scrape).await;
-    let Some(Won::Done(result)) = decide::won(&read, 2_100) else {
-        panic!("won")
-    };
-    store(r, &end(r, &read, &result, 2_100).await.ended()).await;
-    let read = live(r, &first).await;
-    store(r, &end(r, &read, held(&read), 2_200).await.ended()).await;
-    let heard = live(r, &parent).await.child_ends;
-    assert_eq!(heard.len(), 1);
+    let task = live(r, &parent).await;
+    let kept: Vec<TaskId> = task.child_ends.iter().map(|e| e.task_id).collect();
     assert_eq!(
-        (
-            heard[0].task_id,
-            heard[0].status,
-            heard[0].artifacts.as_slice(),
-            heard[0].traffic_bytes
-        ),
-        (first.id, Ended::Success, result.artifacts(), 0)
+        kept,
+        [second.id],
+        "the end it read taken out, the later kept"
     );
+    assert_eq!(task.parent_state.as_deref(), Some(r#"{"turn":2}"#));
     assert_eq!(
-        (heard[0].url.as_str(), heard[0].replied_url.as_deref()),
-        (first.url.as_str(), Some("https://b.example/71")),
-        "where its leader's page replied"
-    );
-
-    // Page 72 wins: the scrape of it ends with its result.
-    plan_child(r, &second, 2_300).await;
-    finished(r, &second, 0, None, 2_400).await;
-    let read = live(r, &second).await;
-    let Some(Won::Done(result)) = decide::won(&read, 2_500) else {
-        panic!("won")
-    };
-    store(r, &end(r, &read, &result, 2_500).await.ended()).await;
-    let ended_with = live(r, &later).await;
-    let got = held(&ended_with);
-    assert_eq!(
-        (got.task_id(), got.status(), got.artifacts()),
-        (later.id, Ended::Success, result.artifacts())
+        task_item(r, &parent).await,
+        ItemState::Open,
+        "offered again for the end it did not read"
     );
 }

@@ -20,10 +20,12 @@ fn reads_each_kind_and_writes_it_back_the_same() {
         r#"{"fact":"prose_paragraphs","at_most":1999}"#,
         r#"{"url":"sent-home"}"#,
         r#"{"final_url":{"matches":"x"}}"#,
+        r#"{"final_url":{"matches":"$chooser-address"}}"#,
         r#"{"asked_url":{"matches":"x"}}"#,
         r#"{"fact":"shown_text","at_most":2000}"#,
         r#"{"fact":"main_shown_text","at_most":25,"percent_of":"shown_text"}"#,
         r#"{"fact":"has_h1","is":false}"#,
+        r#"{"fact":"top_headings","matches":"$rate-limit-words"}"#,
         r#"{"fact":"scripts","is":0}"#,
         r#"{"fact":"ids","has":"challenge-form"}"#,
         r#"{"seen":"main, [role=main]"}"#,
@@ -31,7 +33,9 @@ fn reads_each_kind_and_writes_it_back_the_same() {
         r#"{"seen":"[role=tab]","unframed":true}"#,
         r#"{"empty":"[role=tabpanel]"}"#,
         r#"{"empty":"ul, ol","holding":"template"}"#,
+        r#"{"empty":{"list":"tab-panels"}}"#,
         r#"{"named":"(?i)skeleton","at_least":5}"#,
+        r#"{"named":"$loader-names","at_least":5}"#,
         r#"{"body":{"matches":"(?i)try again"}}"#,
         r#"{"css":"main, [role=main]"}"#,
         r#"{"css":"li.card","at_least":3}"#,
@@ -47,6 +51,13 @@ fn reads_each_kind_and_writes_it_back_the_same() {
         Condition::Fact {
             fact: Fact::Scripts,
             test: FactTest::Is(Literal::Number(0))
+        }
+    );
+    assert_eq!(
+        condition(r#"{"fact":"title","matches":"$rate-limit-words"}"#).unwrap(),
+        Condition::Fact {
+            fact: Fact::Title,
+            test: FactTest::Matches(Pattern::Condition("rate-limit-words".into()))
         }
     );
 }

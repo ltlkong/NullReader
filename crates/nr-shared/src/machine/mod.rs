@@ -1,119 +1,52 @@
-//! The machine this process runs on, read once at start: its memory and usable cores.
+//! The machine this process runs on, read once at start: its memory and usable cores, and the
+//! process's sampler on it. One type, `load-pace`'s ([`Machine`]), named here so that every service
+//! reads it from one place.
 
-use std::fmt;
+pub use load_pace::{Bytes, Capacity, Machine, Place, ReadError, Sampler, Source};
 
-pub use load_pace::{Capacity, Place, Reading, Sampler};
+/// The share of the memory a process has that its holdings are given: more than 0 and at most 1,
+/// checked once, when it is read (a service's `memory_share` key).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(try_from = "f64")]
+pub struct Share(f64);
 
-/// The memory this process has and the cores it may run on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Machine {
-    machine: load_pace::Machine,
-}
-
-/// The machine could not be read ([`Machine::read`]): what of it, and why, is its source.
+/// A memory share out of its range.
 #[derive(Debug, thiserror::Error)]
-#[error("the machine cannot be read")]
-pub struct MachineError(#[source] load_pace::ReadError);
+#[error("a memory share must be more than 0 and at most 1 (got {0})")]
+pub struct ShareError(f64);
 
-/// Where the figure came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    /// The container's limit (cgroup).
-    Cgroup,
-    /// The host's physical memory: no limit is set.
-    Host,
-    /// Given, not read (tests).
-    Given,
-}
-
-impl Machine {
-    /// Read the machine.
+impl Share {
+    /// `share`, when it is more than 0 and at most 1.
     ///
     /// # Errors
-    /// [`MachineError`] when the system does not give the memory or the cores, or reports no
-    /// memory.
-    pub fn read() -> Result<Self, MachineError> {
-        Ok(Self {
-            machine: load_pace::Machine::read().map_err(MachineError)?,
-        })
-    }
-
-    /// A machine of `memory` bytes and `cores` cores (at least one), given rather than read.
-    pub fn of(memory: u64, cores: usize) -> Self {
-        Self {
-            machine: load_pace::Machine::of(memory, cores),
-        }
-    }
-
-    /// The memory this process has, in bytes.
-    pub fn memory(&self) -> u64 {
-        self.machine.memory()
-    }
-
-    /// The cores this process may run on (at least one).
-    pub fn cores(&self) -> usize {
-        self.machine.cores()
-    }
-
-    /// Where the memory figure came from.
-    pub fn source(&self) -> Source {
-        if self.machine.given() {
-            Source::Given
-        } else if self.machine.limited() {
-            Source::Cgroup
+    /// [`ShareError`] when it is not.
+    pub const fn new(share: f64) -> Result<Self, ShareError> {
+        if share > 0.0 && share <= 1.0 {
+            Ok(Self(share))
         } else {
-            Source::Host
+            Err(ShareError(share))
         }
     }
 
-    /// `share` (0 to 1) of the memory, in bytes.
-    pub fn share(&self, share: f64) -> u64 {
-        (self.memory() as f64 * share.clamp(0.0, 1.0)) as u64
+    /// `share`, a constant: out of range, the build fails.
+    pub const fn constant(share: f64) -> Self {
+        match Self::new(share) {
+            Ok(share) => share,
+            Err(_) => panic!("a memory share must be more than 0 and at most 1"),
+        }
     }
 
-    /// The process's sampler, started on this machine.
-    ///
-    /// # Errors
-    /// [`MachineError`] when the memory of a machine read cannot be read.
-    pub fn sampler(&self) -> Result<Sampler, MachineError> {
-        Sampler::on(self.machine).map_err(MachineError)
+    /// The share, more than 0 and at most 1.
+    pub const fn get(self) -> f64 {
+        self.0
     }
 }
 
-impl fmt::Display for Machine {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let from = match self.source() {
-            Source::Cgroup => "the container's limit",
-            Source::Host => "the host's memory",
-            Source::Given => "given",
-        };
-        write!(
-            f,
-            "{} ({from}), {} cores",
-            Bytes(self.memory()),
-            self.cores()
-        )
-    }
-}
+impl TryFrom<f64> for Share {
+    type Error = ShareError;
 
-/// A number of bytes as a person reads it (`1.5 GiB`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Bytes(pub u64);
-
-impl fmt::Display for Bytes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-        let mut value = self.0 as f64;
-        let mut unit = 0;
-        while value >= 1024.0 && unit < UNITS.len() - 1 {
-            value /= 1024.0;
-            unit += 1;
-        }
-        if unit == 0 {
-            write!(f, "{} B", self.0)
-        } else {
-            write!(f, "{value:.1} {}", UNITS[unit])
-        }
+    fn try_from(share: f64) -> Result<Self, ShareError> {
+        Self::new(share)
     }
 }
 

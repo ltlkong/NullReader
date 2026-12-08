@@ -10,8 +10,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::conn::Kv;
-use crate::bus::{Hear, Heard};
 use crate::retry::Backoff;
+use crate::stores::{Hear, Heard};
 
 /// Waits before connecting again after the server could not be reached.
 const RECONNECT: Backoff = Backoff::new(Duration::from_millis(250), Duration::from_secs(5));
@@ -199,7 +199,9 @@ async fn run(client: Client, mut asked: mpsc::UnboundedReceiver<Ask>) {
                 tracing::warn!(error = %crate::error::chain(&err), "the subscription connection was not made");
             }
         }
-        // Wait before connecting again, taking what is asked meanwhile.
+        // Wait before connecting again, taking what is asked meanwhile. Not `retry::until`: the
+        // connection's task keeps taking its hearers' asks while it waits, and a connection made
+        // is not the end of its tries (it is lost again later).
         let wait = tokio::time::sleep(backoff.next_wait());
         tokio::pin!(wait);
         loop {

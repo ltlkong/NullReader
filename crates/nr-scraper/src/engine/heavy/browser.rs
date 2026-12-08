@@ -1,23 +1,27 @@
 //! The browser the heavy engine drives.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use strum::VariantArray as _;
 
 use crate::interfaces::bundle::{BrowserReport, SessionBundle, SessionState};
 use crate::interfaces::tool::{BrowserConfig, NewPage, Source};
-use crate::interfaces::{FetchContext, ScrapeError, Traffic};
+use crate::interfaces::{EngineNotes, FetchContext, ScrapeError, Traffic};
 use async_trait::async_trait;
 use bytes::Bytes;
-use cdp_pilot::{Build, Connection, Connector, Process, Settings};
+use cdp_pilot::{Build, Commit, Connection, Connector, Process, Settings, Window};
+use nr_shared::machine::Place;
 use nr_shared::model::{Format, FormatSpec, Verb};
+use nr_shared::time::Clock;
 use tokio::time::Instant;
 
 use super::page::{self, HeavyPage};
 use crate::engine::cdp::WORLD;
 use crate::engine::live::{DocumentResponse, LivePage};
 use crate::engine::requests::RequestPolicy;
-use crate::net::forward::Forwarders;
+use crate::net::accept::BrowserAddress;
+use crate::net::forward::{Forwarders, WayWatch};
 
 /// Called with the generation of a browser that went away, so pages parked on it can be forgotten.
 pub type OnBrowserLost = Arc<dyn Fn(u64) + Send + Sync>;
@@ -35,7 +39,8 @@ pub trait Browser: Send + Sync + 'static {
     /// The action verbs its pages run ([`crate::actions::Page`]).
     fn acts(&self) -> &'static [Verb];
 
-    /// The interface on which the browser can reach a listener in the scraper.
+    /// The interface on which the browser can reach a listener in the scraper, as of its latest
+    /// connection.
     fn callback_bind(&self) -> IpAddr {
         Ipv4Addr::LOCALHOST.into()
     }
@@ -43,12 +48,15 @@ pub trait Browser: Send + Sync + 'static {
     /// Make sure the browser is up and return its generation.
     async fn connect(&self) -> Result<u64, ScrapeError>;
 
-    /// A new page in its own context, using the step's proxy and prepared for the step with its
-    /// request policy ([`BrowserPage::prepare`]).
+    /// A new page in its own context and its own window, using the step's proxy and prepared for
+    /// the step with its request policy ([`BrowserPage::prepare`]), holding `place` among the open
+    /// pages ([`BrowserPage::hold`]; none for the page that measures the browser, whose place is
+    /// kept apart).
     async fn open(
         &self,
         ctx: &FetchContext,
         policy: Arc<dyn RequestPolicy>,
+        place: Option<Place>,
     ) -> Result<Self::Page, ScrapeError>;
 
     /// Close the connection to the browser and, when this scraper launched it, the browser itself.
@@ -59,9 +67,6 @@ pub trait Browser: Send + Sync + 'static {
 /// `crate::engine::cdp::shot`).
 pub const SCREENSHOT: FormatSpec = FormatSpec::new("screenshot", "png", "image/png", false);
 
-/// How long a command to the browser may take.
-pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// The browser process this scraper started, if it started one.
 type Started = Arc<Mutex<Option<Process>>>;
 
@@ -69,10 +74,10 @@ fn take(process: &Started) -> Option<Process> {
     process.lock().expect("process lock").take()
 }
 
-/// How the package drives the browser, on either path.
+/// How the package drives the browser, on either path: its commands within the package's one
+/// bound, as a renderer's.
 fn settings() -> Settings {
     Settings {
-        command_timeout: COMMAND_TIMEOUT,
         ignore_certificate_errors: false,
         world: WORLD.into(),
     }
@@ -83,36 +88,42 @@ fn settings() -> Settings {
 pub struct HeavyBrowser {
     connection: Connection,
     process: Started,
+    /// It was closed ([`Browser::close`]): it is reached or launched no more.
+    closed: Arc<AtomicBool>,
     forwarders: Forwarders,
-    callback_bind: IpAddr,
+    /// Where the browser connects from, which the forwarders take connections from alone, and the
+    /// interface it reaches this process on, which they listen on: both read from the connection
+    /// to it, each time it is made.
+    browser: BrowserAddress,
+    /// The window each of its pages is opened in.
+    window: Window,
 }
 
 impl HeavyBrowser {
-    /// The browser `cfg` reaches.
-    pub fn new(cfg: BrowserConfig, build: Build, on_lost: OnBrowserLost) -> Self {
+    /// The browser `cfg` reaches, each of its pages opened in a window of its own as `window`
+    /// gives ([`cdp_pilot::Context::new_window`]), whichever way the browser is reached.
+    pub fn new(cfg: BrowserConfig, build: Build, window: Window, on_lost: OnBrowserLost) -> Self {
         let process = Started::default();
+        let closed = Arc::new(AtomicBool::new(false));
+        let browser = BrowserAddress::default();
         let connection = Connection::new(
             BrowserConnector {
                 cfg,
                 build,
                 process: process.clone(),
+                closed: closed.clone(),
+                browser: browser.clone(),
             },
             move |generation| on_lost(generation),
         );
         Self {
             connection,
             process,
-            forwarders: Forwarders::default(),
-            callback_bind: Ipv4Addr::LOCALHOST.into(),
+            closed,
+            forwarders: Forwarders::on(browser.clone()),
+            browser,
+            window,
         }
-    }
-
-    /// Use the browser-facing interface for callbacks and HTTP proxy forwarders.
-    #[must_use]
-    pub fn with_callback_bind(mut self, bind: IpAddr) -> Self {
-        self.callback_bind = bind;
-        self.forwarders = Forwarders::on(bind);
-        self
     }
 }
 
@@ -125,11 +136,11 @@ impl Browser for HeavyBrowser {
     }
 
     fn acts(&self) -> &'static [Verb] {
-        &Verb::ALL
+        Verb::VARIANTS
     }
 
     fn callback_bind(&self) -> IpAddr {
-        self.callback_bind
+        self.browser.local()
     }
 
     async fn connect(&self) -> Result<u64, ScrapeError> {
@@ -145,6 +156,7 @@ impl Browser for HeavyBrowser {
         &self,
         ctx: &FetchContext,
         policy: Arc<dyn RequestPolicy>,
+        place: Option<Place>,
     ) -> Result<HeavyPage, ScrapeError> {
         let proxy = self.forwarders.browser_proxy(ctx.proxy(), ctx.deadline)?;
         let link = self
@@ -152,12 +164,23 @@ impl Browser for HeavyBrowser {
             .get()
             .await
             .map_err(|e| ScrapeError::engine("browser unavailable", e))?;
-        page::open(link, proxy, policy, ctx.traffic.clone()).await
+        page::open(
+            link,
+            self.window,
+            proxy,
+            policy,
+            ctx.traffic.clone(),
+            &ctx.clock,
+            place,
+        )
+        .await
     }
 
     /// The connection dropped, then the browser this scraper started closed
-    /// ([`cdp_pilot::Process::stop`]).
+    /// ([`cdp_pilot::Process::stop`]). It is reached or launched no more: a
+    /// connection under way meanwhile is dropped, and its browser closed, here.
     async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.connection.close().await;
         if let Some(process) = take(&self.process) {
             process.stop(settings()).await;
@@ -170,11 +193,20 @@ struct BrowserConnector {
     cfg: BrowserConfig,
     build: Build,
     process: Started,
+    /// The browser was closed: it is connected to no more.
+    closed: Arc<AtomicBool>,
+    /// Set to the address a found browser was connected at.
+    browser: BrowserAddress,
 }
 
 #[async_trait]
 impl Connector for BrowserConnector {
     async fn connect(&self) -> cdp_pilot::Result<cdp_pilot::Browser> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(cdp_pilot::Error::connector(std::io::Error::other(
+                "the browser was closed",
+            )));
+        }
         let settings = settings();
         match &self.cfg.source {
             Source::Connect(url) => {
@@ -182,8 +214,8 @@ impl Connector for BrowserConnector {
                 cdp_pilot::Browser::connect(url.clone(), settings).await
             }
             Source::Discover(endpoint) => {
-                // The debugger requires a numeric Host for HTTP discovery.
-                // Resolve again on reconnect so renderer replacements can change IP.
+                // The debugger requires a numeric Host for HTTP discovery. Resolved here alone, on
+                // each connection, so a browser replaced at another address is found there.
                 let addresses = tokio::net::lookup_host(endpoint.as_str())
                     .await
                     .map_err(cdp_pilot::Error::connector)?;
@@ -195,7 +227,18 @@ impl Connector for BrowserConnector {
                     match cdp_pilot::Browser::connect(format!("http://{address}"), settings.clone())
                         .await
                     {
-                        Ok(browser) => return Ok(browser),
+                        Ok(browser) => {
+                            // This end of the connection to the address that answered is where
+                            // the browser reaches this process: the network it is on can be
+                            // another than the one carrying the API and storage traffic.
+                            let local = browser.local_addr().ok_or_else(|| {
+                                cdp_pilot::Error::connector(std::io::Error::other(
+                                    "the browser's connection is not over plain TCP",
+                                ))
+                            })?;
+                            self.browser.reached(address.ip(), local.ip());
+                            return Ok(browser);
+                        }
                         Err(err) => last = err,
                     }
                 }
@@ -227,6 +270,14 @@ pub trait BrowserPage: NewPage + LivePage + crate::actions::Page + 'static {
     /// Generation of the browser this page lives in.
     fn generation(&self) -> u64;
 
+    /// Hold `place` among the browser's open pages until the page's context is gone (its
+    /// disposal gives it back, however the page ends) or the page is parked
+    /// ([`BrowserPage::vacate`]).
+    fn hold(&mut self, place: Place);
+
+    /// Give back the place the page holds among the open pages: it is parked, its context kept.
+    fn vacate(&mut self);
+
     /// Set a kept page up for another step.
     async fn prepare(
         &mut self,
@@ -235,11 +286,23 @@ pub trait BrowserPage: NewPage + LivePage + crate::actions::Page + 'static {
         deadline: Instant,
     ) -> Result<(), ScrapeError>;
 
-    /// Put the bundle's cookies into the page's context, on top of whatever it already has.
-    async fn apply_session(&mut self, session: &SessionBundle) -> Result<(), ScrapeError>;
+    /// Put the bundle's cookies into the page's context, on top of whatever it already has: those
+    /// not expired by `clock`.
+    async fn apply_session(
+        &mut self,
+        session: &SessionBundle,
+        clock: Clock,
+    ) -> Result<(), ScrapeError>;
 
-    /// Navigate the main frame to `url`, within `timeout`.
-    async fn goto(&mut self, url: &str, timeout: Duration) -> Result<(), ScrapeError>;
+    /// Navigate the main frame to `url`, by `until`: what it committed, the document asked or the
+    /// browser's own error page in its place, which the page is driven on with as any document it
+    /// goes to (`crate::engine::drive`).
+    async fn goto(&mut self, url: &str, until: Instant) -> Result<Commit, ScrapeError>;
+
+    /// The step of `notes` watches its way to `url`'s site through the page's exit until the watch
+    /// is dropped: it stands at its exit while its proxy opens a tunnel there. None where the page
+    /// goes out through no forwarder.
+    fn watch_way(&self, url: &str, notes: &EngineNotes) -> Option<WayWatch>;
 
     /// The main document's response for the current navigation; none when the browser recorded
     /// none.
@@ -253,8 +316,10 @@ pub trait BrowserPage: NewPage + LivePage + crate::actions::Page + 'static {
         ))
     }
 
-    /// One of the browser's own outputs ([`Browser::outputs`]) of the page as it is now.
-    async fn output(&mut self, format: &Format) -> Result<Bytes, ScrapeError>;
+    /// One of the browser's own outputs ([`Browser::outputs`]) of the page as it is now, made by
+    /// `until` (the step's time to watch its page) or the step fails: an output is one with its
+    /// scrape.
+    async fn output(&mut self, format: &Format, until: Instant) -> Result<Bytes, ScrapeError>;
 
     /// Cookies and storage, for a session bundle; cookies or storage it could not read at all are
     /// an error.

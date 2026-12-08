@@ -6,7 +6,7 @@ pub(crate) mod filter;
 use std::collections::HashSet;
 use std::hash::BuildHasher;
 
-use html_markdown::{Element, Reason};
+use doc_markdown::{Element, Reason};
 
 use self::choose::{Candidate, MIN_ITEMS, Source};
 use self::filter::Context;

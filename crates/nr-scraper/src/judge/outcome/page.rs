@@ -2,7 +2,7 @@
 
 use nr_shared::model::Means;
 
-use crate::judge::judging::judgement::Judgement;
+use crate::judge::judging::Judgement;
 use crate::judge::seed::Passes;
 
 impl Judgement {

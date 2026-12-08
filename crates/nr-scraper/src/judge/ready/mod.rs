@@ -5,14 +5,16 @@
 //! `navigating`, `requests-open`, `busy`, `unread`, `new-content`, `blank`, `loaders-in-view`,
 //! `loaders-shown`, `dom-growing`.
 //!
-//! The only bounds are `most_ms` and the step deadline; a page still loading then is incomplete.
+//! The only bounds are `most_ms` and the step deadline; a page still loading then is incomplete. A
+//! check the page shows has its own, within them ([`ReadyRules::check_over_at`]).
 //! More than [`MOST_REDIRECTS`] commits is a navigation loop, given up at once. Nothing waits here:
 //! [`Readiness::next_change`] says when a time-based reason changes.
 
 mod activity;
-mod own;
 
 use std::time::Duration;
+
+use tokio::time::Instant;
 
 use crate::judge::facts::{Loaders, Measurements};
 use crate::judge::seed::ReadyRules;
@@ -27,18 +29,20 @@ pub const KEPT_NAVIGATING: &str = "kept-navigating";
 pub const MOST_REDIRECTS: usize = 20;
 
 /// Why a live page is still loading.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
 pub enum Loading {
     /// Its main frame's document is not parsed yet.
     DocumentLoading,
     /// Its main frame is on its way to another document.
     Navigating,
-    /// A script of its own site, or a request of its activity, is on its way.
+    /// A request of its activity is on its way, the newest younger than the time a request is
+    /// given.
     RequestsOpen,
     /// Its main thread is at work, or idle only a moment since its last work.
     Busy,
-    /// The probe has not read the page since a request of its activity last ended, or since the
-    /// walk brought the loaders in its view back.
+    /// The probe has not read the page since a request of its activity last ended, since an act of
+    /// the request's own, or since the walk brought the loaders in its view back.
     Unread,
     /// The last reading found content the one before did not.
     NewContent,
@@ -50,7 +54,8 @@ pub enum Loading {
     /// A page not laid out shows a loader by its style while a data request to its own site is on
     /// its way.
     LoadersShown,
-    /// A renderer's page changed its DOM between its last two readings.
+    /// A renderer's page changed its DOM between its last two readings, and it still grows: a
+    /// change that brought no new content `no_content_strikes` readings running is animation.
     DomGrowing,
 }
 
@@ -58,18 +63,7 @@ impl Loading {
     /// The reason's name, as the module's list writes it (`document-loading`, `requests-open`,
     /// ...).
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::DocumentLoading => "document-loading",
-            Self::Navigating => "navigating",
-            Self::RequestsOpen => "requests-open",
-            Self::Busy => "busy",
-            Self::Unread => "unread",
-            Self::NewContent => "new-content",
-            Self::Blank => "blank",
-            Self::LoadersInView => "loaders-in-view",
-            Self::LoadersShown => "loaders-shown",
-            Self::DomGrowing => "dom-growing",
-        }
+        self.into()
     }
 
     /// The rule a page judged incomplete for it is said to be held by.
@@ -125,6 +119,15 @@ impl ReadyRules {
         Duration::from_millis(self.most_ms)
     }
 
+    /// When a check the page was found showing at `found` is past its bound: `check_ms` after it,
+    /// or, while an anti-bot vendor's request is on its way (`vendor_working`: its script still
+    /// works), `check_more_ms` more (2026-12-07: the previous project's bound of a check,
+    /// a round of its vendor's sensors).
+    pub fn check_over_at(&self, found: Instant, vendor_working: bool) -> Instant {
+        let more = if vendor_working { self.check_more_ms } else { 0 };
+        found + Duration::from_millis(self.check_ms.saturating_add(more))
+    }
+
     /// How long a page's main thread goes without an idle moment before it counts as idle.
     pub fn busy_long(&self) -> Duration {
         Duration::from_millis(self.quiet_ms)
@@ -161,9 +164,7 @@ impl ReadyRules {
             Loading::DocumentLoading => !m.document_loaded,
             Loading::Navigating => m.navigating,
             Loading::RequestsOpen => {
-                m.own_scripts_open >= 1
-                    || (m.requests_open >= 1
-                        && m.newest_request_ms.zip(given).is_some_and(|(n, g)| n < g))
+                m.requests_open >= 1 && m.newest_request_ms.zip(given).is_some_and(|(n, g)| n < g)
             }
             Loading::Busy => busy_long || just_idle,
             Loading::Unread => m.unread == Some(true),
@@ -220,8 +221,7 @@ impl ReadyRules {
             Loading::DocumentLoading => format!("document_loaded {}", m.document_loaded),
             Loading::Navigating => format!("navigating {}", m.navigating),
             Loading::RequestsOpen => format!(
-                "own_scripts_open {}, requests_open {}, newest_request_ms {}, document_ms {}",
-                m.own_scripts_open,
+                "requests_open {}, newest_request_ms {}, document_ms {}",
                 m.requests_open,
                 n(m.newest_request_ms),
                 n(m.document_ms)

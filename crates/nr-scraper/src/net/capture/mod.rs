@@ -92,6 +92,8 @@ impl Endpoint {
         let server = tokio::spawn(crate::net::accept::serve(
             listener,
             "capture endpoint",
+            // It answers whoever connects: nothing it does goes out through a step's exit.
+            None,
             move |stream| {
                 let (acceptor, tx, reply) = (acceptor.clone(), tx.clone(), reply.clone());
                 async move {

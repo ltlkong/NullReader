@@ -1,13 +1,16 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 use super::{Needs, Registration};
-use crate::model::{EngineClass, Feature, Format, FormatSpec, ScraperKind, WarmKey};
-use crate::producer::{Assignment, Declaration, matching};
+use crate::model::{ContentKind, EngineClass, Feature, Format, FormatSpec, ScraperKind, WarmKey};
+use crate::producer::{Assignment, Conversion, Declaration, matching};
 
 /// Point-in-time view of who is alive and what they declare.
 #[derive(Debug, Default, Clone)]
 pub struct Snapshot {
-    /// One declaration per scraper kind with at least one live instance, by kind name.
+    /// One declaration per scraper kind with at least one live instance, by kind name: what every
+    /// live instance of the kind declares (owner, 2026-12-06), so no step goes to one that cannot
+    /// take it.
     pub scrapers: BTreeMap<ScraperKind, Declaration>,
     /// Parser type name -> its declaration.
     pub parsers: BTreeMap<String, RegisteredParser>,
@@ -61,7 +64,12 @@ impl Snapshot {
                             });
                     }
                     *snap.free.entry(kind.clone()).or_default() += free;
-                    snap.scrapers.insert(kind, declaration);
+                    match snap.scrapers.entry(kind) {
+                        Entry::Vacant(first) => {
+                            first.insert(declaration);
+                        }
+                        Entry::Occupied(mut kept) => kept.get_mut().narrow_to(&declaration),
+                    }
                 }
                 Registration::Parser {
                     parser,
@@ -143,6 +151,31 @@ impl Snapshot {
             };
         };
         matching::assign(requested, scraper, &self.parser_declarations())
+    }
+
+    /// Whether a step whose formats `work` divides reads how its page looks, by the registered
+    /// parsers' declarations ([`matching::reads_looks`]).
+    pub fn reads_looks(&self, work: &Assignment) -> bool {
+        matching::reads_looks(work, &self.parser_declarations())
+    }
+
+    /// Who makes each of `requested` of a file of kind `kind` (an uploaded file), by the registered
+    /// parsers alone.
+    ///
+    /// # Errors
+    /// The requested formats no registered parser makes of `kind`.
+    pub fn assign_file(
+        &self,
+        kind: &ContentKind,
+        requested: &[Format],
+    ) -> Result<Vec<Conversion>, Vec<Format>> {
+        matching::assign_file(requested, kind, &self.parser_declarations())
+    }
+
+    /// Whether some registered producer, a scraper or a parser, outputs `format` at all.
+    pub fn outputs(&self, format: &Format) -> bool {
+        self.scrapers.values().any(|s| s.outputs(format))
+            || self.parsers.values().any(|p| p.declaration.outputs(format))
     }
 
     /// The warm states of `kind` on `origin` held by instances with a free slot, the least loaded

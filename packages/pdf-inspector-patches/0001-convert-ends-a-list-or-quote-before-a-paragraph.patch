@@ -1,0 +1,62 @@
+--- a/src/markdown/convert.rs
++++ b/src/markdown/convert.rs
+@@ -849,6 +849,7 @@
+         // a mono face — reads better as plain text than as a fenced block.
+         if trimmed.chars().count() < 3 {
+             if !trimmed.is_empty() {
++                open_paragraph(output);
+                 output.push_str(trimmed);
+                 output.push_str("\n\n");
+             }
+@@ -1085,6 +1086,7 @@
+                 in_paragraph = false;
+                 paragraph_in_wrapped_bold_run = false;
+             }
++            open_paragraph(&mut output);
+             output.push_str(trimmed);
+             output.push_str("\n\n");
+             continue;
+@@ -1320,6 +1322,8 @@
+             } else {
+                 output.push(' ');
+             }
++        } else {
++            open_paragraph(&mut output);
+         }
+         output.push_str(trimmed);
+         paragraph_in_wrapped_bold_run = if in_paragraph {
+@@ -1369,6 +1373,17 @@
+     clean_markdown(output, &options)
+ }
+ 
++/// Open a paragraph (body text, a caption) when no paragraph is open. A
++/// list item or a block quote is written as lines each ended by a single
++/// newline, and CommonMark reads text on the next line as a lazy
++/// continuation of that item or quote; so when the output ends with one
++/// newline, a blank line is written first, ending the list or quote.
++fn open_paragraph(output: &mut String) {
++    if output.ends_with('\n') && !output.ends_with("\n\n") {
++        output.push('\n');
++    }
++}
++
+ /// Convert text lines to markdown
+ /// Inline markup the converters emit around a line's text.
+ const MARKUP_TOKENS: [&str; 10] = [
+@@ -1566,6 +1581,7 @@
+                 in_paragraph = false;
+                 paragraph_in_wrapped_bold_run = false;
+             }
++            open_paragraph(&mut output);
+             output.push_str(trimmed);
+             output.push_str("\n\n");
+             continue;
+@@ -1698,6 +1714,8 @@
+             } else {
+                 output.push(' ');
+             }
++        } else {
++            open_paragraph(&mut output);
+         }
+         output.push_str(trimmed);
+         paragraph_in_wrapped_bold_run = if in_paragraph {

@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use nr_scraper::judge::seed::{Dir, DocumentKind, FILES, Read, Rule, Seeds, Vendor, merge};
+use nr_scraper::judge::seed::{DocumentKind, JudgeSeed, Rule, Seeds, Vendor};
 use nr_scraper::judge::tree::Packages;
-use nr_scraper::judge::{Compiled, Judge, Judgement, Limits, Reply, SeedError};
+use nr_scraper::judge::{Compiled, Judge, Judgement, Limits, Reply};
 use nr_shared::model::Means;
-use nr_shared::seed::files;
+use nr_shared::seed::{NamedSet, SeedKind, files};
 use nr_shared::site::UrlCleaner;
 use nr_shared::time::Clock;
 use nr_testing::site::PassThrough;
@@ -31,29 +31,31 @@ pub fn base_dir() -> PathBuf {
         .expect("the base seed directory")
 }
 
-/// Read `dirs`, in order, into one set.
+/// Read `dirs`, in order, and merge them into one set, each a set named by its path.
 ///
 /// # Errors
-/// `SeedError` naming the directory and why, when one is not there or cannot be read.
-pub fn read_dirs(dirs: &[PathBuf]) -> Result<Option<Read>, SeedError> {
-    let read = dirs
+/// A message naming the directory and why, when one is not there or cannot be read, or the sets do
+/// not merge (`JudgeSeed::merge`).
+pub fn read_dirs(dirs: &[PathBuf]) -> Result<Seeds, String> {
+    let sets = dirs
         .iter()
-        .map(|dir| {
-            Ok(Dir::of(
-                dir.clone(),
-                &files::read_dir(dir).map_err(SeedError)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, SeedError>>()?;
-    merge(&read)
+        .map(|dir| set(dir))
+        .collect::<Result<Vec<_>, String>>()?;
+    JudgeSeed::merge(&sets)
 }
 
 /// The set `dirs` hold, compiled.
 pub fn compiled(dirs: &[PathBuf]) -> Compiled {
-    let read = read_dirs(dirs)
-        .expect("the seed directories read")
-        .expect("the seed directories hold a set");
-    Compiled::compile(read.seeds).expect("the seed set compiles")
+    let seeds = read_dirs(dirs).expect("the seed directories read and merge");
+    Compiled::compile(seeds).expect("the seed set compiles")
+}
+
+/// The directory `dir` read as a set named by its path.
+fn set(dir: &Path) -> Result<NamedSet, String> {
+    Ok(NamedSet {
+        name: dir.display().to_string(),
+        files: files::read_dir(dir)?,
+    })
 }
 
 /// When the tests' judges judge (unix ms): their simulated clock's start.
@@ -61,11 +63,16 @@ pub const JUDGED_AT_MS: u64 = 1_790_000_000_000;
 
 fn judge(set: Compiled, cleaner: Arc<dyn UrlCleaner>) -> Judge {
     Judge::new(
-        set,
+        nr_shared::seed::Held::new(set),
         Limits::default(),
         cleaner,
         Clock::simulated(JUDGED_AT_MS),
     )
+}
+
+/// A judge by the seed directories `dirs`, in order.
+pub fn of_dirs(dirs: &[PathBuf]) -> Judge {
+    judge(compiled(dirs), Arc::new(PassThrough))
 }
 
 /// A judge by the base seed directory.
@@ -132,8 +139,15 @@ fn seeds_with_rules(yaml: &str) -> Seeds {
         }
     }
     seeds.rules = rules;
-    // The base seed's conditions go with its rules.
-    seeds.conditions.clear();
+    // The base seed's conditions go with its rules, but the one its probe names a loader by.
+    let probe_reads = seeds
+        .probe
+        .as_ref()
+        .and_then(|p| p.loaders.named.strip_prefix('$'))
+        .map(str::to_string);
+    seeds
+        .conditions
+        .retain(|c| Some(&c.id) == probe_reads.as_ref());
     seeds
 }
 
@@ -145,25 +159,17 @@ pub fn judge_with_rules(yaml: &str) -> Judge {
 /// A judge by the base seed directory and, after it, one holding `files`, as a product adds its
 /// own.
 pub fn layered(files: &[(&str, &str)]) -> Judge {
-    let base = read_dir(&base_dir());
-    let extra = Dir {
-        path: PathBuf::from("test"),
+    let base = set(&base_dir()).expect("the base seed directory reads");
+    let extra = NamedSet {
+        name: "test".into(),
         files: files
             .iter()
-            .map(|(name, text)| {
-                let name = FILES
-                    .into_iter()
-                    .find(|f| f == name)
-                    .unwrap_or_else(|| panic!("no seed file {name}"));
-                (name, text.to_string())
-            })
+            .map(|(name, text)| (name.to_string(), text.to_string()))
             .collect(),
     };
-    let read = merge(&[base, extra])
-        .expect("the layered seed reads")
-        .expect("it holds a set");
+    let seeds = JudgeSeed::merge(&[base, extra]).expect("the layered seed merges");
     judge(
-        Compiled::compile(read.seeds).expect("the layered seed compiles"),
+        Compiled::compile(seeds).expect("the layered seed compiles"),
         Arc::new(PassThrough),
     )
 }
@@ -188,14 +194,6 @@ pub fn judgement(means: Means, check: Option<&str>, vendor: Option<&str>) -> Jud
     }
 }
 
-fn read_dir(path: &Path) -> Dir {
-    let docs = files::read_dir(path).expect("the seed directory reads");
-    Dir::of(path.to_path_buf(), &docs)
-}
-
 fn base_seeds() -> Seeds {
-    read_dirs(&[base_dir()])
-        .expect("the base seed reads")
-        .expect("the base seed holds a set")
-        .seeds
+    read_dirs(&[base_dir()]).expect("the base seed reads")
 }

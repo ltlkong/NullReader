@@ -4,7 +4,8 @@
 //! Each (re)subscription re-reads everything ([`Follow::read`], retried
 //! until the store answers); in between, each change is applied as heard
 //! ([`Follow::apply`]), including those heard during the read, in order.
-//! Changes carry whole values, so replaying one is harmless. While
+//! A change carries a whole value (a learned count its field's total, not
+//! what was added) or a version, so replaying one is harmless. While
 //! disconnected, the last read is served.
 
 use std::future::Future;
@@ -15,9 +16,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::bus::{BusError, Hear, Heard};
-use crate::error::chain;
-use crate::retry::Backoff;
+use crate::retry::{self, Backoff, Bound};
+use crate::stores::{BusError, Hear, Heard};
 
 /// Waits before what is held is read again after the store did not answer.
 const READ_AGAIN: Backoff = Backoff::new(Duration::from_millis(250), Duration::from_secs(5));
@@ -105,40 +105,40 @@ impl<F: Follow> Keeper<F> {
         }
     }
 
-    /// Read what is held whole, again until the store answers, then apply what was heard meanwhile.
+    /// Read what is held whole, again until the store answers ([`retry::until`]) or a newer read
+    /// takes its place, then apply what was heard meanwhile.
     async fn read_whole(self: Arc<Self>, number: u64) {
-        let mut again = READ_AGAIN;
-        loop {
-            match self.held.read().await {
-                Ok(()) => {
-                    let mut state = self.lock();
-                    if let State::Reading(n, heard) = &mut *state
-                        && *n == number
-                    {
-                        for change in std::mem::take(heard) {
-                            self.held.apply(change);
-                        }
-                        *state = State::Live;
-                        drop(state);
-                        self.read.notify_waiters();
-                    }
-                    return;
+        let current = || matches!(&*self.lock(), State::Reading(n, _) if *n == number);
+        let read = retry::until(
+            READ_AGAIN,
+            Bound::Shutdown(&self.shutdown),
+            "reading what is held of a store",
+            || async {
+                // A newer read took its place: nothing to try again.
+                if !current() {
+                    return Ok(false);
                 }
-                Err(err) => {
-                    if err.is_unreached() {
-                        tracing::warn!(error = %chain(&err), "what is held of a store was not read; reading again");
-                    } else {
-                        tracing::error!(error = %chain(&err), "what is held of a store was not read; reading again");
-                    }
-                    tokio::select! {
-                        () = self.shutdown.cancelled() => return,
-                        () = tokio::time::sleep(again.next_wait()) => {}
-                    }
-                    if !matches!(&*self.lock(), State::Reading(n, _) if *n == number) {
-                        return;
-                    }
-                }
+                self.held
+                    .read()
+                    .await
+                    .map(|()| true)
+                    .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
+            },
+        )
+        .await;
+        if !matches!(read, Ok(true)) {
+            return;
+        }
+        let mut state = self.lock();
+        if let State::Reading(n, heard) = &mut *state
+            && *n == number
+        {
+            for change in std::mem::take(heard) {
+                self.held.apply(change);
             }
+            *state = State::Live;
+            drop(state);
+            self.read.notify_waiters();
         }
     }
 

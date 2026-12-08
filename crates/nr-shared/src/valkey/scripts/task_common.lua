@@ -1,5 +1,5 @@
 -- What the task scripts share, after `pool_items.lua`, `sched_add.lua`
--- and `seed_running.lua`.
+-- and `address_running.lua`.
 -- A task is a hash
 -- (`$TASK_KEY<id>`) of facts each set once; its cancel marker is a set of
 -- the steps cancelled (`<task key>$MARKER_SUFFIX`: a parse is cancelled by
@@ -15,46 +15,13 @@ end
 -- Make a task live, `todo`: its hash (`task`) with its spec, kept
 -- `kept_ms` (until an hour past its deadline), its item in the task pool
 -- for planners and its deadline in the timetable (`c`: the task pool and
--- the task's item there, when it is set, its deadline and its entry, when
--- it was made, and for a scrape the key of its request, `follow`), in one
--- step: a task is never live without the deadline that ends it. A scrape
--- holds the key of its request by its id, kept as long as the task; but
--- while an open task holds it (live, not set to end), the scrape is made
--- that task's follower instead: its hash with its spec, its deadline its
--- leader's, and its leader's id, expiring as its leader's does, its id
--- and when it was made recorded with the leader, and neither an item in
--- the task pool nor a deadline: its leader's store ends it. Its spec is
--- kept as written; its deadline, its leader's (read from the leader's
--- spec), is a field of its own (`$F_LEADER_DEADLINE`), which a read of
--- the task takes.
+-- the task's item there, when it is set, its deadline and its entry), in
+-- one step: a task is never live without the deadline that ends it.
 local function make_task(task, spec, kept_ms, c)
-  if c.follow then
-    local leader = redis.call('GET', c.follow)
-    if leader then
-      local lead = '$TASK_KEY' .. leader
-      local led = redis.call('HGET', lead, '$F_SPEC')
-      if led and redis.call('HEXISTS', lead, '$F_RESULT') == 0 then
-        local deadline = string.format('%d', cjson.decode(led).deadline_at_ms)
-        redis.call('HSET', task, '$F_STATUS', '$TODO', '$F_SPEC', spec, '$F_LEADER', leader,
-          '$F_LEADER_DEADLINE', deadline)
-        redis.call('PEXPIRE', task, redis.call('PTTL', lead))
-        redis.call('HSET', lead, '$F_FOLLOWER' .. c.id, c.created)
-        return
-      end
-    end
-  end
   redis.call('HSET', task, '$F_STATUS', '$TODO', '$F_SPEC', spec)
   redis.call('PEXPIRE', task, kept_ms)
   offer_item(c.pool, c.id, '', c.at)
   due_add('$DUE_KEY', c.deadline, c.entry, false)
-  if c.follow then redis.call('SET', c.follow, c.id, 'PX', kept_ms) end
-end
-
--- The task (its id, `id`) is set to end: the key of its request (`follow`,
--- nil for a task that holds none) no longer leads; deleted only while it
--- names this task, so a request made after this makes a task of its own.
-local function let_go(follow, id)
-  if follow and redis.call('GET', follow) == id then redis.call('DEL', follow) end
 end
 
 -- Hand the task back to the planners: count an end and, while it has no
@@ -65,6 +32,23 @@ local function hand_back(task, h)
   redis.call('HINCRBY', task, '$F_ENDS', 1)
   if redis.call('HEXISTS', task, '$F_RESULT') == 1 then return 0 end
   return offer_item(h.pool, h.id, '', h.at)
+end
+
+-- What moved in the task since a planner read it (`read`: how many times
+-- its plan was written, `planned`, and how many times it was handed back,
+-- `ends`; `ends` absent for a write that takes no heed of what handed the
+-- task back, a parent's close): 'planned' when its plan was written since
+-- (the write that did so took the planner's claim out), 'handed_back' when
+-- it was handed back since, else nil. The one check of every planner's
+-- write.
+local function moved_since(task, read)
+  if tonumber(redis.call('HGET', task, '$F_PLANNED') or '0') ~= read.planned then
+    return 'planned'
+  end
+  if read.ends and tonumber(redis.call('HGET', task, '$F_ENDS') or '0') ~= read.ends then
+    return 'handed_back'
+  end
+  return nil
 end
 
 -- Set the task's item in the task pool at `h.at` (`h` as `hand_back`
@@ -78,25 +62,38 @@ end
 
 -- Set a step of the task in its pool at `at` (`it`: the step, its pool,
 -- its item and tag, its lease end and the lease's entry in the
--- timetable, the seed it goes out through), its lease in the timetable,
--- count it as running through its seed (`running_add`), and record it
--- with the task (`$F_ITEM<step>`: its pool, item and seed), for the win and
--- the end to cancel, and whatever ends it to stop counting it.
+-- timetable, the exit's address it goes out through), its lease in the
+-- timetable, count it as running through its address (`running_add`), and
+-- record it with the task (`$F_ITEM<step>`: its pool, item, address and
+-- lease entry),
+-- for the win and the end to cancel, and whatever ends it to stop
+-- counting it.
 local function set_step(task, it, at)
   offer_item(it.pool, it.id, it.tag, at)
   due_add('$DUE_KEY', it.lease_end, it.entry, false)
-  running_add(it.seed, it.id, it.lease_end, at)
+  running_add(it.address, it.id, it.lease_end, at)
   redis.call('HSET', task, '$F_ITEM' .. it.step,
-    cjson.encode({pool = it.pool, item = it.id, seed = it.seed}))
+    cjson.encode({pool = it.pool, item = it.id, address = it.address, entry = it.entry}))
+end
+
+-- Set a parse of the task (`p`: its parser, its spec, its pool and item,
+-- its step) at `at`: kept in the task, recorded with it for the end to
+-- cancel and its item set in its pool. It has no lease: the task's
+-- deadline ends it.
+local function set_parse(task, p, at)
+  redis.call('HSET', task, '$F_PARSE' .. p.parser, p.spec)
+  redis.call('HSET', task, '$F_PARSE_ITEM' .. p.parser,
+    cjson.encode({pool = p.pool, item = p.id, step = p.step}))
+  offer_item(p.pool, p.id, '', at)
 end
 
 -- Step `step` of the task ended (its report, its being given up): it no
--- longer runs through its seed, as its record (`set_step`) names it.
+-- longer runs through its address, as its record (`set_step`) names it.
 local function step_ended(task, step)
   local raw = redis.call('HGET', task, '$F_ITEM' .. step)
   if not raw then return end
   local it = cjson.decode(raw)
-  running_remove(it.seed, it.item)
+  running_remove(it.address, it.item)
 end
 
 -- The ids (strings) of the steps the task set in their pools, by the
@@ -118,9 +115,10 @@ local function settled(task, step)
 end
 
 -- Cancel every step of task `task_id` that has not settled, but `but`
--- (a step id, or ''), take its item out of its pool and stop counting it
--- as running through its seed; the cancel marker expires `ttl` ms on
--- when one was.
+-- (a step id, or ''), as `set_step` recorded it: its item out of its
+-- pool, its lease out of the timetable, no longer counted as running
+-- through its address; the cancel marker expires `ttl` ms on when one
+-- was.
 local function cancel_out(task, marker, task_id, but, ttl)
   local n = 0
   for _, step in ipairs(task_steps(task)) do
@@ -128,7 +126,8 @@ local function cancel_out(task, marker, task_id, but, ttl)
       local it = cjson.decode(redis.call('HGET', task, '$F_ITEM' .. step))
       cancel_step(marker, task_id, tonumber(step))
       remove_item(it.pool, it.item)
-      running_remove(it.seed, it.item)
+      redis.call('ZREM', '$DUE_KEY', it.entry)
+      running_remove(it.address, it.item)
       n = n + 1
     end
   end
@@ -136,10 +135,9 @@ local function cancel_out(task, marker, task_id, but, ttl)
 end
 
 -- Cancel every parse of task `task_id` that has no record, as the win
--- recorded it (`$F_PARSE_ITEM<parser>`: its pool, item, step and lease
--- entry): its item out of its pool, its lease out of the timetable, its
--- parser told to stop (by its step); the cancel marker expires `ttl`
--- ms on when one was.
+-- recorded it (`$F_PARSE_ITEM<parser>`: its pool, item and step): its
+-- item out of its pool, its parser told to stop (by its step); the cancel
+-- marker expires `ttl` ms on when one was.
 local function cancel_parses(task, marker, task_id, ttl)
   local n = 0
   for _, name in ipairs(redis.call('HKEYS', task)) do
@@ -148,7 +146,6 @@ local function cancel_parses(task, marker, task_id, ttl)
       if redis.call('HEXISTS', task, '$F_PARSED' .. parser) == 0 then
         local it = cjson.decode(redis.call('HGET', task, name))
         remove_item(it.pool, it.item)
-        redis.call('ZREM', '$DUE_KEY', it.entry)
         cancel_step(marker, task_id, it.step)
         n = n + 1
       end
@@ -157,13 +154,12 @@ local function cancel_parses(task, marker, task_id, ttl)
   if n > 0 then redis.call('PEXPIRE', marker, ttl) end
 end
 
--- Give up a piece of the task's work (a step, a parse) at its lease's end
--- (`g`: its pool and item, its step, the field what is kept goes in
--- (`kept`) and what to keep there by where its item stands (`open`,
--- `claimed`, `absent`), the cancel marker's expiry, the task id and the
--- task's hand-back): keep it, take the item out of its pool, cancel the
--- piece a scraper or parser holds (by its step) and hand the task back.
--- Returns where the item stood.
+-- Give up a step of the task at its lease's end (`g`: its pool and item,
+-- its step, the field what is kept goes in (`kept`) and what to keep
+-- there by where its item stands (`open`, `claimed`, `absent`), the
+-- cancel marker's expiry, the task id and the task's hand-back): keep it,
+-- take the item out of its pool, cancel the step a scraper holds and hand
+-- the task back. Returns where the item stood.
 local function give_up(task, marker, g)
   local state = item_state(g.pool, g.item)
   redis.call('HSET', task, g.kept, g[state])

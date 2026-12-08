@@ -11,8 +11,8 @@ use super::conn::Kv;
 use super::keys;
 use super::lua;
 use super::signals;
-use crate::bus::{BusError, Hear};
 use crate::pool::{ItemState, PoolStore};
+use crate::stores::{BusError, Hear};
 
 /// How many of the oldest open items a claim examines for the picker's tags, and then reads at a
 /// time for untagged ones.

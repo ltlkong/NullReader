@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::texts::{characters, holds, is_unread, outermost};
+use super::texts::{characters, holds, is_unread, join, outermost, read_texts};
 use crate::judge::tree::{NodeId, NodeKind, Tree};
 
 /// What an element holds, every text counted, hidden or not.
@@ -284,6 +284,28 @@ impl ItemsOf<'_> {
             }
         }
         by_class.values().copied().max().unwrap_or(0) as f64
+    }
+
+    /// The most items of one list under `roots` that are copies of one placeholder: each is or
+    /// holds one of `named`, and all hold one same text, not empty.
+    pub(super) fn copied_items(&self, roots: &[NodeId], named: &[NodeId]) -> f64 {
+        let holding = self.holders(named.iter().copied());
+        let mut copies: HashMap<(String, String), usize> = HashMap::new();
+        for root in outermost(self.tree, roots) {
+            let (groups, contents) = self.by_class(root);
+            for (key, items) in groups {
+                for item in items {
+                    if contents.characters(item) == 0
+                        || !(holds(named, item) || holding[item as usize])
+                    {
+                        continue;
+                    }
+                    let text = join(self.tree, &read_texts(self.tree, &[item]));
+                    *copies.entry((key.clone(), text)).or_default() += 1;
+                }
+            }
+        }
+        copies.values().copied().max().unwrap_or(0) as f64
     }
 
     /// The most placeholders one element under `roots` holds as its only children, the element

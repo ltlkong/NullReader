@@ -6,20 +6,39 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use strum::VariantArray as _;
 
 use async_trait::async_trait;
-use nr_shared::model::{Failure, FailureReason, Verb};
+use nr_shared::model::{Action, Failure, FailureReason, LoopRun, Verb};
 use tokio::time::Instant;
 
 use super::*;
-use crate::actions::fake::{FakePage, FakeSight};
+use crate::actions::Snapshots;
+use crate::actions::fake::{CountedActs, FakePage, FakeSight};
 use crate::actions::program::{Program, Set};
 use crate::actions::solve::{Given, Outside, Solver};
 use crate::interfaces::helpers::Exit;
 
+/// What the acts of a step's own actions are told to, when a test does not count them.
+fn acts() -> Arc<dyn crate::actions::Acts> {
+    Arc::new(CountedActs::default())
+}
+
 fn programs(yaml: &str) -> Programs {
     let listed: Vec<Program> = serde_saphyr::from_str(yaml).unwrap();
-    Programs::new(Set::new(listed).unwrap())
+    Programs::new(set(listed).unwrap())
+}
+
+/// The base seed's strokes.
+const STROKES: crate::actions::pace::Strokes = crate::actions::pace::Strokes {
+    count: 3,
+    over: [0.3, 0.7],
+    pause_ms: 200,
+};
+
+/// The `programs`, checked, with the base seed's strokes.
+fn set(programs: Vec<Program>) -> Result<Set, String> {
+    Set::new(programs, STROKES)
 }
 
 const CONSENT: &str = "
@@ -58,8 +77,8 @@ async fn the_program_whose_element_the_page_has_runs_once() {
             &mut page,
             &mut FakeSight::default(),
             seen("consent"),
-            &Verb::ALL,
-            "US",
+            Verb::VARIANTS,
+            Some(Country::from_static("US")),
             &mut done,
             deadline(),
             None,
@@ -70,8 +89,13 @@ async fn the_program_whose_element_the_page_has_runs_once() {
         "{act:?}"
     );
     // Its click waits for its target too.
+    let calls: Vec<String> = page
+        .calls()
+        .into_iter()
+        .filter(|c| !["move ", "down ", "up "].iter().any(|p| c.starts_with(p)))
+        .collect();
     assert_eq!(
-        page.calls(),
+        calls,
         ["wait_for #agree", "wait_for #agree", "click #agree"]
     );
     // Judged again and still a wall: the program does not run twice.
@@ -80,8 +104,8 @@ async fn the_program_whose_element_the_page_has_runs_once() {
             &mut page,
             &mut FakeSight::default(),
             seen("consent"),
-            &Verb::ALL,
-            "US",
+            Verb::VARIANTS,
+            Some(Country::from_static("US")),
             &mut done,
             deadline(),
             None,
@@ -91,17 +115,47 @@ async fn the_program_whose_element_the_page_has_runs_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_program_whose_present_the_page_reads_as_no_selector_does_not_run() {
+    let refused = "
+- id: unread
+  on: { check: consent, present: 'div[' }
+  steps: [{ type: click, selector: '#other' }]
+- id: platform
+  on: { check: consent, present: '#banner' }
+  steps: [{ type: click, selector: '#agree' }]
+";
+    let acting = Acting::new(programs(refused), Solvers::none());
+    let mut page = FakePage::with(&["#banner", "#agree", "#other"]);
+    let act = acting
+        .on(
+            &mut page,
+            &mut FakeSight::default(),
+            seen("consent"),
+            Verb::VARIANTS,
+            Some(Country::from_static("US")),
+            &mut Done::default(),
+            deadline(),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(&act, Act::Program { id, outcome: Ok(()) } if id == "platform"),
+        "{act:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn nothing_is_done_about_what_no_program_is_on_or_cannot_be_run() {
     let acting = Acting::new(programs(CONSENT), Solvers::none());
     let mut page = FakePage::with(&["#banner", "select"]);
     let mut done = Done::default();
     for (seen, can) in [
-        (seen("captcha"), &Verb::ALL[..]),
+        (seen("captcha"), Verb::VARIANTS),
         // A page that cannot click.
         (seen("consent"), &[Verb::WaitFor, Verb::Select][..]),
         // A page that cannot select.
         (seen("choose-market"), &[Verb::Click][..]),
-        (Seen::default(), &Verb::ALL[..]),
+        (Seen::default(), Verb::VARIANTS),
     ] {
         let act = acting
             .on(
@@ -109,7 +163,7 @@ async fn nothing_is_done_about_what_no_program_is_on_or_cannot_be_run() {
                 &mut FakeSight::default(),
                 seen,
                 can,
-                "DE",
+                Some(Country::from_static("DE")),
                 &mut done,
                 deadline(),
                 None,
@@ -123,8 +177,8 @@ async fn nothing_is_done_about_what_no_program_is_on_or_cannot_be_run() {
             &mut page,
             &mut FakeSight::default(),
             seen("choose-market"),
-            &Verb::ALL,
-            "DE",
+            Verb::VARIANTS,
+            Some(Country::from_static("DE")),
             &mut done,
             deadline(),
             None,
@@ -170,8 +224,8 @@ async fn a_check_no_program_passes_goes_to_its_kinds_unit_once() {
             &mut page,
             &mut FakeSight::default(),
             seen("captcha"),
-            &Verb::ALL,
-            "US",
+            Verb::VARIANTS,
+            Some(Country::from_static("US")),
             &mut done,
             deadline(),
             None,
@@ -191,8 +245,8 @@ async fn a_check_no_program_passes_goes_to_its_kinds_unit_once() {
             &mut page,
             &mut FakeSight::default(),
             seen("captcha"),
-            &Verb::ALL,
-            "US",
+            Verb::VARIANTS,
+            Some(Country::from_static("US")),
             &mut done,
             deadline(),
             None,
@@ -206,8 +260,8 @@ async fn a_check_no_program_passes_goes_to_its_kinds_unit_once() {
             &mut page,
             &mut FakeSight::default(),
             seen("consent"),
-            &Verb::ALL,
-            "US",
+            Verb::VARIANTS,
+            Some(Country::from_static("US")),
             &mut done,
             deadline(),
             None,
@@ -250,8 +304,8 @@ async fn a_kinds_units_act_in_turn_each_once_a_step() {
                 &mut page,
                 &mut FakeSight::default(),
                 seen(check),
-                &Verb::ALL,
-                "US",
+                Verb::VARIANTS,
+                Some(Country::from_static("US")),
                 &mut done,
                 deadline(),
                 None,
@@ -340,8 +394,8 @@ async fn a_unit_that_asks_a_service_acts_only_on_a_step_that_may_ask() {
                 &mut FakePage::default(),
                 &mut FakeSight::default(),
                 seen("slider"),
-                &Verb::ALL,
-                "US",
+                Verb::VARIANTS,
+                Some(Country::from_static("US")),
                 &mut done,
                 page_time,
                 None,
@@ -364,8 +418,8 @@ async fn a_unit_that_asks_a_service_acts_only_on_a_step_that_may_ask() {
                 &mut FakePage::default(),
                 &mut FakeSight::default(),
                 seen("slider"),
-                &Verb::ALL,
-                "US",
+                Verb::VARIANTS,
+                Some(Country::from_static("US")),
                 &mut done,
                 page_time,
                 outside,
@@ -384,6 +438,79 @@ async fn a_unit_that_asks_a_service_acts_only_on_a_step_that_may_ask() {
         *other.lock().unwrap(),
         [(page_time, None), (page_time, None)]
     );
+}
+
+/// Acts until its deadline, as a unit waiting on a page that never goes on does.
+struct Waits {
+    asks: bool,
+}
+
+#[async_trait]
+impl Solver for Waits {
+    async fn solve(
+        &self,
+        _: &mut dyn Page,
+        _: &str,
+        _: Option<&str>,
+        _: Given<'_>,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        tokio::time::sleep_until(deadline).await;
+        Err(Failure::new(FailureReason::Unsolved, "out of time"))
+    }
+    fn asks_outside(&self) -> bool {
+        self.asks
+    }
+}
+
+/// A unit acts within the time the check it acts on is given: past it, the check is not passed.
+/// One that asks an outside service has the step's deadline alone.
+#[tokio::test(start_paused = true)]
+async fn a_unit_acts_within_its_checks_time_but_one_asking_a_service() {
+    let exit = exit();
+    for asks in [false, true] {
+        let acting = Acting::new(
+            Programs::default(),
+            Solvers::none().with(&["slider"], Waits { asks }),
+        );
+        let started = Instant::now();
+        let over = started + Duration::from_secs(8);
+        let step = started + Duration::from_secs(90);
+        let mut sight = FakeSight {
+            check_over_at: Some(over),
+            ..FakeSight::default()
+        };
+        let act = acting
+            .on(
+                &mut FakePage::default(),
+                &mut sight,
+                seen("slider"),
+                Verb::VARIANTS,
+                Some(Country::from_static("US")),
+                &mut Done::default(),
+                deadline(),
+                Some(Outside {
+                    deadline: step,
+                    exit: Some(&exit),
+                }),
+            )
+            .await;
+        let Act::Solver {
+            outcome: Err(failure),
+            ..
+        } = act
+        else {
+            panic!("{act:?}");
+        };
+        if asks {
+            assert_eq!(failure.reason, FailureReason::Unsolved);
+            assert_eq!(Instant::now(), step, "the step's deadline");
+        } else {
+            assert_eq!(failure.reason, FailureReason::Timeout);
+            assert_eq!(failure.message, "slider: not passed within the check's time");
+            assert_eq!(Instant::now(), over, "the check's time");
+        }
+    }
 }
 
 /// Holds what the page does from its document's start (`HELD`), and lets it go when asked.
@@ -439,8 +566,8 @@ async fn what_units_hold_goes_but_for_the_unit_still_to_act_on_the_check_shown()
             &mut page,
             &mut FakeSight::default(),
             seen("submits-itself"),
-            &Verb::ALL,
-            "US",
+            Verb::VARIANTS,
+            Some(Country::from_static("US")),
             &mut done,
             deadline(),
             None,
@@ -470,9 +597,12 @@ async fn a_requests_actions_let_go_what_each_made() {
         .request(
             &mut page,
             &mut FakeSight::default(),
-            &actions,
-            None,
-            &mut Snapshots::new(usize::MAX, deadline()),
+            &mut Requested::new(
+                &actions,
+                None,
+                Snapshots::new(usize::MAX, deadline()),
+                acts(),
+            ),
             deadline(),
         )
         .await
@@ -481,7 +611,8 @@ async fn a_requests_actions_let_go_what_each_made() {
     let calls: Vec<String> = page
         .calls()
         .into_iter()
-        .filter(|c| c.starts_with("press") || c.starts_with("move") || *c == held)
+        // A move's glide ends at its point.
+        .filter(|c| c.starts_with("press") || c == "move 1,2" || c == "move 3,4" || *c == held)
         .collect();
     assert_eq!(
         calls,
@@ -508,9 +639,12 @@ async fn actions_that_do_not_fit_the_page_are_the_requests_or_the_sites() {
         .request(
             &mut FakePage::default(),
             &mut FakeSight::default(),
-            &actions,
-            None,
-            &mut Snapshots::new(usize::MAX, deadline()),
+            &mut Requested::new(
+                &actions,
+                None,
+                Snapshots::new(usize::MAX, deadline()),
+                acts(),
+            ),
             deadline(),
         )
         .await
@@ -527,9 +661,12 @@ async fn actions_that_do_not_fit_the_page_are_the_requests_or_the_sites() {
         .request(
             &mut FakePage::default(),
             &mut FakeSight::default(),
-            &actions,
-            Some("video-page"),
-            &mut Snapshots::new(usize::MAX, deadline()),
+            &mut Requested::new(
+                &actions,
+                Some("video-page"),
+                Snapshots::new(usize::MAX, deadline()),
+                acts(),
+            ),
             deadline(),
         )
         .await
@@ -544,15 +681,341 @@ async fn actions_that_do_not_fit_the_page_are_the_requests_or_the_sites() {
     );
 }
 
+/// A pager: a capture of each page, then its next link, which the page has `pages - 1` times.
+fn pager(pages: usize) -> (FakePage, Vec<Action>) {
+    let page = FakePage::with(&["#list", "#next"]);
+    if pages > 1 {
+        page.clicks_left
+            .lock()
+            .unwrap()
+            .insert("#next".into(), pages - 1);
+    } else {
+        page.present.lock().unwrap().remove("#next");
+    }
+    let body = vec![
+        Action::Capture {
+            name: "page".into(),
+        },
+        Action::Click {
+            selector: "#next".into(),
+            optional: false,
+        },
+    ];
+    (page, body)
+}
+
+/// The actions run on `page` at rest, as a request's: how its loops went, and the snapshots taken.
+async fn requested(
+    page: &mut FakePage,
+    actions: &[Action],
+) -> (Result<Vec<LoopRun>, Failure>, Vec<crate::actions::Snapshot>) {
+    let acting = Acting::new(Programs::default(), Solvers::none());
+    let mut running = Requested::new(
+        actions,
+        None,
+        Snapshots::new(usize::MAX, deadline()),
+        acts(),
+    );
+    let ran = acting
+        .request(
+            page,
+            &mut FakeSight::resting_at(Instant::now()),
+            &mut running,
+            deadline(),
+        )
+        .await;
+    let (taken, loops) = running.into_taken();
+    let ran = ran.map(|stopped| {
+        assert_eq!(stopped, Requesting::Done);
+        loops
+    });
+    (ran, taken)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_ends_at_the_turn_whose_target_the_page_lacks() {
+    let (mut page, body) = pager(3);
+    let actions = [Action::Loop {
+        times: 10,
+        actions: body,
+    }];
+    let (ran, taken) = requested(&mut page, &actions).await;
+    let loops = ran.unwrap();
+    assert_eq!(loops.len(), 1);
+    assert_eq!((loops[0].action, loops[0].turns), (0, 2));
+    let ended = loops[0].ended.as_deref().unwrap();
+    assert!(
+        ended.starts_with("action #0.1 (turn 3) click \"#next\" ended it: no element matches"),
+        "{ended}"
+    );
+    // A snapshot a turn, each under the capture's name.
+    assert_eq!(taken.len(), 3);
+    assert!(taken.iter().all(|snapshot| snapshot.name == "page"));
+    let clicks = page.calls().iter().filter(|c| *c == "click #next").count();
+    assert_eq!(clicks, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_runs_its_times_at_most() {
+    let (mut page, body) = pager(10);
+    let actions = [
+        Action::Press { key: "Tab".into() },
+        Action::Loop {
+            times: 3,
+            actions: body,
+        },
+    ];
+    let (ran, taken) = requested(&mut page, &actions).await;
+    assert_eq!(
+        ran.unwrap(),
+        [LoopRun {
+            action: 1,
+            turns: 3,
+            ended: None,
+        }]
+    );
+    assert_eq!(taken.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loops_last_turn_ends_at_its_last_capture() {
+    let clicks = |page: &FakePage| page.calls().iter().filter(|c| *c == "click #next").count();
+    // A page read, then its next link: three pages read, two next links followed, none to a page
+    // no turn reads.
+    let (mut page, body) = pager(10);
+    let actions = [Action::Loop {
+        times: 3,
+        actions: body,
+    }];
+    let (ran, taken) = requested(&mut page, &actions).await;
+    assert_eq!(
+        ran.unwrap(),
+        [LoopRun {
+            action: 0,
+            turns: 3,
+            ended: None,
+        }]
+    );
+    assert_eq!((taken.len(), clicks(&page)), (3, 2));
+    // The next link, then the page read: each turn runs whole.
+    let (mut page, body) = pager(10);
+    let actions = [Action::Loop {
+        times: 3,
+        actions: body.into_iter().rev().collect(),
+    }];
+    let (_, taken) = requested(&mut page, &actions).await;
+    assert_eq!((taken.len(), clicks(&page)), (3, 3));
+    // No capture: each turn runs whole.
+    let (mut page, mut body) = pager(10);
+    body.remove(0);
+    let actions = [Action::Loop {
+        times: 3,
+        actions: body,
+    }];
+    let (_, taken) = requested(&mut page, &actions).await;
+    assert_eq!((taken.len(), clicks(&page)), (0, 3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loops_optional_action_is_passed_over_and_the_turn_goes_on() {
+    let (mut page, mut body) = pager(2);
+    body.insert(
+        0,
+        Action::Click {
+            selector: "#more".into(),
+            optional: true,
+        },
+    );
+    let actions = [Action::Loop {
+        times: 5,
+        actions: body,
+    }];
+    let (ran, taken) = requested(&mut page, &actions).await;
+    let loops = ran.unwrap();
+    assert_eq!(loops[0].turns, 1);
+    assert!(
+        loops[0].ended.as_deref().unwrap().contains("#0.2 (turn 2)"),
+        "{loops:?}"
+    );
+    assert_eq!(taken.len(), 2);
+    // A first action whose target is missing ends the loop with no turn run.
+    let (mut page, body) = pager(1);
+    let actions = [Action::Loop {
+        times: 5,
+        actions: body.into_iter().rev().collect(),
+    }];
+    let (ran, taken) = requested(&mut page, &actions).await;
+    let loops = ran.unwrap();
+    assert_eq!(loops[0].turns, 0);
+    assert!(
+        loops[0].ended.as_deref().unwrap().contains("#0.0 (turn 1)"),
+        "{loops:?}"
+    );
+    assert!(taken.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loops_other_failure_fails_the_step_as_out_of_one() {
+    let (mut page, body) = pager(3);
+    page.fails = Some(PageError::Tool("the connection closed".into()));
+    let actions = [Action::Loop {
+        times: 3,
+        actions: body,
+    }];
+    let (ran, _) = requested(&mut page, &actions).await;
+    let failure = ran.unwrap_err();
+    assert_eq!(failure.reason, FailureReason::Engine);
+    assert!(
+        failure
+            .message
+            .starts_with("action #0.0 (turn 1) capture \"page\" failed"),
+        "{}",
+        failure.message
+    );
+}
+
+/// The actions on `page` at rest run as far as they go: where they stopped.
+async fn goes_on(page: &mut FakePage, running: &mut Requested<'_>) -> Requesting {
+    Acting::new(Programs::default(), Solvers::none())
+        .request(
+            page,
+            &mut FakeSight::resting_at(Instant::now()),
+            running,
+            deadline(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_judge_stops_the_actions_and_they_go_on_after_it() {
+    let mut page = FakePage::with(&["#go", "#list"]);
+    let actions = [
+        Action::Click {
+            selector: "#go".into(),
+            optional: false,
+        },
+        Action::Judge {},
+        Action::Click {
+            selector: "#list".into(),
+            optional: false,
+        },
+        Action::Judge {},
+    ];
+    let mut running = Requested::new(
+        &actions,
+        None,
+        Snapshots::new(usize::MAX, deadline()),
+        acts(),
+    );
+    assert_eq!(goes_on(&mut page, &mut running).await, Requesting::Judge);
+    let clicks = |page: &FakePage| -> Vec<String> {
+        page.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("click"))
+            .collect()
+    };
+    assert_eq!(clicks(&page), ["click #go"]);
+    // On from the action after the judge, as far as the next.
+    assert_eq!(goes_on(&mut page, &mut running).await, Requesting::Judge);
+    assert_eq!(clicks(&page), ["click #go", "click #list"]);
+    // A judge the last action: nothing is left after it.
+    assert_eq!(goes_on(&mut page, &mut running).await, Requesting::Done);
+    assert_eq!(clicks(&page).len(), 2);
+    assert_eq!(running.into_taken(), (Vec::new(), Vec::new()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_judge_in_a_loop_goes_on_at_its_turn() {
+    let (mut page, mut body) = pager(3);
+    body.push(Action::Judge {});
+    let actions = [Action::Loop {
+        times: 10,
+        actions: body,
+    }];
+    let mut running = Requested::new(
+        &actions,
+        None,
+        Snapshots::new(usize::MAX, deadline()),
+        acts(),
+    );
+    // A judge after each page's next link, the last of its turn: the next turn goes on from it.
+    for _ in 0..2 {
+        assert_eq!(goes_on(&mut page, &mut running).await, Requesting::Judge);
+    }
+    assert_eq!(goes_on(&mut page, &mut running).await, Requesting::Done);
+    let (taken, loops) = running.into_taken();
+    assert_eq!(taken.len(), 3);
+    assert_eq!((loops[0].turns, loops.len()), (2, 1));
+    assert!(
+        loops[0].ended.as_deref().unwrap().contains("#0.1 (turn 3)"),
+        "{loops:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_the_step_ended_in_at_a_judge_says_so() {
+    let (mut page, mut body) = pager(5);
+    body.insert(1, Action::Judge {});
+    let actions = [Action::Loop {
+        times: 4,
+        actions: body,
+    }];
+    let mut running = Requested::new(
+        &actions,
+        None,
+        Snapshots::new(usize::MAX, deadline()),
+        acts(),
+    );
+    assert_eq!(goes_on(&mut page, &mut running).await, Requesting::Judge);
+    assert_eq!(goes_on(&mut page, &mut running).await, Requesting::Judge);
+    // The page the second judge waited for was not whole: the step ended there.
+    let (taken, loops) = running.into_taken();
+    assert_eq!(taken.len(), 2);
+    assert_eq!(
+        loops,
+        [LoopRun {
+            action: 0,
+            turns: 1,
+            ended: Some("the page judged at action #0.1 (turn 2) judge ended the step".into()),
+        }]
+    );
+}
+
+/// Each act of a loop's actions counts, turn after turn: each click, not a capture or a judge.
+#[tokio::test(start_paused = true)]
+async fn each_act_of_each_turn_of_a_loop_begins_the_next() {
+    let (mut page, mut body) = pager(3);
+    body.push(Action::Judge {});
+    let actions = [Action::Loop {
+        times: 10,
+        actions: body,
+    }];
+    let counted = Arc::new(CountedActs::default());
+    let mut running = Requested::new(
+        &actions,
+        None,
+        Snapshots::new(usize::MAX, deadline()),
+        counted.clone(),
+    );
+    for began in 1..=2 {
+        assert_eq!(goes_on(&mut page, &mut running).await, Requesting::Judge);
+        assert_eq!(counted.began(), began);
+    }
+    // The third turn's click finds no next link: no act.
+    assert_eq!(goes_on(&mut page, &mut running).await, Requesting::Done);
+    assert_eq!(counted.began(), 2);
+}
+
 #[test]
 fn what_acting_names_is_what_the_judge_declares() {
-    let set = Set::new(serde_saphyr::from_str(CONSENT).unwrap()).unwrap();
+    let consent = set(serde_saphyr::from_str(CONSENT).unwrap()).unwrap();
     let solvers = Solvers::none().with(&["captcha"], Unit(Arc::default()));
     let declared = |names: &'static [&'static str]| move |n: &str| names.contains(&n);
     let checks = declared(&["consent", "choose-market", "captcha"]);
-    check_names(&set, &solvers, checks, declared(&[])).unwrap();
+    check_names(&consent, &solvers, checks, declared(&[])).unwrap();
     let e = check_names(
-        &set,
+        &consent,
         &solvers,
         declared(&["consent", "captcha"]),
         declared(&[]),
@@ -564,7 +1027,7 @@ fn what_acting_names_is_what_the_judge_declares() {
          does not declare"
     );
     let e = check_names(
-        &set,
+        &consent,
         &solvers,
         declared(&["consent", "choose-market"]),
         declared(&[]),
@@ -579,7 +1042,7 @@ fn what_acting_names_is_what_the_judge_declares() {
     )
     .unwrap();
     let e = check_names(
-        &Set::new(vendors).unwrap(),
+        &set(vendors).unwrap(),
         &Solvers::none(),
         checks,
         declared(&["x"]),
@@ -607,8 +1070,8 @@ async fn a_page_that_cannot_be_read_for_its_program_is_the_acts_outcome() {
                 &mut page,
                 &mut FakeSight::default(),
                 seen("consent"),
-                &Verb::ALL,
-                "US",
+                Verb::VARIANTS,
+                Some(Country::from_static("US")),
                 &mut Done::default(),
                 deadline(),
                 None,
@@ -617,9 +1080,9 @@ async fn a_page_that_cannot_be_read_for_its_program_is_the_acts_outcome() {
         assert!(matches!(&act, Act::Unread(e) if *e == err), "{act:?}");
         assert!(page.calls().is_empty(), "nothing done");
     }
-    // An answer that is no program's index is no answer.
+    // An answer that is no list of matches is no answer.
     let mut page = FakePage {
-        answers: vec![("findIndex", serde_json::json!("two"))],
+        answers: vec![("querySelector(s)", serde_json::json!("two"))],
         ..FakePage::with(&["#banner"])
     };
     let act = acting
@@ -627,8 +1090,8 @@ async fn a_page_that_cannot_be_read_for_its_program_is_the_acts_outcome() {
             &mut page,
             &mut FakeSight::default(),
             seen("consent"),
-            &Verb::ALL,
-            "US",
+            Verb::VARIANTS,
+            Some(Country::from_static("US")),
             &mut Done::default(),
             deadline(),
             None,

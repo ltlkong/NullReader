@@ -1,4 +1,5 @@
 use nr_shared::learning::Learned;
+use nr_shared::model::Country;
 use nr_shared::model::{ExitPlace, GroupKey, ProxyKind, ScraperKind};
 use nr_shared::proxy_pool::choice::Exits;
 use nr_testing::kinds::{heavy_a, light_a};
@@ -7,10 +8,45 @@ use super::*;
 use crate::services::choice::course::{Course, UnderWay};
 use crate::services::choice::routes::all;
 use crate::services::choice::routes::unrouted;
+use crate::services::choice::sample::sessions::{kept_exit, pooled};
 use crate::services::choice::sample::{kind, seed, warm};
-use crate::services::choice::sessions::{binding, pooled};
 use crate::services::choice::time::{Kept, TimeLeft};
 use crate::services::choice::{Input, Kind};
+
+/// The exits of the routes of `kinds` over `seeds` to a site of `exits` that no route may go out
+/// through by their marks on `course`.
+fn marked_exits(
+    kinds: &[Kind],
+    seeds: &[nr_shared::proxy_pool::choice::ProxyCandidate],
+    exits: Exits,
+    course: &Course,
+) -> Vec<(String, String)> {
+    let routes = all(kinds, seeds, exits, &Learned::default());
+    exits_where(&routes, |route| {
+        route.exit.and_then(|exit| marked(exit, course))
+    })
+}
+
+/// The exits of the routes of `kinds` over `seeds` to a site of `exits` that no heavy route may go
+/// out through.
+fn unplaced_exits(
+    kinds: &[Kind],
+    seeds: &[nr_shared::proxy_pool::choice::ProxyCandidate],
+    exits: Exits,
+) -> Vec<(String, String)> {
+    let routes = all(kinds, seeds, exits, &Learned::default());
+    exits_where(&routes, |route| unplaced(route.class(), route.exit, exits))
+}
+
+/// Why `kind` of `kinds` has no route over `seeds` to a site of `exits`.
+fn unrouted_over(
+    kinds: &[Kind],
+    kind: &Kind,
+    seeds: &[nr_shared::proxy_pool::choice::ProxyCandidate],
+    exits: Exits,
+) -> Option<String> {
+    unrouted(kind, &all(kinds, seeds, exits, &Learned::default()), exits)
+}
 
 fn input<'a>(
     kinds: &'a [Kind],
@@ -21,7 +57,6 @@ fn input<'a>(
 ) -> Input<'a> {
     Input {
         kinds,
-        seeds,
         // No seed: a site to go to directly.
         exits: if seeds.is_empty() {
             Exits::Direct
@@ -29,7 +64,7 @@ fn input<'a>(
             Exits::Any
         },
         learned,
-        country: "US",
+        country: Country::from_static("US"),
         limit: 2,
         seed_limit: 2,
         course,
@@ -41,6 +76,8 @@ fn input<'a>(
             task_ms: u64::MAX,
             kept: None,
         },
+        beside_late: None,
+        cached: None,
     }
 }
 
@@ -122,7 +159,7 @@ fn a_session_route_is_never_held_to_its_exits_seed_limit() {
     let mut heavy = kind(heavy_a(), EngineClass::Heavy);
     heavy.session = Some(pooled(
         heavy_a(),
-        binding("isp", ProxyKind::Isp, Some("http://isp:1")),
+        kept_exit("isp", ProxyKind::Isp, Some("http://isp:1")),
     ));
     let kinds = [heavy];
     let mut seeds = [seed("isp", ProxyKind::Isp)];
@@ -244,14 +281,14 @@ fn a_heavy_route_never_goes_through_an_exit_whose_place_is_not_known() {
     seeds[1].state.exit_place.as_mut().unwrap().timezone = None;
     seeds[2].state.exit_place = None;
     // Checked in Canada, sold as Germany's, and only its country known: it shows no place.
-    seeds[3].state.seed.market = Some("de".into());
+    seeds[3].state.seed.market = Some(Country::from_static("DE"));
     seeds[3].state.exit_place = Some(ExitPlace {
-        country: Some("CA".into()),
+        country: Some(Country::from_static("CA")),
         timezone: None,
         location: None,
     });
     // Its country is its market: it shows its place, and its position is not known.
-    seeds[4].state.seed.market = Some("ca".into());
+    seeds[4].state.seed.market = Some(Country::from_static("CA"));
     seeds[4].state.exit_place.as_mut().unwrap().location = None;
     let learned = Learned::default();
     let routes = all(&kinds, &seeds, Exits::Any, &learned);
@@ -296,14 +333,17 @@ fn a_heavy_route_never_goes_through_an_exit_whose_place_is_not_known() {
 
     // None known: the browser has no route; light still has.
     let unknown = [seeds[1].clone(), seeds[2].clone()];
-    assert_eq!(unrouted(&kinds[0], &unknown, Exits::Any), None);
+    assert_eq!(unrouted_over(&kinds, &kinds[0], &unknown, Exits::Any), None);
     assert_eq!(
-        unrouted(&kinds[1], &unknown, Exits::Any).as_deref(),
+        unrouted_over(&kinds, &kinds[1], &unknown, Exits::Any).as_deref(),
         Some("no exit it may use has a known place")
     );
 
     // A site gone to directly only is not concerned.
-    assert_eq!(unrouted(&kinds[1], &unknown, Exits::Direct), None);
+    assert_eq!(
+        unrouted_over(&kinds, &kinds[1], &unknown, Exits::Direct),
+        None
+    );
     assert!(unplaced_exits(&kinds, &unknown, Exits::Direct).is_empty());
     let mut local = seed("local", ProxyKind::Local);
     local.state.exit_place = None;
@@ -346,12 +386,13 @@ fn a_route_expected_to_take_longer_than_the_task_has_left_is_too_long() {
             task_ms: left_ms,
             kept: None,
         },
+        beside_late: None,
         ..input(&kinds, &seeds, &learned, &course, &[])
     };
     let note = "2 routes of heavy-a left out: expected to take 9000 ms at the least, more than \
                 the 5000 ms the task has left";
-    assert_eq!(out_of_time(&asked(5_000)), [note]);
-    assert!(out_of_time(&asked(9_000)).is_empty());
+    assert_eq!(out_of_time(&asked(5_000), &routes), [note]);
+    assert!(out_of_time(&asked(9_000), &routes).is_empty());
 
     // What the task keeps back for its parse is not a route's.
     let kept = Kept {
@@ -363,19 +404,23 @@ fn a_route_expected_to_take_longer_than_the_task_has_left_is_too_long() {
             task_ms: 10_000,
             kept: Some(&kept),
         },
+        beside_late: None,
         ..input(&kinds, &seeds, &learned, &course, &[])
     };
     let note = "2 routes of heavy-a left out: expected to take 9000 ms at the least, more than \
                 the 8000 ms a route is given (the task's 10000 ms left less 2000 ms kept for \
                 its parse, text-a's usual)";
-    assert_eq!(out_of_time(&keeping), [note]);
+    assert_eq!(out_of_time(&keeping, &routes), [note]);
 }
 
 /// A warm route whose warm state a route of the task found gone is never taken again on the task.
 #[test]
 fn a_warm_route_whose_page_was_gone_is_never_chosen_again() {
     let mut heavy = kind(heavy_a(), EngineClass::Heavy);
-    heavy.warm = Some(warm(&heavy.scraper, binding("isp-1", ProxyKind::Isp, None)));
+    heavy.warm = Some(warm(
+        &heavy.scraper,
+        kept_exit("isp-1", ProxyKind::Isp, None),
+    ));
     let kinds = [heavy];
     let seeds = [seed("isp-1", ProxyKind::Isp)];
     let learned = Learned::default();
@@ -394,4 +439,90 @@ fn a_warm_route_whose_page_was_gone_is_never_chosen_again() {
     };
     assert_eq!(left(&Course::default()), [State::New, State::Warm]);
     assert_eq!(left(&gone), [State::New], "the new visitor stays");
+}
+
+/// The route added beside a late route prefers an exit outside the late route's exit group, passes
+/// it over when no other serves, and counts a route through no exit as outside it.
+#[test]
+fn the_route_beside_a_late_one_prefers_an_exit_outside_its_group() {
+    let kinds = [kind(light_a(), EngineClass::Light)];
+    let learned = Learned::default();
+    let course = Course::default();
+    let group_a = GroupKey::of("isp-a1", Some("a"));
+    let exits_of = |seeds: &[nr_shared::proxy_pool::choice::ProxyCandidate]| {
+        let routes = all(&kinds, seeds, Exits::Any, &learned);
+        let asked = Input {
+            beside_late: Some(&group_a),
+            ..input(&kinds, seeds, &learned, &course, &[])
+        };
+        narrowed(routes.iter().collect(), &asked)
+            .iter()
+            .map(|r| r.exit_id().map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let mut a1 = seed("isp-a1", ProxyKind::Isp);
+    a1.state.seed.group = Some("a".into());
+    let mut a2 = seed("isp-a2", ProxyKind::Isp);
+    a2.state.seed.group = Some("a".into());
+    let mut b1 = seed("isp-b1", ProxyKind::Isp);
+    b1.state.seed.group = Some("b".into());
+
+    assert_eq!(
+        exits_of(&[a1.clone(), a2.clone(), b1]),
+        [Some("isp-b1".to_string())]
+    );
+    assert_eq!(
+        exits_of(&[a1, a2]),
+        [Some("isp-a1".to_string()), Some("isp-a2".to_string())],
+        "passed over when no other group serves"
+    );
+
+    let routes = all(&kinds, &[], Exits::Direct, &learned);
+    let asked = Input {
+        exits: Exits::Direct,
+        beside_late: Some(&group_a),
+        ..input(&kinds, &[], &learned, &course, &[])
+    };
+    assert!(!routes.is_empty() && routes.iter().all(|r| r.exit.is_none()));
+    assert!(routes.iter().all(|r| outside_late_group(r, &asked)));
+}
+
+/// After a refusal, the exit groups the task was refused through the fewest times go first, after
+/// the exits it was refused through the fewest times (2026-12-07: a site refused eight ISP
+/// seeds of one group in turn), and are passed over when no other group serves.
+#[test]
+fn after_a_refusal_the_groups_refused_through_least_go_first() {
+    let kinds = [kind(light_a(), EngineClass::Light)];
+    let learned = Learned::default();
+    let mut refused = Course::default();
+    refused.avoided_exits.insert(Some("isp-a1".to_string()), 1);
+    refused
+        .refused_groups
+        .insert(GroupKey::of("isp-a1", Some("a")), 1);
+    let exits_of = |seeds: &[nr_shared::proxy_pool::choice::ProxyCandidate]| {
+        let routes = all(&kinds, seeds, Exits::Any, &learned);
+        narrowed(
+            routes.iter().collect(),
+            &input(&kinds, seeds, &learned, &refused, &[]),
+        )
+        .iter()
+        .map(|r| r.exit_id().map(str::to_string))
+        .collect::<Vec<_>>()
+    };
+    let mut a1 = seed("isp-a1", ProxyKind::Isp);
+    a1.state.seed.group = Some("a".into());
+    let mut a2 = seed("isp-a2", ProxyKind::Isp);
+    a2.state.seed.group = Some("a".into());
+    let mut b1 = seed("isp-b1", ProxyKind::Isp);
+    b1.state.seed.group = Some("b".into());
+
+    assert_eq!(
+        exits_of(&[a1.clone(), a2.clone(), b1]),
+        [Some("isp-b1".to_string())]
+    );
+    assert_eq!(
+        exits_of(&[a1, a2]),
+        [Some("isp-a2".to_string())],
+        "another seed of the group when no other group serves"
+    );
 }

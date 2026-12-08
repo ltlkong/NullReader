@@ -131,10 +131,7 @@ impl Seen {
 pub(super) fn client() -> WreqClient {
     // The endpoint's certificate is its own.
     WreqClient {
-        client: WreqClient::builder()
-            .tls_cert_verification(false)
-            .build()
-            .unwrap(),
+        build: || WreqClient::builder().tls_cert_verification(false),
     }
 }
 
@@ -150,6 +147,7 @@ pub(super) fn ctx(url: &str, session: Option<SessionBundle>) -> FetchContext {
         job,
         session: session.map(Arc::new),
         claimed_at_ms: 0,
+        clock: nr_shared::time::Clock::simulated(0),
         files: Vec::new(),
         deadline: tokio::time::Instant::now() + Duration::from_secs(30),
         notes: EngineNotes::default(),
@@ -165,7 +163,7 @@ pub(super) async fn light_request(endpoint: &mut Endpoint, ctx: &FetchContext) -
         LightConfig::default(),
         LightSizes {
             steps: nr_testing::machine::places(1),
-            warm_origins: 1 << 20,
+            connections: 1 << 20,
         },
     )
     .unwrap();

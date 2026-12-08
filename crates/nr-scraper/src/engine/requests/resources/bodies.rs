@@ -1,5 +1,5 @@
 //! The stored bodies: each in storage under the key the scraper that brought it makes
-//! ([`nr_shared::storage_key::resource`], `r/<yyyymmdd>/` and the SHA-256 of its decoded bytes),
+//! ([`nr_shared::storage::key::resource`], `r/<yyyymmdd>/` and the SHA-256 of its decoded bytes),
 //! stored and read through the worker's blob route ([`BodyStorage`]).
 
 use std::fmt::Write as _;
@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use nr_shared::clients::{ClientError, WorkerClient};
+use nr_shared::api::client::ClientError;
 use nr_shared::error::chain;
+use nr_shared::storage::WorkerClient;
 use sha2::{Digest as _, Sha256};
 
 /// Where the bodies are stored and read.

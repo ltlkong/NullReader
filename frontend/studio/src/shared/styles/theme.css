@@ -1,0 +1,85 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@plugin "@tailwindcss/typography";
+
+/* Dark is a class on the root, set by the theme the console is shown in (Light, Dark or Auto). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* The palette comes from the project's logo (a violet ribbon N turning into a
+   page). Written once here, light and dark; components use these names, never a colour value.
+   `surface` is what a card, a menu or a field is drawn on; `paper`, the console under them. */
+@theme {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-brand: #6a3ffc;
+  --color-brand-deep: #3e21c5;
+  --color-brand-tip: #d2a2fb;
+  --color-action: #5b34e8;
+  --color-band: #17103a;
+  --color-line: #8276a9;
+  --color-paper: #f4f3f8;
+  --color-surface: #ffffff;
+  --color-ok: #15803d;
+  --color-fail: #b91c1c;
+
+  /* The console's type, the only sizes there are (Tailwind's own are cleared): the everyday size
+     of all it shows (`text-ui`, the body's), a smaller one for hints, counts and badges, one for
+     what leads (the address typed, a card's or a dialog's title) and a screen's title (and the
+     name beside the logo). Text read from a page (the Markdown reader's prose) keeps its own
+     reading size. */
+  --text-*: initial;
+  --text-note: 0.75rem;
+  --text-note--line-height: 1rem;
+  --text-ui: 0.875rem;
+  --text-ui--line-height: 1.25rem;
+  --text-lead: 1rem;
+  --text-lead--line-height: 1.5rem;
+  --text-title: 1.25rem;
+  --text-title--line-height: 1.75rem;
+}
+
+/* The same names in the dark: neutral black and greys, the logo's violet kept for what acts and
+   what is chosen. */
+.dark {
+  --color-brand: #8f6bff;
+  --color-brand-deep: #b9a6ff;
+  --color-brand-tip: #8f6bff;
+  --color-action: #6d47f5;
+  --color-band: #ededed;
+  --color-line: #8a8a8a;
+  --color-paper: #0a0a0a;
+  --color-surface: #161616;
+  --color-ok: #4ade80;
+  --color-fail: #f87171;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  .dark {
+    color-scheme: dark;
+  }
+
+  body {
+    font-size: var(--text-ui);
+    line-height: var(--text-ui--line-height);
+  }
+
+  /* Tailwind v4 leaves a button the browser's arrow; every button that can be pressed shows the hand. */
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+/* The page: a grid of dots. */
+@utility bg-dots {
+  background-image: radial-gradient(
+    circle,
+    color-mix(in oklab, var(--color-line) 40%, transparent) 1px,
+    transparent 1.5px
+  );
+  background-size: 28px 28px;
+}

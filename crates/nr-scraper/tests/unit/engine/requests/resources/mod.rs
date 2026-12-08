@@ -177,7 +177,7 @@ async fn a_body_not_found_as_stored_is_brought_and_stored_again() {
     let f = Fixture::new();
     f.keep("a", BODY, "public, max-age=600").await;
     f.keep("b", BODY, "public, max-age=600").await;
-    let digest = f.head().await.digest;
+    let digest = f.head().await.kept.digest;
     let lost = Arc::new(MemoryBodies::default());
     let elsewhere = f.another(lost.clone());
     assert!(brings(&f.answer_of(&elsewhere, "c", &[]).await));
@@ -202,7 +202,7 @@ async fn with_cookies_a_file_not_every_visitors_alike_is_only_sent() {
     let f = Fixture::new();
     // Ten minutes is no day: not every visitor's alike.
     f.keep("a", BODY, "public, max-age=600").await;
-    assert!(!f.head().await.every_visitor_alike);
+    assert!(!f.head().await.kept.every_visitor_alike);
     assert!(matches!(f.answer("b", &[("s", "1")]).await, Answer::Send));
     let Answer::Bring { cookies } = f.answer("b", &[]).await else {
         panic!("brought");
@@ -215,7 +215,7 @@ async fn with_cookies_a_file_every_visitors_alike_is_given() {
     let f = Fixture::new();
     f.keep("a", BODY, "public, max-age=86400").await;
     f.keep("b", BODY, "public, max-age=86400").await;
-    assert!(f.head().await.every_visitor_alike);
+    assert!(f.head().await.kept.every_visitor_alike);
     assert!(matches!(
         f.answer("c", &[("s", "1")]).await,
         Answer::Serve(_)

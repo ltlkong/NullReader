@@ -9,7 +9,7 @@
 //!   wire (the heavy engine measures its browser with it)
 //! * `accept`: the one accept loop each of them takes its connections by
 
-mod accept;
+pub mod accept;
 pub mod capture;
 pub(crate) mod forward;
 pub(crate) mod relay;

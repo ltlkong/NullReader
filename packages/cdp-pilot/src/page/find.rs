@@ -2,112 +2,23 @@
 
 use std::collections::HashMap;
 
-use async_trait::async_trait;
-use chromey::Command;
 use chromey::cdp::browser_protocol::dom::{
     EventAttributeModified, EventChildNodeCountUpdated, EventChildNodeInserted,
     EventChildNodeRemoved, EventDocumentUpdated, EventShadowRootPushed, GetBoxModelParams,
     GetContentQuadsParams, GetDocumentParams, Node, NodeId, Quad, QuerySelectorAllParams,
 };
 use chromey::cdp::browser_protocol::page::{EventFrameStoppedLoading, FrameId};
-use chromey::cdp::browser_protocol::target::{
-    AttachToTargetParams, DetachFromTargetParams, EventAttachedToTarget,
-    EventReceivedMessageFromTarget, SessionId, TargetId,
-};
-use chromey::listeners::EventStream;
+use chromey::cdp::browser_protocol::target::EventAttachedToTarget;
 use futures::stream::{BoxStream, SelectAll};
-use futures::{Stream, StreamExt};
-use serde::Deserialize;
+use futures::{FutureExt, Stream, StreamExt};
 use tokio::time::Instant;
 
 use super::Page;
-use super::frames::SendMessageToTarget;
+use super::frame_session::{FrameSession, target_of};
 use super::input::ElementBox;
-use super::session::{PageSession, Session};
+use super::session::Session;
 use crate::browser::Browser;
-use crate::error::{Error, Result, chain};
-
-/// Where `DOM` commands go: the page's own session, or a cross-site frame's.
-#[async_trait]
-trait Dom: Send {
-    async fn run<C>(&mut self, cmd: C) -> Result<C::Response>
-    where
-        C: Command + Send + 'static,
-        C::Response: Send;
-}
-
-struct Own<'a>(&'a PageSession);
-
-#[async_trait]
-impl Dom for Own<'_> {
-    async fn run<C>(&mut self, cmd: C) -> Result<C::Response>
-    where
-        C: Command + Send + 'static,
-        C::Response: Send,
-    {
-        self.0.call(cmd).await
-    }
-}
-
-/// A cross-site frame's session.
-struct Remote<'a> {
-    browser: &'a Browser,
-    session: &'a SessionId,
-    messages: &'a mut EventStream<EventReceivedMessageFromTarget>,
-    frames: &'a mut Frames,
-    until: Instant,
-}
-
-#[async_trait]
-impl Dom for Remote<'_> {
-    async fn run<C>(&mut self, cmd: C) -> Result<C::Response>
-    where
-        C: Command + Send + 'static,
-        C::Response: Send,
-    {
-        self.frames.next += 1;
-        let id = self.frames.next;
-        let message = serde_json::json!({ "id": id, "method": cmd.identifier(), "params": cmd });
-        self.browser
-            .call(SendMessageToTarget {
-                message: message.to_string(),
-                session_id: self.session.inner().clone(),
-            })
-            .await?;
-        let (messages, frames) = (&mut *self.messages, &mut *self.frames);
-        let (session, until) = (self.session, self.until);
-        let answer = async {
-            while let Some(m) = messages.next().await {
-                let Ok(answer) = serde_json::from_str::<Answer>(&m.message) else {
-                    continue;
-                };
-                match answer.id {
-                    None => frames.note(&m.session_id),
-                    Some(n) if n == id && m.session_id == *session => {
-                        return match answer.error {
-                            Some(error) => Err(Error::refused(serde_json::from_value(error)?)),
-                            None => Ok(C::response_from_value(answer.result)?),
-                        };
-                    }
-                    Some(_) => {}
-                }
-            }
-            Err(Error::Message("the browser's events ended".into()))
-        };
-        tokio::time::timeout_at(until, answer)
-            .await
-            .map_err(|_| Error::Message("the frame did not answer in time".into()))?
-    }
-}
-
-/// A message of a frame's session: an answer has an id, an event none.
-#[derive(Deserialize)]
-struct Answer {
-    id: Option<u64>,
-    #[serde(default)]
-    result: serde_json::Value,
-    error: Option<serde_json::Value>,
-}
+use crate::error::{Error, Result};
 
 /// The trees of a document: its own, its shadow roots' and its same-process frames' documents, and
 /// the owners of its cross-site frames.
@@ -185,12 +96,12 @@ fn shown<T>(answer: Result<T>, trouble: &mut Option<Error>) -> Option<T> {
 /// The first element of the document `dom` holds that `selector` matches and that has a box drawn,
 /// and the document's cross-site frames.
 async fn look_in(
-    dom: &mut impl Dom,
+    dom: &impl Session,
     selector: &str,
     trouble: &mut Option<Error>,
 ) -> Result<(Option<ElementBox>, Trees)> {
     let document = dom
-        .run(GetDocumentParams {
+        .call(GetDocumentParams {
             depth: Some(-1),
             pierce: Some(true),
         })
@@ -198,7 +109,7 @@ async fn look_in(
         .root;
     let trees = Trees::of(&document);
     for (n, root) in trees.roots.iter().enumerate() {
-        let matched = match dom.run(QuerySelectorAllParams::new(*root, selector)).await {
+        let matched = match dom.call(QuerySelectorAllParams::new(*root, selector)).await {
             Err(err @ Error::Refused { .. }) if n == 0 => {
                 return Err(Error::Script(format!("{selector:?} is no selector: {err}")));
             }
@@ -209,7 +120,7 @@ async fn look_in(
         };
         for node in matched {
             let quads = dom
-                .run(GetContentQuadsParams {
+                .call(GetContentQuadsParams {
                     node_id: Some(node),
                     ..Default::default()
                 })
@@ -252,32 +163,23 @@ impl Page {
             change(page.event_listener::<EventFrameStoppedLoading>().await?),
             change(page.event_listener::<EventAttachedToTarget>().await?),
         ]);
-        let browser = &self.session.browser;
-        let mut messages = browser
-            .cdp()
-            .event_listener::<EventReceivedMessageFromTarget>()
-            .await?;
-        let mut frames = Frames::default();
+        let mut frames = Frames::new(until);
         let found = loop {
             let mut trouble = None;
-            match self
-                .look(selector, &mut frames, &mut messages, until, &mut trouble)
-                .await
-            {
+            frames.seen();
+            match self.look(selector, &mut frames, &mut trouble).await {
                 Ok(Some(found)) => break Ok(found),
                 Ok(None) => {}
                 Err(err) => break Err(err),
             }
-            let woke =
-                tokio::time::timeout_at(until, frames.next_change(&mut changes, &mut messages))
-                    .await;
+            let woke = tokio::time::timeout_at(until, frames.next_change(&mut changes)).await;
             if woke.is_err() {
                 break Err(trouble.unwrap_or_else(|| {
                     Error::Element(format!("nothing {selector:?} matches was drawn"))
                 }));
             }
         };
-        frames.detach(browser).await;
+        frames.detach().await;
         found
     }
 
@@ -287,11 +189,9 @@ impl Page {
         &self,
         selector: &str,
         frames: &mut Frames,
-        messages: &mut EventStream<EventReceivedMessageFromTarget>,
-        until: Instant,
         trouble: &mut Option<Error>,
     ) -> Result<Option<ElementBox>> {
-        let (found, trees) = look_in(&mut Own(&self.session), selector, trouble).await?;
+        let (found, trees) = look_in(&self.session, selector, trouble).await?;
         if found.is_some() {
             return Ok(found);
         }
@@ -311,14 +211,7 @@ impl Page {
             else {
                 continue;
             };
-            let mut dom = Remote {
-                browser,
-                session: &session,
-                messages: &mut *messages,
-                frames: &mut *frames,
-                until,
-            };
-            match look_in(&mut dom, selector, trouble).await {
+            match look_in(session, selector, trouble).await {
                 Ok((Some(found), _)) => {
                     let at = owner.model.content.inner();
                     return Ok(Some(ElementBox {
@@ -342,78 +235,64 @@ impl Page {
 }
 
 /// The cross-site frames' sessions a `find` made, kept until it ends: their events are changes too.
-#[derive(Default)]
 struct Frames {
-    sessions: HashMap<FrameId, SessionId>,
-    next: u64,
-    /// One of their events came while a look waited for an answer.
-    missed: bool,
+    sessions: HashMap<FrameId, FrameSession>,
+    /// Their events, as they come.
+    events: SelectAll<BoxStream<'static, ()>>,
+    /// When their commands are given up.
+    until: Instant,
 }
 
 impl Frames {
+    fn new(until: Instant) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            events: SelectAll::new(),
+            until,
+        }
+    }
+
     /// The session of `frame`'s target, attached once; none when the frame has no target of its
     /// own.
-    async fn session(&mut self, browser: &Browser, frame: &FrameId) -> Result<Option<SessionId>> {
-        if let Some(session) = self.sessions.get(frame) {
-            return Ok(Some(session.clone()));
+    async fn session(
+        &mut self,
+        browser: &Browser,
+        frame: &FrameId,
+    ) -> Result<Option<&FrameSession>> {
+        if !self.sessions.contains_key(frame) {
+            let session = match FrameSession::attach(browser, target_of(frame)).await {
+                Ok(session) => session.until(self.until),
+                Err(Error::Gone(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            self.events.push(change(session.events()));
+            self.sessions.insert(frame.clone(), session);
         }
-        let attach = AttachToTargetParams::builder()
-            .target_id(TargetId::new(frame.inner().clone()))
-            .flatten(false)
-            .build()
-            .map_err(Error::Other)?;
-        let session = match browser.call(attach).await {
-            Ok(attached) => attached.session_id,
-            Err(Error::Gone(_)) => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        self.sessions.insert(frame.clone(), session.clone());
-        Ok(Some(session))
+        Ok(self.sessions.get(frame))
     }
 
     fn forget(&mut self, frame: &FrameId) {
         self.sessions.remove(frame);
     }
 
-    /// An event of `session` was read while a look waited for an answer.
-    fn note(&mut self, session: &SessionId) {
-        self.missed |= self.sessions.values().any(|s| s == session);
+    /// What they told until now is what the next look sees.
+    fn seen(&mut self) {
+        while let Some(Some(())) = self.events.next().now_or_never() {}
     }
 
-    /// The next change of the page or of one of these frames, at once when one of theirs came
-    /// during the last look.
-    async fn next_change(
-        &mut self,
-        changes: &mut Changes,
-        messages: &mut EventStream<EventReceivedMessageFromTarget>,
-    ) {
-        if std::mem::take(&mut self.missed) {
-            return;
-        }
-        loop {
-            tokio::select! {
-                Some(()) = changes.next() => return,
-                Some(m) = messages.next() => {
-                    let event = serde_json::from_str::<Answer>(&m.message).is_ok_and(|a| a.id.is_none());
-                    if event && self.sessions.values().any(|s| *s == m.session_id) {
-                        return;
-                    }
-                }
-                else => return std::future::pending().await,
-            }
+    /// The next change of the page or of one of these frames: at once when one came during the last
+    /// look.
+    async fn next_change(&mut self, changes: &mut Changes) {
+        tokio::select! {
+            Some(()) = changes.next() => {}
+            Some(()) = self.events.next() => {}
+            else => std::future::pending().await,
         }
     }
 
-    async fn detach(self, browser: &Browser) {
+    async fn detach(self) {
         for session in self.sessions.into_values() {
-            if let Err(err) = browser
-                .call(DetachFromTargetParams {
-                    session_id: Some(session),
-                })
-                .await
-            {
-                tracing::warn!(error = %chain(&err), "a frame's session was not detached");
-            }
+            session.detach().await;
         }
     }
 }

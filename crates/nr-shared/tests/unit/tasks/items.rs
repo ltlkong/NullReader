@@ -1,3 +1,4 @@
+use crate::model::Country;
 use uuid::Uuid;
 
 use super::sample::{first_routes, plan, spec};
@@ -111,8 +112,11 @@ fn the_claim_builds_the_job_from_the_task() {
         .unwrap(),
     );
     let job = claimed_job(&spec(30_000), &abroad, 1, &HashMap::new()).unwrap();
-    assert_eq!(job.proxy.as_ref().and_then(|x| x.country()), Some("CA"));
-    assert_eq!(job.country, "US");
+    assert_eq!(
+        job.proxy.as_ref().and_then(crate::model::ProxyRef::country),
+        Some(Country::from_static("CA"))
+    );
+    assert_eq!(job.country, Some(Country::from_static("US")));
     // So are the site actions its plan gives, saying which they are.
     let given = Plan {
         site_actions: Some(crate::model::SiteActions {
@@ -193,11 +197,12 @@ fn won_step(step_id: StepId) -> StepRecord {
 
 fn parse(parser: &str, formats: Vec<crate::model::Format>) -> ParseSpec {
     ParseSpec {
+        sheets: Vec::new(),
         task_id: spec(30_000).id,
         step_id: 1,
         parser: parser.into(),
         content: crate::model::made_up_formats::PAGE,
-        url: "https://a.example/p?after=redirect".into(),
+        url: Some("https://a.example/p?after=redirect".into()),
         storage_key: "d/1".into(),
         charset: Some("utf-8".into()),
         formats,
@@ -223,6 +228,7 @@ fn a_win_sets_one_parse_per_parsers_share_of_its_document() {
         },
     ];
     let document = StoredDocument {
+        sheets: Vec::new(),
         content: PAGE,
         storage_key: "d/1".into(),
         size: 9,
@@ -241,7 +247,6 @@ fn a_win_sets_one_parse_per_parsers_share_of_its_document() {
         },
         "named by the step whose document it reads, untagged"
     );
-    assert_eq!(offers[0].lease_end_ms, 30_000 + due::REPORT_MARGIN_MS);
     assert_eq!(offers[0].spec, parse("parser-a", vec![TEXT_A.format]));
     assert_eq!(offers[1].spec, parse("parser-b", vec![TEXT_B.format]));
     assert!(parse_offers(&spec(30_000), &won_step(1), &document, &[]).is_empty());

@@ -1,10 +1,13 @@
 # Conditions several rules read of the parsed document, each written once here as an XPath
 # expression and read in a rule's `xpath` as the variable $<id> (it is put in its place, so
 # it may be nodes, a number, a yes or no of the node in hand, or a pattern written as a
-# string; it may read others). The parts of a page (its main content, its frame, what it
-# keeps for later) are lists.yaml's, read as list('<id>'). The functions and variables an
-# expression may use are the judge's (nr_scraper::judge's `page`); see rules.yaml for what a seed
-# directory holds.
+# string; it may read others). A pattern written as one string, its flags inline (`(?i)` for
+# any case), is read by a rule's sign too, named `$<id>` in a fact's `matches`, `final_url`'s,
+# `asked_url`'s, `named` or `body`'s (rules.yaml), and by the probe's loader names (probe.yaml):
+# the words a rule's sign and its decision both read, written once (2026-12-08: logic fix).
+# The parts of a page (its main content, its frame, what it keeps for later) are lists.yaml's,
+# read as list('<id>'). The functions and variables an expression may use are the judge's
+# (nr_scraper::judge's `page`); see rules.yaml for what a seed directory holds.
 
 - id: titles
   xpath: >-
@@ -47,9 +50,6 @@
     #consent_blackbar, .truste_box_overlay, #axeptio_overlay, .cky-consent-container, #cmplz-cookiebanner-container,
     #iubenda-cs-banner, .osano-cm-window, #cmpbox, #BorlabsCookieBox, .klaro, .fc-consent-root, .cc-window,
     #tarteaucitronRoot, #cookiescript_injected')
-- id: crash-headings
-  xpath: >-
-    $shown-headings[self::h2][starts-with(squeeze(.), 'Application error: a client-side exception has occurred')]
 # A consent platform's notice is a dialog over a page that shows next to nothing beside it.
 - id: consent-notice-over-nothing
   xpath: >-
@@ -69,7 +69,7 @@
     ($titles | $any-level-headings)[matches(squeeze(.), $no-results-words, 'i')]
 - id: chooser-words
   xpath: >-
-    "\b(?:choose|select|pick)\s+(?:a\s+|an\s+|your\s+)?(?:country|region|location|market|shipping (?:country|destination))\b"
+    "(?i)\b(?:choose|select|pick)\s+(?:a\s+|an\s+|your\s+)?(?:country|region|location|market|shipping (?:country|destination))\b"
 - id: chooser-sayings
   xpath: >-
     $titles[1] | $any-level-headings[not(ancestor::*[$is-page-frame])]
@@ -87,7 +87,7 @@
     | css('select option')[offered-languages(., $final-url) != '']
 - id: language-chooser-words
   xpath: >-
-    "\b(?:choose|select|pick)\s+(?:a\s+|your\s+|the\s+)?(?:preferred\s+)?language\b"
+    "(?i)\b(?:choose|select|pick)\s+(?:a\s+|your\s+|the\s+)?(?:preferred\s+)?language\b"
 # A choice of languages: its choices offer two languages at least and are half of what it
 # offers to press at least, and it says so where a chooser says what it asks, or it holds
 # next to nothing else: at most 300 characters of text outside them, a consent notice, its
@@ -99,39 +99,67 @@
   xpath: >-
     word-count(offered-languages($language-choices, $final-url)) >= 2
     and 2 * count($language-choices) >= count($shown-presses | $language-choices)
-    and ($chooser-sayings[matches(squeeze(.), $language-chooser-words, "i")]
-    or string-length(joined-text(/html/body, css('script') | css('style') | css('noscript') | css('template')
+    and ($chooser-sayings[matches(squeeze(.), $language-chooser-words)]
+    or string-length(joined-text(/html/body, list('no-text-to-read')
     | $consent-notices | $language-choices | css('select') | css('svg'))) <= 300)
+# An address where a visitor chooses a country or market (rules.yaml: country-chooser's sign
+# reads it of the final address).
+- id: chooser-address
+  xpath: >-
+    "(?i)^[a-z][a-z0-9+.-]*://[^/?#]+/(?:[^?#]*/)?(?:(?:select|choose)-?(?:your-?)?(?:country|region|location|market)|country-?(?:selector|select|chooser|picker))(?:[/?#.]|$)"
 # The page says it is where a visitor chooses a country or market: by its address, or by its
 # title, a heading or one of its first five texts; or it is a choice of languages.
 - id: chooser-said
   xpath: >-
-    matches($final-url, '^[a-z][a-z0-9+.-]*://[^/?#]+/(?:[^?#]*/)?(?:(?:select|choose)-?(?:your-?)?(?:country|region|location|market)|country-?(?:selector|select|chooser|picker))(?:[/?#.]|$)', 'i')
-    or $chooser-sayings[matches(squeeze(.), $chooser-words, "i")]
+    matches($final-url, $chooser-address)
+    or $chooser-sayings[matches(squeeze(.), $chooser-words)]
     or $language-chooser
 - id: chooser-is-page
   xpath: >-
     ($shows-little or css('select') or $consent-notices)
     and shown-length(/html/body, $consent-notices | css('svg')) > 0
     and shown-length(/html/body, $consent-notices | css('select') | css('svg')) <= 1000
+# A page that asks the visitor to choose a country, a market or a language first (rules.yaml:
+# country-chooser): it shows little but the choice and says so, and heads no crash, no limit
+# on traffic and no failure, as it shows them.
+- id: chooser-page
+  xpath: >-
+    $chooser-is-page and not($crash-headings) and not($rate-limit-headings) and not($failure-headings)
+    and $chooser-said
 - id: components
   xpath: >-
-    css('[props], [data-props], [data-react-props]')[(@props | @data-props | @data-react-props)[starts-with(squeeze(.), '{')]]
+    list('prop-components')[(@props | @data-props | @data-react-props)[starts-with(squeeze(.), '{')]]
 - id: empty-components
   xpath: >-
     $components[not(matches(., '\S'))][not(drawn(.))]
+# A script's call that writes the page's markup: content-in-script's sign finds it in the
+# document's bytes, its decision in the scripts it reads (2026-12-08: logic fix).
+- id: html-writing-calls
+  xpath: >-
+    "\.(?:innerHTML|outerHTML|insertAdjacentHTML|append|appendChild|prepend|before|after|replaceWith|html|text)\s*\(|\.innerHTML\s*=|document\.write"
 - id: html-writing-scripts
   xpath: >-
-    css('script')[not(@src)][not(@type) or @type = '' or @type = 'module' or contains(@type, 'javascript')][matches(., "\.(?:innerHTML|outerHTML|insertAdjacentHTML|append|appendChild|prepend|before|after|replaceWith|html|text)\s*\(|\.innerHTML\s*=|document\.write")]
+    css('script')[not(@src)][not(@type) or @type = '' or @type = 'module' or contains(@type, 'javascript')][matches(., $html-writing-calls)]
 - id: script-words-needed
   xpath: >-
     8 * word-count(shown-text(/html/body)) + number(word-count(shown-text(/html/body)) = 0)
+# The names of a page's loaders: a loader by its name to the in-page probe and to `loaders()`
+# (probe.yaml: loaders.named), and to a rule's `named` sign (rules.yaml: main-loading,
+# list-loading, list-placeholders and the rest), Tailwind's animate-pulse among them (2026-12-08:
+# logic fix). In any case, and JavaScript's pattern as well as the judge's.
+- id: loader-names
+  xpath: >-
+    "(?i)skeleton|spinner|shimmer|loader|loading|animate-pulse"
+# A loader named a skeleton or a shimmer: the place of a part still to be drawn.
+- id: skeleton-names
+  xpath: >-
+    "(?i)skeleton|shimmer"
 - id: empty-loaders
   xpath: >-
     loaders()[not(self::i or self::svg)][not(matches(., '\S'))]
 - id: skeleton-loaders
   xpath: >-
-    loaders()[matches(concat(local-name(), ' ', @class, ' ', @id), 'skeleton|shimmer', 'i')]
+    loaders()[matches(concat(local-name(), ' ', @class, ' ', @id), $skeleton-names)]
 - id: placeholder-blocks
   xpath: >-
     loaders() | css('[class*=animate-pulse]')
@@ -145,18 +173,172 @@
   xpath: >-
     partly-loading-items(list('main-content'), loaders(),
     $skeleton-loaders[not(self::i or self::svg)][not(matches(., '\S'))]) >= 5
+# The elements of the main content named as placeholders by their tag, class or id (rules.yaml:
+# list-placeholder-copies).
+- id: placeholder-names
+  xpath: >-
+    "(?i)placeholder|skeleton|shimmer|loading"
+- id: placeholders-named
+  xpath: >-
+    list('main-content')//*[matches(concat(local-name(), ' ', @class, ' ', @id), $placeholder-names)]
 # The words a page keeps for later (lists.yaml: parked-content): in its templates that hold
-# elements (not one in another or in the head), and in the hidden children of its body.
+# elements (not one in another or in the head), and in the hidden children of its body; not the
+# words of their links: a navigation kept hidden until it is opened is no content kept for later
+# (nasa.gov's menu, a hidden child of its body: 907 words, 13 of them outside links).
 - id: parked-words
   xpath: >-
     word-count(joined-text(list('parked-content')[self::template[not(ancestor::template)][not(ancestor::head)][*]
-    or parent::body and @hidden], css('script') | css('style') | css('noscript') | css('template')[@shadowrootmode or @shadowroot]))
+    or parent::body and @hidden], list('no-text-to-read')[not(self::template) or @shadowrootmode or @shadowroot]
+    | css('a')))
 # Those in the hidden children of its body.
 - id: parked-hidden-words
   xpath: >-
-    word-count(joined-text(list('parked-content')[parent::body][@hidden], css('script') | css('style') | css('noscript')
-    | css('template')))
+    word-count(joined-text(list('parked-content')[parent::body][@hidden], list('no-text-to-read') | css('a')))
 - id: data-words-not-shown
   xpath: >-
-    distinct-word-count(words-not-in(json-prose(css('script')[not(@src)][contains(@type, 'json') and not(contains(@type, 'ld+json'))]),
+    distinct-word-count(words-not-in(json-prose(list('data-scripts')),
     shown-text(/html/body)))
+
+# --- What a page says, read by what it shows (2026-12-07). The streamed facts read the
+# markup alone, which holds words a style sheet hides (an app's "update your browser" and
+# network-error messages, kept for when they are needed). A rule that refuses a page by what
+# it says (rules.yaml) takes those facts as its sign and decides by what follows: the texts
+# and headings a fact reads, as the parsed page shows them (a browser's drawing; with none, the
+# markup but what it hides), and the words the rule's sign reads: a pattern of its own here,
+# which the sign names as `$<id>` and the decision reads by the same name (2026-12-08: logic
+# fix; the two were written apart, in two syntaxes, and nothing checked they agreed).
+
+# The texts the page shows in its body, as `texts` reads them, each with a character to read.
+- id: said-texts
+  xpath: >-
+    shown-texts(/html/body)[matches(., '\S')]
+# The title and the shown h1s, as `top_headings` reads them.
+- id: top-headings
+  xpath: >-
+    $titles[1] | $shown-headings[self::h1]
+# Where an error page puts its heading, as `error_headings` reads it: the top headings, the
+# first shown h1 to h3, a shown h2 in an element whose class or id names an error (as
+# lists.yaml's error-names says).
+- id: error-headings
+  xpath: >-
+    $top-headings | $shown-headings[1]
+    | $shown-headings[self::h2][ancestor::*[matches(concat(@class, ' ', @id), 'error', 'i')]]
+# Next.js's screen when the app crashed in the browser, its words (rules.yaml: app-crashed).
+- id: crash-words
+  xpath: >-
+    "^Application error: a client-side exception has occurred"
+# Its headings.
+- id: crash-headings
+  xpath: >-
+    $shown-headings[self::h2][matches(squeeze(.), $crash-words)]
+# A check's own title or heading (rules.yaml: challenge-heading).
+- id: check-words
+  xpath: >-
+    "(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&'’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&'’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:(?:please\s+)?(?:robot check|robot or human|are you (?:a )?(?:human|robot)|just a moment|verify (?:that )?you(?: are|(?:'|’)re) (?:a )?human|human verification|captcha|security check|access to this page has been denied|pardon our interruption|attention required|安全验证|人机验证|请完成验证|验证码|вы не робот|проверка безопасности|подтвердите, что вы (?:не робот|человек))(?:\s+[\p{L}\p{N}]+)?[\s\p{P}]*(?:[|–—-].{0,40})?$)"
+- id: verifying-words
+  xpath: >-
+    "(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&'’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&'’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?verifying (?:your |the )?(?:request|device|browser|connection)(?:\s+[\p{L}\p{N}]+)?[\s\p{P}]*(?:[|–—-].{0,40})?$"
+# A check's text that the visitor may go on in a few seconds (rules.yaml: challenge-text).
+- id: continue-in-seconds
+  xpath: >-
+    "(?i)^\s*you(?:'|’)ll be able to continue in a few seconds\b"
+# What a site's own captcha asks a person, in English, Chinese and Russian (rules.yaml:
+# captcha-asked).
+- id: captcha-asks
+  xpath: >-
+    "(?i)slide to (?:verify|complete|unlock)|drag the slider|slide the (?:puzzle|slider)|拖动滑块|向右滑动|滑动验证|сдвиньте ползун|передвиньте ползун|rotate the (?:image|picture|object)|turn the (?:image|picture)|旋转(?:图片|至正确)|поверните (?:изображение|картинку)|(?:click|tap) (?:on )?(?:all|each|the following|in order)|select all (?:images|squares)|请依次点击|点击下图|нажмите (?:на|по) (?:все|изображени)|(?:solve|answer|what is|calculate)\s+\d+\s*[+\-x×*÷/]\s*\d+|请计算|решите пример|сколько будет \d"
+# The words that say the site is turning traffic away (rules.yaml: rate-limit-heading).
+- id: rate-limit-words
+  xpath: >-
+    "(?i)unusual traffic|too many requests|experiencing (?:unusually )?(?:high|heavy) (?:demand|traffic|volume)|no connections (?:are )?available|all (?:available )?connections\b.{0,60}\bin use"
+# The top headings that say so.
+- id: rate-limit-headings
+  xpath: >-
+    $top-headings[matches(squeeze(.), $rate-limit-words)]
+# A text that begins by saying the site is turning traffic away (rules.yaml: rate-limit-text).
+- id: rate-limit-said
+  xpath: >-
+    "(?i)^\s*(?:sorry[,!.]?\s+)?(?:we(?: are|(?:'|’)re)\s+(?:currently\s+)?)?(?:unusual traffic|too many requests|experiencing (?:unusually )?(?:high|heavy) (?:demand|traffic|volume))"
+# A reply that says "Forbidden" first (rules.yaml: forbidden-title, forbidden-first-line).
+- id: forbidden-words
+  xpath: >-
+    "(?i)^forbidden\b"
+# A heading that turns the visitor away (rules.yaml: access-denied-heading).
+- id: access-denied-words
+  xpath: >-
+    "(?i)\b(?:access (?:denied|restricted|blocked|refused)\b|(?:sorry[,!.]?\s+)?you(?: have|(?:'|’)ve) been blocked\b|(?:your )?connection has been suspended\b)"
+# A text that begins by turning the visitor away (rules.yaml: access-denied-text).
+- id: access-denied-said
+  xpath: >-
+    "(?i)^\s*(?:access (?:denied|restricted|blocked|refused)\b|(?:sorry[,!.]?\s+)?you(?: have|(?:'|’)ve) been blocked\b|(?:your )?connection has been suspended\b)"
+# A text that says a robot's visit is not allowed (rules.yaml: automated-access-denied).
+- id: automated-access-words
+  xpath: >-
+    "(?i)\bunauthori[sz]ed (?:(?:ai|automated|automatic) )?(?:agents?|bots?|robots?|crawlers?|scrapers?|scraping|crawling|automated access)\b|\b(?:ai agents?|bots?|robots?|crawlers?|scrapers?|automated (?:access|traffic|requests?|means|tools?|programs?|software))\b[^.]{0,60}?\b(?:(?:is|are) (?:not (?:allowed|permitted|authori[sz]ed)|prohibited|forbidden)|violates?\b|violating\b)"
+# A sign-in page's text that names bots as why it asks (rules.yaml: sign-in-against-bots).
+- id: against-bots-words
+  xpath: >-
+    "(?i)\b(?:bots|bot traffic|scrapers|crawlers|automated (?:traffic|requests|access))\b"
+# A title or heading that says the site does not serve the visitor's region (rules.yaml:
+# region-refused).
+- id: not-in-region
+  xpath: >-
+    "(?i)\b(?:not available|unavailable) in your (?:region|country|location|area)\b"
+# What says the page will not serve this browser (rules.yaml: unsupported-browser).
+- id: unsupported-browser-words
+  xpath: >-
+    "(?i)\b(?:(?:upgrade|update) your (?:web )?browser|unsupported browser|browser (?:is )?(?:not supported|unsupported|out of date|outdated)|your browser is (?:too old|no longer supported)|(?:this|your) browser (?:is no longer|isn(?:'|’)t|is not) supported|browser not supported|(?:can|may) only be accessed (?:through|with|using|from|on) (?:a )?supported (?:web )?browsers?|please use a supported (?:web )?browser)\b"
+# A notice that the site is down for maintenance (rules.yaml: maintenance-text).
+- id: maintenance-notice
+  xpath: >-
+    "(?i)^(?:.{1,40}?[|:–—-]\s*)?(?:(?:sorry|oops)[,!.]*\s+)?(?:(?:(?:the|our|this)\s+)?(?:site|website|store|shop|system)\s+(?:is\s+)?(?:currently\s+)?(?:under|down for|undergoing)\s+(?:scheduled\s+)?maintenance\b|(?:we(?:'|’)re|we are)\s+(?:currently\s+)?(?:down for|undergoing|performing)\s+(?:scheduled\s+)?maintenance\b|(?:(?:scheduled|planned|system|site)\s+)?maintenance\s+(?:is\s+)?(?:in progress|under\s?way)[\s\p{P}]*$)"
+# The headings of an error page that say the page was not found, which is the site's reply
+# and read before an error (rules.yaml: server-error-heading).
+- id: not-found-headings
+  xpath: >-
+    $error-headings[matches(squeeze(.), "^(?:[\p{L}\p{N}][\p{L}\p{N}.&'’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&'’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:(?:http\s*)?(?:error|status)\s*(?:code\s*)?:?\s*404(?:[^\p{L}\p{N}]|$)|404[\s\p{P}]*(?:(?:page )?not found|error\b|page\b|页面|找不到|错误|(?:seite )?nicht gefunden|(?:page )?introuvable)|(?:page|product|item) not found|not found\b|(?:this|the) page (?:doesn(?:'|’)t|does not|could not|cannot) (?:exist|be found)|we can(?:'|’)?t find (?:that|the|this) page)", "i")
+    or matches(squeeze(.), "^(?:.{1,40}?[|:–—-]\s*)?404[\s\p{P}]*(?:[|–—-].{0,40})?$", "i")]
+# A heading that says the server failed, a gateway gave up or the site will be back.
+- id: server-error-words
+  xpath: >-
+    "(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&'’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&'’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:(?:http\s*)?(?:error|status)\s*(?:code\s*)?:?\s*5\d\d(?:[^\p{L}\p{N}]|$)|5\d\d[\s\p{P}]*(?:internal server error|server error|bad gateway|gateway time-?out|service (?:temporarily )?unavailable|error\b|错误|服务器|内部|fehler|erreur)|internal server error|bad gateway|gateway time-?out|service (?:temporarily )?unavailable|temporarily unavailable|(?:we(?:'|’)ll be|be) right back|we(?:'|’)ll be back soon|backend fetch failed|error: the request could not be satisfied)"
+# A heading of a 5xx code alone, the site's name beside it.
+- id: server-error-code
+  xpath: >-
+    "(?i)^(?:.{1,40}?[|:–—-]\s*)?5\d\d[\s\p{P}]*(?:[|–—-].{0,40})?$"
+# A heading that says the app failed in the browser.
+- id: app-error-words
+  xpath: >-
+    "(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&'’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&'’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:(?:(?:unexpected )?application error|unhandled (?:runtime )?error)(?:[\s\p{P}]*(?:[|–—-].{0,40})?$|\s*:)|a client-side exception has occurred|(?:the )?app(?:lication)? (?:has )?crashed\b|chunkloaderror\b)"
+# The headings that say the server failed, or the site is down for maintenance.
+- id: server-error-headings
+  xpath: >-
+    $error-headings[matches(squeeze(.), $server-error-words) or matches(squeeze(.), $maintenance-notice)
+    or matches(squeeze(.), $server-error-code) or matches(squeeze(.), $app-error-words)]
+# What says an error came, in any of nine languages (rules.yaml: error-page-heading).
+- id: error-page-words
+  xpath: >-
+    "(?i)^(?:[\p{L}\p{N}][\p{L}\p{N}.&'’-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.&'’-]*){0,2}(?:\s*[|:–—-]\s*|\s+))?(?:error(?:\s+page)?[\s\p{P}]*(?:[|–—-].{0,40})?$|something went wrong|oops\b|we(?:'|’)re sorry\b|sorry[,!.]?\s+something|ein fehler ist aufgetreten|une erreur (?:est survenue|s(?:'|’)est produite)|se ha producido un error|ha ocurrido un error|si è verificato un errore|ocorreu um erro|aplica(?:ção|cao) inexistente|(?:a )?página (?:não existe|inexistente)|er is (?:een fout opgetreden|iets misgegaan)|エラーが発生しました|出错了|發生錯誤|发生错误|(?:(?:es )?tut uns leid|(?:nous sommes )?désolée?s?|lo sentimos|(?:siamo )?spiacenti|desculpe|lamentamos|申し訳(?:ございません|ありません)|抱歉)[\s\p{P}]*(?:[|–—-].{0,40})?$)"
+# The headings that say so.
+- id: error-page-headings
+  xpath: >-
+    $error-headings[matches(squeeze(.), $error-page-words)]
+# A failure an error page heads: not found, the server's, an error.
+- id: failure-headings
+  xpath: >-
+    $not-found-headings | $server-error-headings | $error-page-headings
+# What says the content cannot be shown now (rules.yaml: content-failed).
+- id: content-failed-words
+  xpath: >-
+    "(?i)^(?:(?:sorry|oops)[,!.]*\s+)?(?:(?:we(?:'|’)re|we are|we were|we)\s+)?(?:(?:currently|temporarily|now)\s+)?(?:unable to|not able to|can(?:not|(?:'|’)t)|could(?: not|n(?:'|’)t))\s+(?:display|show|load|retrieve|fetch|get)\b.{0,60}?\b(?:at (?:the|this) (?:moment|time)|right now)\b|^(?:(?:sorry|oops)[,!.]*\s+)?something went wrong (?:while |when )?(?:loading|retrieving|fetching|getting)\b"
+# The headings of any level that say so.
+- id: content-failed-headings
+  xpath: >-
+    $any-level-headings[matches(squeeze(.), $content-failed-words)]
+# A control's words to try again, alone between tags: load-failed's sign finds them so in the
+# document's bytes, its decision as a button's whole text (no tag in it, so the start and the
+# end stand for them). The bytes are read in ASCII's cases alone, so a Russian word's first
+# letter is written in both (2026-12-08: logic fix).
+- id: retry-words
+  xpath: >-
+    "(?:^|>)\s*(?:(?i:retry|try again)|(?:П|п)овторить|(?:П|п)опробовать (?:ещё|еще) раз)\s*(?:<|$)"

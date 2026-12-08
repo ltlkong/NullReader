@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use nr_shared::bus::{BusError, Hear, Heard};
+use nr_shared::stores::{BusError, Hear, Heard};
 use nr_shared::templates::{OriginTemplates, StoredTemplate, TemplateChange, TemplateStore};
 
 /// The origins' templates in memory, with the store's followers.

@@ -1,11 +1,11 @@
 //! Whether an HTML table holds data or lays out the page.
 
-use html_markdown::ParsedPage;
+use doc_markdown::ParsedPage;
 use scraper::ElementRef;
 
 use super::{TableModel, role_of};
 use crate::dom::elements::is_html_named;
-use crate::dom::shown::shown_children;
+use crate::dom::shown::{shown_below, shown_children};
 
 /// The roles by which an author says a table lays the page out.
 const PRESENTATION_ROLES: &[&str] = &["presentation", "none"];
@@ -36,16 +36,9 @@ pub fn has_header(table: &TableModel<'_>) -> bool {
         })
 }
 
-/// Whether an element of `page` holds a table anywhere under it.
-fn holds_table(page: &ParsedPage, element: ElementRef<'_>) -> bool {
-    let mut left: Vec<ElementRef<'_>> = shown_children(page, element).collect();
-    while let Some(at) = left.pop() {
-        if is_html_named(at, "table") {
-            return true;
-        }
-        left.extend(shown_children(page, at));
-    }
-    false
+/// Whether an element of `page` holds a table anywhere under it, of what it shows.
+pub fn holds_table(page: &ParsedPage, element: ElementRef<'_>) -> bool {
+    shown_below(page, element).any(|below| is_html_named(below, "table"))
 }
 
 #[cfg(test)]

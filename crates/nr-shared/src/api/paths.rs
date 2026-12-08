@@ -3,6 +3,12 @@
 
 use std::fmt::Display;
 
+/// A service's address as configured, written with no slash at its end, so that a path is added to
+/// it as it is.
+pub fn base(address: &str) -> &str {
+    address.trim_end_matches('/')
+}
+
 /// `POST`: a scrape task made.
 pub const SCRAPE: &str = "/v1/scrape";
 /// `POST`: a crawl task made.
@@ -11,6 +17,10 @@ pub const CRAWL: &str = "/v1/crawl";
 pub const MAP: &str = "/v1/map";
 /// `POST`: a search task made.
 pub const SEARCH: &str = "/v1/search";
+/// `POST`: a batch scrape task made.
+pub const BATCH_SCRAPE: &str = "/v1/batch/scrape";
+/// `POST`: a parse task made of an uploaded file.
+pub const PARSE: &str = "/v1/parse";
 /// `GET`: what the deployment can do.
 pub const CAPABILITIES: &str = "/v1/capabilities";
 /// `GET`: the tasks, a page at a time.
@@ -50,6 +60,20 @@ pub fn task_detail(id: impl Display) -> String {
 /// [`BLOB`] of `key`.
 pub fn blob(key: &str) -> String {
     BLOB.replace("{*key}", key)
+}
+
+/// A storage key's shape, the gateway's and its clients' one rule: put into [`BLOB`], it names that
+/// route and no other (no `..`, no empty part, no `?` or `#`), and is at most 256 bytes long.
+pub fn is_blob_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 256
+        && !key.contains("..")
+        && !key.contains("//")
+        && !key.starts_with('/')
+        && !key.ends_with('/')
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
 }
 
 /// [`PROXY`] of seed `id`.

@@ -2,10 +2,10 @@
 
 mod branding;
 mod feeds;
-mod helpers;
 mod links;
 mod markdown;
 mod media;
+mod page;
 mod records;
 mod selected;
 mod sitemap;
@@ -14,7 +14,7 @@ mod tables;
 use std::fmt;
 use std::sync::Arc;
 
-use nr_shared::model::{ContentKind, Format};
+use nr_shared::model::Format;
 use nr_shared::producer::Declaration;
 
 use crate::{Document, DocumentPage, Outputs, ParseError, Parser};
@@ -57,11 +57,19 @@ impl Parsers {
 
     /// The parsers `parsers`, registered as `name`.
     pub(crate) fn of(name: &'static str, parsers: Vec<Arc<dyn Parser>>) -> Self {
+        // A format a parser that reads how the page looks makes is declared as made so.
         let declaration = Declaration::parser(parsers.iter().flat_map(|parser| {
-            parser
-                .accepts()
-                .iter()
-                .map(|kind| (kind.clone(), parser.outputs().to_vec()))
+            let looks = parser.reads_looks();
+            parser.makes().iter().flat_map(move |made| {
+                let format = if looks {
+                    made.format.clone().reading_looks()
+                } else {
+                    made.format.clone()
+                };
+                made.of
+                    .iter()
+                    .map(move |kind| (kind.clone(), vec![format.clone()]))
+            })
         }));
         Self {
             name,
@@ -80,30 +88,31 @@ impl Parsers {
         &self.declaration
     }
 
-    /// Convert `doc`, a file of the kind `kind`.
-    pub(crate) async fn convert(
-        &self,
-        kind: &ContentKind,
-        doc: Document,
-        out: Outputs,
-    ) -> Result<(), ParseError> {
+    /// Convert `doc`, each format it asks made by the parser that makes it of its kind. The one
+    /// place a file is told a page or not: a page's kind is read as a page, once for every parser
+    /// that reads it; any other file goes to its parsers as its bytes alone.
+    pub(crate) async fn convert(&self, doc: Document, out: Outputs) -> Result<(), ParseError> {
         let running: Vec<(&Arc<dyn Parser>, Vec<Format>)> = self
             .parsers
             .iter()
-            .filter(|parser| parser.accepts().contains(kind))
             .filter_map(|parser| {
                 let formats: Vec<Format> = doc
                     .formats
                     .iter()
-                    .filter(|format| parser.outputs().iter().any(|spec| &spec.format == *format))
+                    .filter(|format| {
+                        parser.makes().iter().any(|made| {
+                            &made.format.format == *format && made.of.contains(&doc.kind)
+                        })
+                    })
                     .cloned()
                     .collect();
                 (!formats.is_empty()).then_some((parser, formats))
             })
             .collect();
-        // One page for every parser that reads it.
         let looks = running.iter().any(|(parser, _)| parser.reads_looks());
-        let page = DocumentPage::new(&doc, looks);
+        let page = page::PAGE
+            .contains(&doc.kind)
+            .then(|| DocumentPage::new(&doc, looks));
         let runs: Vec<_> = running
             .into_iter()
             .map(|(parser, formats)| {

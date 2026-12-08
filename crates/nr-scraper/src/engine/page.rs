@@ -1,11 +1,13 @@
+use super::Sheet;
 use crate::content::Content;
+use crate::interfaces::ScrapeError;
 use crate::interfaces::bundle::SessionCapture;
 use crate::interfaces::tool::BodyStream;
-use crate::judge::Judged;
-use bytes::Bytes;
+use crate::judge::{Held, Judged};
+use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use http::HeaderMap;
-use nr_shared::model::{Failure, Format};
+use nr_shared::model::Format;
 use tokio::time::Instant;
 
 /// A file the engine produced besides the step's file, one of its declared outputs.
@@ -38,11 +40,18 @@ pub struct FetchedPage {
     pub judged: Option<Judged>,
     /// The files the step asked for besides the document (`FetchContext::files`).
     pub files: Vec<OutputFile>,
-    /// The session captured from the step, when it asked for one, or why it could not be.
-    pub session: Option<Result<SessionCapture, Failure>>,
+    /// The session captured from the step, when it asked for one, or why it could not be (the
+    /// runtime makes the step's failure of it, as of any [`ScrapeError`]).
+    pub session: Option<Result<SessionCapture, ScrapeError>>,
     /// Told whether the step succeeded once the runtime is done with it (document parsed, outputs
     /// stored).
     pub release: Option<Release>,
+    /// Its tool did not show it (a browser's download): no page, whatever kind it is
+    /// (`not_a_page`).
+    pub unshown: bool,
+    /// The style sheets the page links to, read for the parses that read how it looks
+    /// (`ScrapeJob::sheets`), in the page's order; none when the step reads none.
+    pub sheets: Vec<Sheet>,
 }
 
 impl std::fmt::Debug for FetchedPage {
@@ -58,6 +67,8 @@ impl std::fmt::Debug for FetchedPage {
             .field("files", &self.files)
             .field("session", &self.session)
             .field("release", &self.release)
+            .field("unshown", &self.unshown)
+            .field("sheets", &self.sheets.len())
             .finish_non_exhaustive()
     }
 }
@@ -115,6 +126,8 @@ impl FetchedPage {
             files: Vec::new(),
             session: None,
             release: None,
+            unshown: false,
+            sheets: Vec::new(),
         }
     }
 
@@ -139,23 +152,35 @@ impl FetchedPage {
         page.charset = Some("utf-8".into());
         page
     }
+}
 
-    /// The whole document, taken from the page: what its engine held while judging it, then the
-    /// rest.
-    pub fn take_document(&mut self) -> BodyStream {
-        let rest = std::mem::replace(&mut self.body, futures::stream::empty().boxed());
-        match self.judged.take() {
-            Some(Judged { held, .. }) => {
-                let start = futures::stream::iter(held.chunks.into_iter().map(Ok));
-                if held.ended {
-                    start.boxed()
-                } else {
-                    start.chain(rest).boxed()
-                }
-            }
-            None => rest,
+/// The whole document: what the judge held of it (`held`), then the rest of it (`rest`) unless the
+/// held part ended it, as one buffer. The one way a document is made whole: the runtime's, before
+/// it is handed to its consumers, and the light engine's, before it is rendered.
+///
+/// # Errors
+/// The body's own failure while the rest is read.
+pub async fn whole(held: Held, mut rest: BodyStream) -> Result<Bytes, ScrapeError> {
+    let mut chunks = held.chunks;
+    if !held.ended {
+        while let Some(chunk) = rest.next().await {
+            chunks.push(chunk?);
         }
     }
+    Ok(join(chunks))
+}
+
+/// Chunks as one buffer: the chunk itself when there is one, else one copy into a buffer of the
+/// exact size, each chunk let go once copied.
+pub(crate) fn join(mut chunks: Vec<Bytes>) -> Bytes {
+    if chunks.len() <= 1 {
+        return chunks.pop().unwrap_or_default();
+    }
+    let mut whole = BytesMut::with_capacity(chunks.iter().map(Bytes::len).sum());
+    for chunk in chunks {
+        whole.extend_from_slice(&chunk);
+    }
+    whole.freeze()
 }
 
 #[cfg(test)]

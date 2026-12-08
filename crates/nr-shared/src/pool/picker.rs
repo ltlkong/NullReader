@@ -7,9 +7,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::{Claimed, Handled, Picked, PoolStore, Work};
-use crate::bus::{self, BusError, Heard};
 use crate::error::chain;
 use crate::machine::Capacity;
+use crate::stores::{self, BusError, Heard};
 use crate::time::Clock;
 
 /// How a picker claims: up to `max` (the second argument) open items, those tagged with the first
@@ -53,7 +53,7 @@ pub async fn pick<T, P, F, Fut>(
     let mut moved = capacity.changes();
     let running = TaskTracker::new();
     let freed = Arc::new(tokio::sync::Notify::new());
-    let (hear, mut announced) = bus::changes();
+    let (hear, mut announced) = stores::changes();
     pool.follow(&cfg.pool, shutdown.clone(), hear);
     let clock = cfg.clock;
 

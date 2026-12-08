@@ -9,6 +9,7 @@ use crate::app::AppState;
 #[utoipa::path(
     post,
     path = paths::MAP,
+    operation_id = "map",
     tag = "Map",
     summary = "List a site's addresses",
     description = "Creates a map: it lists the addresses of the site of `url`, from its start page's links \
@@ -31,7 +32,7 @@ use crate::app::AppState;
             body = TaskView,
             headers(("Location" = String, description = "`/v1/tasks/{task_id}`"))
         ),
-        (status = 400, description = "The request is not valid: `invalid_url`, `forbidden_host`, `refused_url`, `invalid_limit` (`limit` outside 1 to 100,000), `invalid_search` (`search` not of 1 to 200 characters once trimmed), `invalid_under` (`under` is not `url` itself or a level above it on its host; the message lists the levels), `invalid_country`, or `invalid_body` (the body is not valid JSON, or does not fit the schema: a field missing, of the wrong type, or one the schema does not have).", body = ErrorBody),
+        (status = 400, description = "The request is not valid: `invalid_url`, `forbidden_host`, `refused_url`, `invalid_limit` (`limit` outside 1 to 100,000), `invalid_search` (`search` not of 1 to 200 characters once trimmed), `invalid_under` (`under` is not `url` itself or a level above it on its host; the message lists the levels), `invalid_timeout` (`timeout_ms` outside 1 to 3,600,000), `invalid_country`, or `invalid_body` (the body is not valid JSON, or does not fit the schema: a field missing, of the wrong type, or one the schema does not have).", body = ErrorBody),
         (status = 413, description = "The request body is too large (`body_too_large`).", body = ErrorBody),
         (status = 415, description = "The body is not `application/json` (`unsupported_media_type`).", body = ErrorBody),
         (status = 422, description = "With `sync: true`, the map found no address, its failure blamed on the `request` (task shape with `status: failed`).", body = TaskView),

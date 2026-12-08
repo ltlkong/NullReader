@@ -14,6 +14,19 @@ pub fn site(host: &str) -> &str {
     psl::domain_str(host).unwrap_or(host)
 }
 
+/// A host's site without its public suffix (`media-amazon` of `m.media-amazon.com`); the whole
+/// host when it has no registrable domain, an address too.
+pub fn site_name(host: &str) -> &str {
+    let site = site(host);
+    if site == host && psl::domain_str(host).is_none() {
+        return site;
+    }
+    psl::suffix_str(site)
+        .and_then(|suffix| site.strip_suffix(suffix))
+        .and_then(|name| name.strip_suffix('.'))
+        .unwrap_or(site)
+}
+
 /// Whether `host` is itself a public suffix (`co.uk`), with no registrable domain; an address is
 /// none.
 pub fn is_public_suffix(host: &str) -> bool {

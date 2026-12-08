@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use html_markdown::{Element, ParsedPage};
+use doc_markdown::{Element, ParsedPage};
 use scraper::ElementRef;
 
 use crate::dom::Dom;

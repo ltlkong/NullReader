@@ -1,7 +1,7 @@
 //! How a page is read: a byte order mark, then the charset its reply named,
 //! then its `<meta>`, then UTF-8.
 
-use crate::{charset_named, decode, sniff};
+use crate::{charset_named, decode, decode_text, sniff};
 
 #[test]
 fn a_byte_order_mark_wins_over_the_charset_given() {
@@ -101,4 +101,23 @@ fn the_charset_a_content_type_names() {
     assert_eq!(charset_named("text/html"), None);
     assert_eq!(charset_named("text/html; charset="), None);
     assert_eq!(charset_named("charset=utf-8"), None);
+}
+
+#[test]
+fn a_text_file_is_read_by_its_charset_never_by_a_meta_it_holds() {
+    // A UTF-8 Markdown file whose code sample names another charset.
+    let markdown = "```html\n<meta charset=\"iso-8859-1\">\n```\n\nCafé\n";
+    assert_eq!(decode_text(markdown.as_bytes(), None), markdown);
+    let json = "{\"snippet\": \"<meta charset='windows-1252'>\", \"name\": \"Café\"}";
+    assert_eq!(decode_text(json.as_bytes(), None), json);
+}
+
+#[test]
+fn a_text_file_is_read_by_its_byte_order_mark_then_its_charset_then_as_utf_8() {
+    assert_eq!(
+        decode_text(b"\xEF\xBB\xBFcaf\xC3\xA9", Some("windows-1252")),
+        "café"
+    );
+    assert_eq!(decode_text(b"\xCF\xF0\xE8", Some("windows-1251")), "При");
+    assert_eq!(decode_text(b"caf\xE9", None), "caf\u{FFFD}");
 }

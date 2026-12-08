@@ -19,7 +19,7 @@ pub const MOST_GROWTH: f64 = 1.0;
 pub const MOST_FALL: f64 = 0.1;
 
 /// Work this late strains the process: an event loop 100 ms late makes everything wait that long.
-/// A saturated container CPU counts as this late.
+/// A saturated CPU counts as this late.
 const LIMIT: Duration = Duration::from_millis(100);
 
 /// The weight a new second's lateness has in the smoothed one (about three seconds of memory).
@@ -29,8 +29,8 @@ const SMOOTHING: f64 = 0.3;
 /// next page could push it into swap or an out-of-memory kill.
 const MEMORY_RESERVE: f64 = 0.1;
 
-/// A container using more than this share of the CPU it may use has its processes wait for it, so
-/// their scripts run late.
+/// More than this share of the CPU the process's work runs on used, its processes and the tools it
+/// drives wait for it, so their scripts run late.
 const CPU_LIMIT: f64 = 0.9;
 
 /// What a second showed of the process.
@@ -40,7 +40,8 @@ pub struct Sample {
     pub late: Duration,
     /// The share of its memory free to it (0 to 1), when it was read.
     pub memory_free: Option<f64>,
-    /// The share of its container's CPU its container used, when it was read.
+    /// The share of the CPU its work runs on that was used (the busier of its container and the
+    /// machine), when it was read.
     pub cpu: Option<f64>,
 }
 

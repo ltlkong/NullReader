@@ -1,14 +1,12 @@
 //! A task's detail ([`nr_shared::api::TaskDetail`]) built from a [`TaskRecord`].
 
 use nr_shared::api::{
-    ExitView, FailureView, GivenUpStepView, Outcome, PageView, ParserCallView, PendingState,
-    PendingStepView, PlanView, PlannedStepView, ProducedArtifact, ProducerKind, ProducerView,
-    RequestView, StepExitView, StepView, TaskDetail, TimingsView, VerdictView,
+    ExitView, FailureView, GivenUpStepView, Outcome, ParserCallView, PendingState, PendingStepView,
+    PlanView, PlannedStepView, ProducedArtifact, ProducerKind, ProducerView, RequestView,
+    StepExitView, StepView, TaskDetail, TaskView, TimingsView, VerdictView,
 };
 use nr_shared::mask::mask_text;
-use nr_shared::model::{
-    ParseRecord, Plan, ProxyRef, Step, StepRecord, TaskResult, Timings, Verdict,
-};
+use nr_shared::model::{ParseRecord, Plan, ProxyRef, Step, StepRecord, Timings, Verdict};
 use nr_shared::pool::ItemState;
 
 use crate::services::tasks::TaskRecord;
@@ -59,36 +57,30 @@ pub(crate) fn detail(record: TaskRecord) -> TaskDetail {
             })
         })
         .collect();
-    let total_ms = result.as_ref().map(TaskResult::total_ms);
-    let (artifacts, pages, not_made, error, ended) = match result {
-        Some(TaskResult::Success {
-            artifacts,
-            pages,
-            not_made,
-            ..
-        }) => {
-            let artifacts = artifacts
-                .into_iter()
-                .map(|a| ProducedArtifact {
-                    producer: producer(&a.storage_key, &attempts, &parses),
-                    format: a.format,
-                    storage_key: a.storage_key,
-                    size: a.size,
-                    content_type: a.content_type,
-                })
-                .collect();
-            let pages = pages.into_iter().map(PageView::from).collect();
-            (artifacts, pages, not_made, None, None)
-        }
-        Some(TaskResult::Failed { cause, ended, .. }) => (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Some(FailureView::from(cause)),
-            Some(ended),
-        ),
-        None => (Vec::new(), Vec::new(), Vec::new(), None, None),
-    };
+    // The finished part is the task's view's ([`TaskView::finished`]), each artifact with its
+    // producer.
+    let TaskView {
+        scraper,
+        total_ms,
+        artifacts,
+        pages,
+        not_made,
+        served_from,
+        error,
+        ended,
+        results,
+        ..
+    } = result.map_or_else(|| TaskView::pending(spec.id, status), TaskView::finished);
+    let artifacts = artifacts
+        .into_iter()
+        .map(|a| ProducedArtifact {
+            producer: producer(&a.storage_key, &attempts, &parses),
+            format: a.format,
+            storage_key: a.storage_key,
+            size: a.size,
+            content_type: a.content_type,
+        })
+        .collect();
     TaskDetail {
         task_id: spec.id,
         status,
@@ -100,16 +92,19 @@ pub(crate) fn detail(record: TaskRecord) -> TaskDetail {
         steps,
         given_up,
         in_progress,
+        scraper,
         artifacts,
         pages,
         not_made,
+        served_from,
         error,
         ended,
+        results,
         request: RequestView {
             type_spec: spec.type_spec,
             parent: spec.parent,
-            url: mask_text(&spec.url),
-            original_url: mask_text(&spec.original_url),
+            url: spec.url.as_deref().map(mask_text),
+            original_url: spec.original_url.as_deref().map(mask_text),
             sync: spec.reply_to.is_some(),
             formats: spec.formats,
             country: spec.country,
@@ -152,7 +147,7 @@ fn exit(proxy: &ProxyRef) -> ExitView {
         seed: proxy.id.clone(),
         kind: proxy.kind,
         group: proxy.group.clone(),
-        market: proxy.market.clone(),
+        market: proxy.market,
         place: proxy.place.clone(),
         exit_ip: proxy.exit_ip.clone(),
     }
@@ -167,7 +162,7 @@ fn step_view(o: &StepRecord, plan: Option<&Plan>, parses: &[ParseRecord]) -> Ste
         .and_then(|step| step.proxy.as_ref())
         .map(|p| StepExitView {
             seed: exit(p),
-            sticky_session: o.sticky_session,
+            sticky_session: o.site_token.is_some(),
         });
     StepView {
         step_id: o.step_id,
@@ -194,9 +189,12 @@ fn step_view(o: &StepRecord, plan: Option<&Plan>, parses: &[ParseRecord]) -> Ste
         url: mask_text(&o.url),
         http_status: o.http_status,
         bytes: o.bytes,
-        requests: o.requests,
+        requests: o.requests.clone(),
+        loops: o.loops.clone(),
         verdict: o.verdict.as_ref().map(verdict),
         failure: o.failure.clone().map(FailureView::from),
+        notes: o.notes.iter().map(|note| mask_text(note)).collect(),
+        served_from: o.served_from,
         parsers: parses
             .iter()
             .filter(|p| p.step_id == o.step_id)
@@ -213,6 +211,7 @@ fn timings(t: &Timings, pool_wait_ms: Option<u64>) -> TimingsView {
         render_ms: t.render_ms,
         commit_ms: t.commit_ms,
         dom_content_loaded_ms: t.dom_content_loaded_ms,
+        document_ms: t.document_ms,
         ready_ms: t.ready_ms,
         ready_held_by: t.ready_held_by.clone(),
         fetch_ms: t.fetch_ms,
@@ -250,7 +249,7 @@ fn producer(key: &str, steps: &[StepRecord], parses: &[ParseRecord]) -> Option<P
         return Some(ProducerView {
             kind: ProducerKind::Parser,
             name: parse.parser.clone(),
-            instance: parse.instance.clone(),
+            instance: Some(parse.instance.clone()),
             step_id: parse.step_id,
         });
     }

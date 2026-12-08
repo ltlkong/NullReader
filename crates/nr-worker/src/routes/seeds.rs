@@ -4,9 +4,9 @@ use axum::extract::{DefaultBodyLimit, FromRef, Path, State};
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use nr_shared::api::{Page, PageQuery, SET_LIMIT_BYTES, paths};
-use nr_shared::seed::{SetApplied, SetListed, SetUpload};
+use nr_shared::seed::{NamedSet, SetApplied, SetUpload};
 
-use crate::services::seeds::{ListError, SeedService, check_name};
+use crate::services::seeds::{ListError, SeedService, check_name, fetched_kind};
 use nr_shared::http::{ApiError, ApiJson, ApiQuery, invalid_after, page_size};
 
 pub(super) fn router<S>() -> Router<S>
@@ -25,7 +25,7 @@ async fn list(
     State(seeds): State<SeedService>,
     Path(kind): Path<String>,
     ApiQuery(query): ApiQuery<PageQuery>,
-) -> Result<Json<Page<SetListed>>, ApiError> {
+) -> Result<Json<Page<NamedSet>>, ApiError> {
     check_name("kind", &kind)?;
     let size = page_size(&query)?;
     match seeds.list(&kind, query.after.as_deref(), size).await {
@@ -33,6 +33,7 @@ async fn list(
         Err(ListError::NotStored) => Err(ApiError::not_found(format!(
             "no seed set of the kind {kind:?} is stored"
         ))),
+        Err(ListError::Fetched) => Err(fetched_kind(&kind)),
         Err(ListError::NoSuchAfter) => Err(invalid_after(
             query.after.as_deref().unwrap_or_default(),
             "the kind's sets",

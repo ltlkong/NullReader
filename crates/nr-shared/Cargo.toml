@@ -19,6 +19,8 @@ reqwest.workspace = true
 # The gateway client's (`api::client`) answers read and its errors.
 serde_json.workspace = true
 thiserror.workspace = true
+# An enum's names, written once beside serde's (`as_str`), read back, and its list of variants.
+strum.workspace = true
 arc-swap = { workspace = true, optional = true }
 fastrand.workspace = true
 utoipa = { workspace = true, optional = true }
@@ -29,7 +31,8 @@ moka = { workspace = true, optional = true }
 # (`machine`).
 load-pace = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
-bytes = { workspace = true, optional = true }
+# The bytes of a file uploaded to parse (`api::UploadedFile`).
+bytes.workspace = true
 serde-saphyr = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
@@ -53,6 +56,13 @@ chrono = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
+# What a file is (`content`): its media type read, its charset named, and,
+# when its type does not tell, its magic bytes, else whether it is text
+# (`infer` and `content_inspector` named only in `content/adapt.rs`).
+mime = { workspace = true, optional = true }
+html-encoding = { workspace = true, optional = true }
+infer = { workspace = true, optional = true }
+content_inspector = { workspace = true, optional = true }
 
 [features]
 default = ["server"]
@@ -61,11 +71,12 @@ default = ["server"]
 # services' clients and the producers' contract. An API client takes the
 # crate without it.
 server = [
-    "dep:tokio", "dep:arc-swap", "dep:moka", "dep:load-pace", "dep:futures", "dep:bytes",
+    "dep:tokio", "dep:arc-swap", "dep:moka", "dep:load-pace", "dep:futures",
     "dep:serde-saphyr", "dep:tracing", "dep:tokio-util",
     "dep:tracing-subscriber", "dep:regex", "dep:percent-encoding", "dep:psl", "dep:dashmap",
     "dep:redis", "dep:axum", "dep:urlnorm", "dep:async-trait", "dep:url-templates", "dep:xxhash-rust",
-    "dep:chrono", "dep:http", "dep:clap", "dep:tower-http",
+    "dep:chrono", "dep:http", "dep:clap", "dep:tower-http", "dep:mime", "dep:html-encoding",
+    "dep:infer", "dep:content_inspector",
 ]
 # Schema derives for the types that are part of the gateway's public API.
 openapi = ["dep:utoipa"]

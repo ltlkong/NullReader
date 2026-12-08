@@ -12,7 +12,7 @@ fn keys(sessions: &[Arc<PooledSession>]) -> Vec<&str> {
 
 fn ask<'a>(seeds: &'a [ProxyCandidate], country: &'a str, now_ms: u64) -> Ask<'a> {
     Ask {
-        country,
+        country: Country::parse(country).unwrap(),
         seeds,
         exits: Exits::Any,
         now_ms,
@@ -28,7 +28,7 @@ fn several_sessions_of_a_site_are_lent_each_through_its_own_exit() {
     let (a, b) = (session("a", &seeds[0], 1), session("b", &seeds[1], 1));
     let picked = standing(pooled(&[&b, &a]), None, &ask(&seeds, "US", 10));
     assert_eq!(keys(picked.usable()), ["a", "b"]);
-    assert_eq!(picked.usable()[1].exit.proxy.id, "isp-2");
+    assert_eq!(picked.usable()[1].exit.id, "isp-2");
     assert!(picked.left_out.is_empty() && picked.note().is_none());
 }
 
@@ -109,8 +109,11 @@ fn a_session_is_picked_by_the_country_asked_for() {
     assert_eq!(lent("JP").len(), 3);
     // The country of an exit is where its check came out, whatever its seed's market.
     let mut checked = seed("isp", ProxyKind::Isp, Some("CA"));
-    checked.state.seed.market = Some("US".into());
-    assert_eq!(session("ca", &checked, 1).country(), Some("CA"));
+    checked.state.seed.market = Some(Country::from_static("US"));
+    assert_eq!(
+        session("ca", &checked, 1).country(),
+        Some(Country::from_static("CA"))
+    );
 }
 
 /// Where no seed the site may use comes out in the country asked for, the sessions whose own exits
@@ -176,7 +179,7 @@ fn a_session_that_ended_or_whose_exit_the_site_may_not_use_is_not_lent() {
             pooled(&[&rot, &home]),
             None,
             &Ask {
-                country: "US",
+                country: Country::from_static("US"),
                 seeds: &seeds,
                 exits,
                 now_ms: now,
@@ -205,9 +208,13 @@ fn a_step_carries_only_a_session_its_kind_can_present_through_an_exit_it_can_use
             .for_step(&kind, class, proxies, &[])
             .map(|s| s.storage_key().to_string())
     };
-    // Light presents whichever browser captured it.
+    // Light and http present whichever browser captured it.
     assert_eq!(
         key(light_a(), EngineClass::Light, true).as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        key(light_a(), EngineClass::Http, true).as_deref(),
         Some("a")
     );
     // A browser only presents itself.

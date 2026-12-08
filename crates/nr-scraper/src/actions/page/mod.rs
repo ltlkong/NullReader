@@ -55,12 +55,19 @@ pub struct Posts {
     pub open: u64,
 }
 
+/// What is told as each act of a step's own actions on its page begins: each `click`, `type`,
+/// `press`, `select` and `move`, and each screen a `scroll` turns the wheel down, turn after turn of
+/// a loop. Nothing else is an act: not a `wait`, `wait_for`, `capture` or `judge`, nor what the
+/// default walk, a program or a solver unit does. The engine lets the page's lists go one part
+/// further at each ([`crate::judge::ListParts`]).
+pub trait Acts: std::fmt::Debug + Send + Sync {
+    /// An act begins.
+    fn begin(&self);
+}
+
 /// A live page, as the module acts on it.
 #[async_trait]
 pub trait Page: Send + Sync {
-    /// Click the middle of the element `selector` matches, brought into view first.
-    async fn click(&self, selector: &str) -> Result<(), PageError>;
-
     /// Type `text` into whatever has the focus, a key for each character.
     async fn type_text(&self, text: &str) -> Result<(), PageError>;
 
@@ -70,7 +77,11 @@ pub trait Page: Send + Sync {
     /// Turn the wheel at `(x, y)` by `(dx, dy)` CSS pixels.
     async fn wheel(&self, x: f64, y: f64, dx: f64, dy: f64) -> Result<(), PageError>;
 
-    /// Move the pointer to `(x, y)`.
+    /// Where the pointer stands, in the viewport's CSS pixels: where the last pointer event the page
+    /// was sent (a move, press, release or turn of the wheel) put it; none before the first.
+    fn pointer(&self) -> Option<(f64, f64)>;
+
+    /// Move the pointer to `(x, y)`, one event.
     async fn pointer_move(&self, x: f64, y: f64) -> Result<(), PageError>;
 
     /// Press the left button at `(x, y)` and keep it down.

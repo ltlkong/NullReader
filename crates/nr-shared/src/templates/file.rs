@@ -5,11 +5,11 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use super::model::{StoredTemplate, kept_for_ms};
 use super::store::{OriginTemplates, TemplateStore};
-use crate::bus::BusError;
+use crate::stores::BusError;
 
-/// Where the page whose template is `page` (`url_templates::of_page`) goes among an origin's
-/// templates `held`.
-pub fn filed(held: &OriginTemplates, page: &Template, now_ms: u64) -> StoredTemplate {
+/// Where the page whose template is `page` (`url_templates::of_page`) goes among the templates
+/// `held` of `origin`.
+pub fn filed(origin: &str, held: &OriginTemplates, page: &Template, now_ms: u64) -> StoredTemplate {
     let into = held
         .templates
         .iter()
@@ -26,7 +26,10 @@ pub fn filed(held: &OriginTemplates, page: &Template, now_ms: u64) -> StoredTemp
         });
     let (id, template) = match into {
         Some((stored, merged, _)) => (stored.id.clone(), merged),
-        None => (template_id(&page.text(), held.version), page.clone()),
+        None => (
+            template_id(origin, &page.text(), held.version),
+            page.clone(),
+        ),
     };
     let kept = kept_for_ms(&template);
     StoredTemplate {
@@ -36,10 +39,10 @@ pub fn filed(held: &OriginTemplates, page: &Template, now_ms: u64) -> StoredTemp
     }
 }
 
-/// A new template's id, named by the text it is added with and the version of its origin's
-/// templates it is added at.
-fn template_id(text: &str, version: u64) -> String {
-    let named = format!("{version}\t{text}");
+/// A new template's id, named by its origin, the text it is added with and the version of its
+/// origin's templates it is added at.
+fn template_id(origin: &str, text: &str, version: u64) -> String {
+    let named = format!("{origin}\t{version}\t{text}");
     format!("tpl_{:012x}", xxh3_64(named.as_bytes()) >> 16)
 }
 
@@ -56,7 +59,7 @@ pub async fn file(
 ) -> Result<StoredTemplate, BusError> {
     loop {
         let held = store.read(origin).await?;
-        let template = filed(&held, page, now_ms);
+        let template = filed(origin, &held, page, now_ms);
         if store.write(origin, held.version, &template).await? {
             return Ok(template);
         }

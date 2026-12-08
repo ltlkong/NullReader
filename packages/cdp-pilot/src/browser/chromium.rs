@@ -9,12 +9,47 @@ use super::Launch;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
     switches: Vec<String>,
+    /// Variables of the browser's environment the build sets itself, over the caller's.
+    environment: Vec<(OsString, OsString)>,
 }
 
 impl Build {
     /// A build: exactly `switches` beyond those every start has.
     pub fn with_switches(switches: Vec<String>) -> Self {
-        Self { switches }
+        Self {
+            switches,
+            environment: Vec::new(),
+        }
+    }
+
+    /// The build with `name` set to `value` in the browser's environment, in place of any value
+    /// the caller's environment gives it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    ///
+    /// use cdp_pilot::{Build, LaunchSettings};
+    ///
+    /// let build = Build::with_switches(Vec::new())
+    ///     .with_variable("FONTCONFIG_FILE", "/etc/fonts/other.conf");
+    /// let settings = LaunchSettings {
+    ///     launcher: None,
+    ///     headless: true,
+    ///     no_sandbox: false,
+    /// };
+    /// let launch = settings.launch(&build, PathBuf::from("/usr/bin/chromium"));
+    /// assert!(launch.environment.iter().any(|(name, value)| {
+    ///     name == "FONTCONFIG_FILE" && value == "/etc/fonts/other.conf"
+    /// }));
+    /// ```
+    #[must_use]
+    pub fn with_variable(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        let name = name.into();
+        self.environment.retain(|(set, _)| *set != name);
+        self.environment.push((name, value.into()));
+        self
     }
 }
 
@@ -27,19 +62,16 @@ pub struct LaunchSettings {
     pub headless: bool,
     /// Started without the browser's sandbox.
     pub no_sandbox: bool,
-    /// The window's width and height, in pixels.
-    pub window: (u32, u32),
 }
 
 /// Switches every start has, each for its reason.
 const BASE_FLAGS: &[&str] = &[
-    // No window before the first page: every page is opened by a step, in a context of its own.
+    // No window before the first page: every page is opened by a step, in a context and a window
+    // of its own, made with its bounds (`Context::new_window`).
     "--no-startup-window",
     // A page may not learn the machine's own address over WebRTC: nothing leaves but through the
     // proxy.
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-    // Overlay scrollbars that take none of the page's width, as on most desktops.
-    "--blink-settings=forceAndroidOverlayScrollbar=true",
     "--force-device-scale-factor=1",
     // No first-run screens, no default-browser question, no extensions of the machine's.
     "--no-first-run",
@@ -81,10 +113,6 @@ fn flags(settings: &LaunchSettings, build: &Build) -> Vec<String> {
         .iter()
         .map(std::string::ToString::to_string)
         .collect();
-    flags.push(format!(
-        "--window-size={},{}",
-        settings.window.0, settings.window.1
-    ));
     if settings.headless {
         flags.push("--headless=new".into());
     }
@@ -95,14 +123,20 @@ fn flags(settings: &LaunchSettings, build: &Build) -> Vec<String> {
     flags
 }
 
-/// The allowed variables of `vars` (the caller's environment).
-fn environment(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
+/// The browser's environment: the allowed variables of `vars` (the caller's environment) but those
+/// `build` sets, then `build`'s own.
+fn environment(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    build: &Build,
+) -> Vec<(OsString, OsString)> {
     vars.into_iter()
         .filter(|(name, _)| {
             ENVIRONMENT
                 .iter()
                 .any(|allowed| OsStr::new(allowed) == name)
+                && !build.environment.iter().any(|(set, _)| set == name)
         })
+        .chain(build.environment.iter().cloned())
         .collect()
 }
 
@@ -121,7 +155,6 @@ impl LaunchSettings {
     ///     launcher: None,
     ///     headless: true,
     ///     no_sandbox: false,
-    ///     window: (1280, 839),
     /// };
     /// let build = Build::with_switches(vec!["--lang=en-US".to_string()]);
     /// let launch = settings.launch(&build, PathBuf::from("/usr/bin/chromium"));
@@ -133,7 +166,7 @@ impl LaunchSettings {
             executable,
             launcher: self.launcher.clone(),
             switches: flags(self, build),
-            environment: environment(std::env::vars_os()),
+            environment: environment(std::env::vars_os(), build),
         }
     }
 }

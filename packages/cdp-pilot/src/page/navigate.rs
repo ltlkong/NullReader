@@ -11,6 +11,7 @@ use chromey::listeners::EventStream;
 use futures::{FutureExt, StreamExt};
 use http::HeaderMap;
 
+use crate::browser::COMMAND_TIMEOUT;
 use crate::error::{Error, Result};
 use crate::helpers::{AbortOnDrop, headers_of};
 
@@ -103,6 +104,21 @@ fn committed(commits: &mut EventStream<EventFrameNavigated>) -> Result<Commit> {
     }
 }
 
+/// What a navigation whose load ended with `outcome` before its commit was read committed, by
+/// `commit`, its main frame's commit among the events already received. One that loaded committed
+/// it. One that failed committed the browser's own error page when that is there: a navigation
+/// the browser goes on with past its failure (an error status with no body) tells its error page's
+/// commit before its end, and its load tells the failure ([`Navigation::loaded`]). Else it failed
+/// before it committed: the browser tells a navigation it gives up at once that it failed before
+/// its error page commits.
+fn ended_first(outcome: Result<()>, commit: Result<Commit>) -> Result<Commit> {
+    match (outcome, commit) {
+        (Ok(()), commit) => commit,
+        (Err(_), Ok(Commit::ErrorPage)) => Ok(Commit::ErrorPage),
+        (Err(err), _) => Err(err),
+    }
+}
+
 /// Send the main frame off and return at its commit, the navigation going on in the returned
 /// [`Navigation`].
 pub(crate) async fn navigate<F>(page: &chromey::Page, go: F) -> Result<Navigation>
@@ -117,8 +133,7 @@ where
                 // Loaded (or failed) before its commit was read: the commit is among the events
                 // already received.
                 let outcome = joined(done);
-                outcome.clone()?;
-                let commit = committed(&mut commits)?;
+                let commit = ended_first(outcome.clone(), committed(&mut commits))?;
                 return Ok(Navigation { load, outcome: Some(outcome), commit });
             }
             event = commits.next() => match event {
@@ -134,7 +149,7 @@ where
 }
 
 /// Reload the main frame's document and return at its commit, read from the page's events, within
-/// the connection's command timeout.
+/// the one command bound ([`COMMAND_TIMEOUT`]).
 pub(crate) async fn reload(page: &super::Page) -> Result<Commit> {
     let mut commits = page
         .session
@@ -154,8 +169,7 @@ pub(crate) async fn reload(page: &super::Page) -> Result<Commit> {
             }
         }
     };
-    let within = page.session.browser.settings().command_timeout;
-    tokio::time::timeout(within, committed)
+    tokio::time::timeout(COMMAND_TIMEOUT, committed)
         .await
         .map_err(|_| Error::Timeout)?
 }
@@ -308,7 +322,6 @@ impl DocumentResponses {
         if !event.has_extra_info {
             return response_of(&event, event.response.headers.inner()).map(Some);
         }
-        let within = page.session.browser.settings().command_timeout;
         let told = async {
             loop {
                 if let Some(headers) = self
@@ -325,7 +338,7 @@ impl DocumentResponses {
                 }
             }
         };
-        tokio::time::timeout(within, told)
+        tokio::time::timeout(COMMAND_TIMEOUT, told)
             .await
             .map_err(|_| Error::Timeout)?
             .map(Some)

@@ -6,10 +6,9 @@
 
 use nr_shared::api::{FailureView, Page, TaskSummary};
 use nr_shared::model::{LiveState, TaskId};
-use nr_shared::records::{Listed, state};
+use nr_shared::records::{self, Listed, state};
 
 use super::TaskService;
-use crate::records;
 use nr_shared::http::ApiError;
 
 impl TaskService {
@@ -44,17 +43,11 @@ impl TaskService {
 
 /// The page of `rows`, read one past `size`, with where each open one stands in the task store
 /// (`live`, in their order).
-fn page_of(mut rows: Vec<Listed>, live: Vec<Option<LiveState>>, size: u32) -> Page<TaskSummary> {
-    let size = size as usize;
-    let more = rows.len() > size;
-    rows.truncate(size);
-    let next = rows
-        .last()
-        .filter(|_| more)
-        .map(|last| last.spec.id.to_string());
+fn page_of(rows: Vec<Listed>, live: Vec<Option<LiveState>>, size: u32) -> Page<TaskSummary> {
+    let page = Page::cut(rows, size, |last| last.spec.id.to_string());
     Page {
-        items: rows.into_iter().zip(live).map(summary).collect(),
-        next,
+        items: page.items.into_iter().zip(live).map(summary).collect(),
+        next: page.next,
     }
 }
 

@@ -25,11 +25,12 @@ fn parse(parser: &str, made: &[&'static str], ms: u64, failed: bool) -> Parse {
     };
     Parse {
         spec: ParseSpec {
+            sheets: Vec::new(),
             task_id: Uuid::from_u128(1),
             step_id: 0,
             parser: parser.into(),
             content: ContentKind::from_static("html"),
-            url: "https://a.example/".into(),
+            url: Some("https://a.example/".into()),
             storage_key: "d/1/0".into(),
             charset: None,
             formats,
@@ -39,9 +40,9 @@ fn parse(parser: &str, made: &[&'static str], ms: u64, failed: bool) -> Parse {
         record: Some(ParseRecord {
             step_id: 0,
             parser: parser.into(),
-            instance: Some("parser-1".into()),
+            instance: "parser-1".into(),
             artifacts,
-            duration_ms: Some(ms),
+            duration_ms: ms,
             failure: failed.then(|| Failure::new(FailureReason::Engine, "it failed")),
         }),
     }
@@ -88,17 +89,11 @@ fn nothing_is_kept_back_before_a_parse_is_heard_or_for_a_task_needing_none() {
     assert_eq!(times.kept(&[format("text-a")]), None, "none heard");
     assert_eq!(times.kept(&[]), None, "no parse needed");
 
-    let mut given_up = parse("text-a", &["text-a"], 0, true);
-    given_up.record.as_mut().unwrap().duration_ms = None;
     let unrecorded = Parse {
         record: None,
         ..parse("text-a", &["text-a"], 7_000, false)
     };
-    times.heard(&[
-        parse("text-a", &["text-a"], 9_000, true),
-        given_up,
-        unrecorded,
-    ]);
+    times.heard(&[parse("text-a", &["text-a"], 9_000, true), unrecorded]);
     assert_eq!(times.kept(&[format("text-a")]), None);
 }
 

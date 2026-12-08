@@ -17,7 +17,6 @@ use bytes::Bytes;
 use nr_shared::error::chain;
 use nr_shared::held::weigh::{self, ALLOCATION, Weigh};
 use nr_shared::resources::{Head, Kept, ResourceHeadStore, head_kept_ms};
-use nr_shared::storage_key;
 use nr_shared::time::Clock;
 
 pub use self::bodies::BodyStorage;
@@ -25,7 +24,7 @@ use self::cache::{Policy, Request};
 #[cfg(test)]
 pub use self::memory::MemoryBodies;
 use self::rules::Keeping;
-use crate::engine::requests::{ReadCookies, Served};
+use crate::engine::requests::{GivenFrom, ReadCookies, Served};
 
 /// What the process holds of the store.
 #[derive(Clone)]
@@ -63,9 +62,9 @@ impl Weigh for Held {
                 ALLOCATION
                     + 2 * size_of::<usize>()
                     + size_of::<(Head, u64)>()
-                    + json_heap(&head.policy)
-                    + head.digest.heap()
-                    + head.body.heap()
+                    + json_heap(&head.kept.policy)
+                    + head.kept.digest.heap()
+                    + head.kept.body.heap()
                     + head.brought_by.heap()
             }
         }
@@ -147,11 +146,11 @@ impl ResourceStore {
 
     /// The body `head` names: held, or read from storage.
     async fn body(&self, head: &Head) -> Option<Bytes> {
-        let key = format!("b {}", head.digest);
+        let key = format!("b {}", head.kept.digest);
         if let Some(Held::Body(body)) = self.held.get(&key) {
             return Some(body);
         }
-        let body = bodies::read(self.storage.as_ref(), &head.body, &head.digest).await?;
+        let body = bodies::read(self.storage.as_ref(), &head.kept.body, &head.kept.digest).await?;
         self.held.insert(key, Held::Body(body.clone()));
         Some(body)
     }
@@ -178,14 +177,18 @@ impl ResourceStore {
             };
         };
         // Sent with the site's cookies, a file is given only when it is the same for every visitor.
-        if !head.every_visitor_alike && cookies().await.is_none_or(|c| !c.is_empty()) {
+        if !head.kept.every_visitor_alike && cookies().await.is_none_or(|c| !c.is_empty()) {
             return Answer::Send;
         }
         if let Some(body) = self.body(head).await {
-            Answer::Serve(Served { headers, body })
+            Answer::Serve(Served {
+                headers,
+                body,
+                from: GivenFrom::Store,
+            })
         } else {
             // Not as stored: the next keep stores it again.
-            if let Err(err) = self.heads.forget_body(&head.digest).await {
+            if let Err(err) = self.heads.forget_body(&head.kept.digest).await {
                 tracing::debug!(error = %chain(&err), "a stored body's marker was not forgotten");
             }
             bring(Some(head), cookies).await
@@ -209,7 +212,7 @@ impl ResourceStore {
         let (key, put) = if let Some(key) = stored {
             (key, false)
         } else {
-            let key = storage_key::resource(&digest, self.clock.now_ms());
+            let key = nr_shared::storage::key::resource(&digest, self.clock.now_ms());
             self.storage.put(&key, body.clone()).await?;
             (key, true)
         };
@@ -234,7 +237,7 @@ impl ResourceStore {
 /// The request goes out to bring what it brings to the store, with the cookies it goes with read
 /// now ([`rules::cookie_state`]).
 fn policed(entry: &str, head: Head) -> Option<(Head, Policy)> {
-    match Policy::from_json(&head.policy) {
+    match Policy::from_json(&head.kept.policy) {
         Ok(policy) => Some((head, policy)),
         Err(why) => {
             tracing::warn!(entry, %why, "a stored head is not used");
@@ -247,7 +250,7 @@ async fn bring(head: Option<&Head>, cookies: &ReadCookies) -> Answer {
     let Some(cookies) = cookies().await else {
         return Answer::Send;
     };
-    if !cookies.is_empty() && head.is_some_and(|h| !h.every_visitor_alike) {
+    if !cookies.is_empty() && head.is_some_and(|h| !h.kept.every_visitor_alike) {
         return Answer::Send;
     }
     Answer::Bring {

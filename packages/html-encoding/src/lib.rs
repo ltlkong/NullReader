@@ -1,7 +1,9 @@
 //! Decodes a page's bytes to text as the Encoding Standard and HTML encoding
 //! sniffing specify: BOM, then the reply's charset, then a `<meta>` in the
 //! first 1,024 bytes, then UTF-8; malformed sequences become U+FFFD. Whole
-//! pages via [`decode`], streams via [`Decoding`].
+//! pages via [`decode`], streams via [`Decoding`]. A text file that is no page
+//! via [`decode_text`]: BOM, then the reply's charset, then UTF-8, no `<meta>`
+//! read.
 //!
 //! ```
 //! use html_encoding::{charset_named, decode};
@@ -64,12 +66,22 @@ impl Sniffed {
 /// How the page whose first bytes are `start` (at least [`PRESCAN_BYTES`] of them, or all of a
 /// shorter page) is read, its reply having named `charset` (none when it named none).
 pub fn sniff(start: &[u8], charset: Option<&str>) -> Sniffed {
+    sniffed(start, charset, || {
+        prescan::prescan(&start[..start.len().min(PRESCAN_BYTES)])
+    })
+}
+
+/// How the bytes `start` begin are read: their byte order mark, else the encoding `charset`
+/// labels, else the one `declared` finds in them, else UTF-8.
+fn sniffed(
+    start: &[u8],
+    charset: Option<&str>,
+    declared: impl FnOnce() -> Option<&'static Encoding>,
+) -> Sniffed {
     if let Some((encoding, bom)) = Encoding::for_bom(start) {
         return Sniffed { encoding, bom };
     }
-    let encoding = labelled(charset)
-        .or_else(|| prescan::prescan(&start[..start.len().min(PRESCAN_BYTES)]))
-        .unwrap_or(UTF_8);
+    let encoding = labelled(charset).or_else(declared).unwrap_or(UTF_8);
     Sniffed { encoding, bom: 0 }
 }
 
@@ -92,6 +104,29 @@ pub fn sniff(start: &[u8], charset: Option<&str>) -> Sniffed {
 /// ```
 pub fn decode<'a>(html: &'a [u8], charset: Option<&str>) -> Cow<'a, str> {
     sniff(html, charset).decode(html)
+}
+
+/// The text of a file that is no page (plain text, Markdown, JSON, CSV), all of it, its reply having
+/// named `charset`: read by its byte order mark, else that charset, else as UTF-8. Nothing in it is
+/// read as a declaration of its encoding, as a page's `<meta>` is.
+///
+/// # Examples
+///
+/// ```
+/// use html_encoding::decode_text;
+///
+/// // By the charset its reply named.
+/// assert_eq!(decode_text(b"caf\xE9", Some("windows-1252")), "café");
+/// // Its reply named none: as UTF-8, whatever `<meta>` it holds.
+/// assert_eq!(
+///     decode_text(b"<meta charset=\"windows-1252\"> caf\xC3\xA9", None),
+///     "<meta charset=\"windows-1252\"> café"
+/// );
+/// // A byte order mark overrules the charset, and is not read as text.
+/// assert_eq!(decode_text(b"\xEF\xBB\xBFcaf\xC3\xA9", Some("windows-1252")), "café");
+/// ```
+pub fn decode_text<'a>(text: &'a [u8], charset: Option<&str>) -> Cow<'a, str> {
+    sniffed(text, charset, || None).decode(text)
 }
 
 /// The charset a `Content-Type` names.

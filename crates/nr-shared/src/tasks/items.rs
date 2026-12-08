@@ -12,14 +12,16 @@ use std::collections::HashMap;
 
 use crate::model::{
     Delivers, Loads, ParseSpec, Plan, Route, ScrapeJob, Step, StepId, StepRecord, StoredDocument,
-    TaskId, TaskSpec,
+    StoredSheet, StoredSnapshot, TaskId, TaskSpec, UploadSpec,
 };
 use crate::pool::{self, PoolItem, Work};
 use crate::producer::Conversion;
+use crate::proxy_pool::ExitAddress;
 
 use super::context::{StepStart, TaskContext};
 use super::due;
-use super::store::{PickedParse, PickedStep, counter, fields};
+use super::snapshot::{counter, fields};
+use super::store::{PickedParse, PickedStep};
 
 /// Pool item id of a step.
 pub fn item_id(task_id: TaskId, step_id: StepId) -> String {
@@ -38,15 +40,16 @@ pub struct StepOffer {
     pub item: PoolItem,
     /// The step's deadline plus the report margin ([`due::lease_end`]).
     pub lease_end_ms: u64,
-    /// The seed the step goes out through ([`Step::proxy`]), which it runs
-    /// through from the write that sets it until the write that ends it,
-    /// or its lease end; none for a step out directly, which counts
-    /// nowhere.
-    pub seed: Option<String>,
+    /// The exit's address the step goes out through ([`Step::proxy`]),
+    /// which it runs through from the write that sets it until the write
+    /// that ends it, or its lease end; none for a step out directly, which
+    /// counts nowhere.
+    pub address: Option<ExitAddress>,
 }
 
 /// A parse set in its parser's pool by its step's win: its spec, kept in
-/// the task, its pool, its item and when its lease ends.
+/// the task, its pool and its item. It has no lease: the task's deadline
+/// ends it, naming it when it still runs.
 #[derive(Debug, Clone)]
 pub struct ParseOffer {
     /// What the parse is, as the task keeps it.
@@ -55,8 +58,6 @@ pub struct ParseOffer {
     pub pool: String,
     /// Its item in that pool (untagged).
     pub item: PoolItem,
-    /// Its deadline plus the report margin ([`due::lease_end`]).
-    pub lease_end_ms: u64,
 }
 
 /// The parses a win of step `o` sets: one for each parser's share of the
@@ -69,27 +70,71 @@ pub(super) fn parse_offers(
     document: &StoredDocument,
     conversions: &[Conversion],
 ) -> Vec<ParseOffer> {
+    let read = Read {
+        step: o.step_id,
+        url: Some(&o.url),
+        storage_key: &document.storage_key,
+        charset: document.charset.as_deref(),
+        snapshots: &document.snapshots,
+        sheets: &document.sheets,
+    };
+    offers(spec, &read, conversions)
+}
+
+/// The step an upload's parses name: their document is the uploaded file, which no step fetched.
+pub const UPLOAD_STEP: StepId = 0;
+
+/// The parses a parse task sets as it is made: one for each parser's share of its uploaded file
+/// `upload` (`conversions`, of the file's kind), with no address, each given the task's deadline.
+pub(super) fn upload_offers(
+    spec: &TaskSpec,
+    upload: &UploadSpec,
+    conversions: &[Conversion],
+) -> Vec<ParseOffer> {
+    let read = Read {
+        step: UPLOAD_STEP,
+        url: None,
+        storage_key: &upload.storage_key,
+        charset: upload.charset.as_deref(),
+        snapshots: &[],
+        sheets: &[],
+    };
+    offers(spec, &read, conversions)
+}
+
+/// The file the parses of a task read, and the step that names them.
+struct Read<'a> {
+    step: StepId,
+    url: Option<&'a str>,
+    storage_key: &'a str,
+    charset: Option<&'a str>,
+    snapshots: &'a [StoredSnapshot],
+    sheets: &'a [StoredSheet],
+}
+
+/// One parse of `read` for each of `conversions`, each given task `spec`'s deadline.
+fn offers(spec: &TaskSpec, read: &Read<'_>, conversions: &[Conversion]) -> Vec<ParseOffer> {
     conversions
         .iter()
         .map(|c| ParseOffer {
             spec: ParseSpec {
                 task_id: spec.id,
-                step_id: o.step_id,
+                step_id: read.step,
                 parser: c.parser.clone(),
                 content: c.content.clone(),
-                url: o.url.clone(),
-                storage_key: document.storage_key.clone(),
-                charset: document.charset.clone(),
+                url: read.url.map(str::to_owned),
+                storage_key: read.storage_key.to_owned(),
+                charset: read.charset.map(str::to_owned),
                 formats: c.formats.clone(),
                 deadline_at_ms: spec.deadline_at_ms,
-                snapshots: document.snapshots.clone(),
+                snapshots: read.snapshots.to_vec(),
+                sheets: read.sheets.to_vec(),
             },
             pool: pool::parses(&c.parser),
             item: PoolItem {
-                id: item_id(spec.id, o.step_id),
+                id: item_id(spec.id, read.step),
                 tag: None,
             },
-            lease_end_ms: due::lease_end(spec.deadline_at_ms),
         })
         .collect()
 }
@@ -100,6 +145,8 @@ pub(super) fn step_offers(spec: &TaskSpec, plan: &Plan, from: usize) -> Vec<Step
     plan.steps
         .iter()
         .skip(from)
+        // A cached route's step is the planner's to run, through no pool.
+        .filter(|step| !matches!(step.route, Route::Cached { .. }))
         .map(|step| StepOffer {
             step: step.id,
             pool: pool::steps(&step.scraper),
@@ -109,11 +156,11 @@ pub(super) fn step_offers(spec: &TaskSpec, plan: &Plan, from: usize) -> Vec<Step
                 id: item_id(spec.id, step.id),
                 tag: match &step.route {
                     Route::Warm { instance } => Some(instance.clone()),
-                    Route::New | Route::Session(_) => None,
+                    Route::New | Route::Session(_) | Route::Cached { .. } => None,
                 },
             },
             lease_end_ms: due::lease_end(deadline(spec, step)),
-            seed: step.proxy.as_ref().map(|p| p.id.clone()),
+            address: step.proxy.as_ref().map(ExitAddress::of),
         })
         .collect()
 }
@@ -246,9 +293,9 @@ fn claimed_job(
         step_id: step.id,
         delivers: Delivers::Page,
         loads: Loads::Whole,
-        url: spec.url.clone(),
+        url: spec.url.clone().ok_or("its task has no address")?,
         site: plan.site.clone(),
-        country: spec.country.clone(),
+        country: Some(spec.country),
         proxy: step.proxy.clone(),
         route: step.route.clone(),
         capture_session: step.capture_session,
@@ -256,6 +303,7 @@ fn claimed_job(
         actions,
         site_actions,
         may_ask_outside: false,
+        sheets: step.sheets,
         deadline_at_ms: deadline(spec, step),
         traffic_left_bytes: super::traffic_left(spec, used),
     })

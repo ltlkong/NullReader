@@ -1,12 +1,20 @@
+use nr_shared::model::Country;
+use std::sync::Arc;
 use std::time::Duration;
 
 use nr_shared::model::{Action, Failure, FailureReason};
 use tokio::time::Instant;
 
-use super::{action, program};
-use crate::actions::capture::{Snapshot, Snapshots};
-use crate::actions::fake::{FakePage, FakeSight};
-use crate::actions::page::PageError;
+use super::{Own, Place, Ran, Runs, action};
+use crate::actions::fake::{CountedActs, FakePage, FakeSight};
+use crate::actions::page::{Acts, PageError};
+use crate::actions::program::run as program;
+use crate::actions::{Snapshot, Snapshots};
+
+/// What the acts of a step's own actions are told to, when a test does not count them.
+fn acts() -> Arc<dyn Acts> {
+    Arc::new(CountedActs::default())
+}
 
 /// A request's `actions` run in order on `page`, seen through `sight`, as `Acting::request` runs
 /// them.
@@ -17,14 +25,19 @@ async fn run_seen(
     deadline: Instant,
 ) -> Result<(), Failure> {
     let mut snapshots = Snapshots::new(usize::MAX, deadline);
+    let acts = acts();
     for (index, one) in actions.iter().enumerate() {
+        let own = Runs::Request(Own {
+            snapshots: &mut snapshots,
+            acts: &acts,
+        });
         action(
             page,
             sight,
-            index,
+            Place::of(index),
             one,
             FailureReason::ActionMisfit,
-            &mut snapshots,
+            own,
             deadline,
         )
         .await?;
@@ -40,6 +53,17 @@ async fn run(page: &mut FakePage, actions: &[Action], deadline: Instant) -> Resu
 fn s(text: &str) -> String {
     text.to_string()
 }
+
+/// The calls of `page` but the pointer's events, which carry a click's pace.
+fn but_pointer(page: &FakePage) -> Vec<String> {
+    page.calls()
+        .into_iter()
+        .filter(|c| !["move ", "down ", "up "].iter().any(|p| c.starts_with(p)))
+        .collect()
+}
+
+/// The most a click's pace takes: its glide and its hold.
+const CLICK_MOST: Duration = Duration::from_millis(45);
 
 #[tokio::test(start_paused = true)]
 async fn each_verb_is_the_adaptors_operations() {
@@ -82,13 +106,16 @@ async fn each_verb_is_the_adaptors_operations() {
     ];
     let deadline = Instant::now() + Duration::from_secs(30);
     run(&mut page, &actions, deadline).await.unwrap();
-    // The pointer is brought onto the page somewhere in its middle.
+    // A click glides onto its target, presses and releases; the walk turns the wheel where the
+    // pointer stands.
     let calls: Vec<String> = page
         .calls()
         .into_iter()
         .map(|c| {
             if c.starts_with("move ") && c != "move 10,20" {
-                s("move onto the page")
+                s("move")
+            } else if c.starts_with("down ") || c.starts_with("up ") {
+                c[..c.find(' ').unwrap()].to_string()
             } else {
                 c
             }
@@ -100,16 +127,30 @@ async fn each_verb_is_the_adaptors_operations() {
         [
             "wait_for #go",
             "click #go",
+            "move",
+            "move",
+            "move",
+            "down",
+            "up",
             "wait_for #q",
             "click #q",
-            "type lamp",
+            "move",
+            "move",
+            "move",
+            "down",
+            "up",
+            "type l",
+            "type a",
+            "type m",
+            "type p",
             "press Enter",
+            "move",
+            "move",
             "move 10,20",
             "wait_for #q",
             "wait_for select",
             "select select=de-DE",
             // A screen of the wheel's notches at the pointer.
-            "move onto the page",
             "wheel by 0,120",
             "wheel by 0,120",
             "wheel by 0,120",
@@ -181,6 +222,20 @@ async fn a_failure_names_the_action_and_whose_it_is() {
     let err = run(&mut page, &[long], deadline).await.unwrap_err();
     assert_eq!(err.reason, FailureReason::Timeout);
     assert_eq!(Instant::now(), deadline);
+
+    // A target the page's own engine reads as no selector does not fit the page.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let unread = Action::Click {
+        selector: s("div["),
+        optional: false,
+    };
+    let err = run(&mut page, &[unread], deadline).await.unwrap_err();
+    assert_eq!(err.reason, FailureReason::ActionMisfit);
+    assert!(
+        err.message.contains("is no selector the page reads"),
+        "{}",
+        err.message
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -196,22 +251,40 @@ async fn a_program_the_page_went_on_under_is_done_and_one_that_does_not_fit_is_t
         fails: Some(PageError::Moved("the document went".into())),
         ..FakePage::default()
     };
-    program(&mut page, sight, &agree, "US", deadline)
-        .await
-        .unwrap();
+    program(
+        &mut page,
+        sight,
+        &agree,
+        Some(Country::from_static("US")),
+        deadline,
+    )
+    .await
+    .unwrap();
     // Its button is not on the page: the page is not as the program has it.
-    let err = program(&mut FakePage::default(), sight, &agree, "US", deadline)
-        .await
-        .unwrap_err();
+    let err = program(
+        &mut FakePage::default(),
+        sight,
+        &agree,
+        Some(Country::from_static("US")),
+        deadline,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.reason, FailureReason::SiteActionMisfit);
     // The tool failing is the engine's.
     let mut page = FakePage {
         fails: Some(PageError::Tool("the connection closed".into())),
         ..FakePage::default()
     };
-    let err = program(&mut page, sight, &agree, "US", deadline)
-        .await
-        .unwrap_err();
+    let err = program(
+        &mut page,
+        sight,
+        &agree,
+        Some(Country::from_static("US")),
+        deadline,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.reason, FailureReason::Engine);
     assert!(
         err.message.contains("the connection closed"),
@@ -269,16 +342,22 @@ async fn a_select_takes_the_option_of_its_value_and_a_programs_of_the_country_th
         &mut market,
         sight,
         &[select(crate::actions::program::COUNTRY)],
-        "DE",
+        Some(Country::from_static("DE")),
         deadline,
     )
     .await
     .unwrap();
     assert_eq!(market.calls(), ["wait_for select", "select select=de-DE"]);
     // A program's written value is its value.
-    let err = program(&mut page(), sight, &[select("DE")], "DE", deadline)
-        .await
-        .unwrap_err();
+    let err = program(
+        &mut page(),
+        sight,
+        &[select("DE")],
+        Some(Country::from_static("DE")),
+        deadline,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.reason, FailureReason::SiteActionMisfit);
 }
 
@@ -304,8 +383,9 @@ async fn a_target_is_waited_for_while_the_page_is_active() {
     )
     .await
     .unwrap();
-    assert_eq!(page.calls(), ["wait_for #late", "click #late"]);
-    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert_eq!(but_pointer(&page), ["wait_for #late", "click #late"]);
+    let took = started.elapsed() - Duration::from_secs(1);
+    assert!(took <= CLICK_MOST, "acted on as it came: {took:?}");
 
     // The page comes to rest without it: it did not come, then and there.
     let started = Instant::now();
@@ -369,10 +449,10 @@ async fn an_optional_action_the_page_lacks_the_target_of_is_passed_over() {
     run_seen(&mut page, &mut FakeSight::resting_at(rest), &list, deadline)
         .await
         .unwrap();
-    assert_eq!(page.calls(), ["wait_for #go", "click #go"]);
-    assert_eq!(
-        started.elapsed(),
-        Duration::from_millis(300),
+    assert_eq!(but_pointer(&page), ["wait_for #go", "click #go"]);
+    let took = started.elapsed() - Duration::from_millis(300);
+    assert!(
+        took <= CLICK_MOST,
         "passed over at rest, not at its timeout"
     );
     let mut page = FakePage::with(&["#go"]);
@@ -380,12 +460,12 @@ async fn an_optional_action_the_page_lacks_the_target_of_is_passed_over() {
         &mut page,
         &mut FakeSight::resting_at(rest),
         &list,
-        "US",
+        Some(Country::from_static("US")),
         deadline,
     )
     .await
     .unwrap();
-    assert_eq!(page.calls(), ["wait_for #go", "click #go"]);
+    assert_eq!(but_pointer(&page), ["wait_for #go", "click #go"]);
     // On a page that stays active, at its timeout.
     let started = Instant::now();
     let mut page = FakePage::default();
@@ -425,10 +505,13 @@ async fn an_action_that_does_not_fit_the_page_is_whose_the_list_is() {
         let err = action(
             &mut FakePage::default(),
             sight,
-            0,
+            Place::of(0),
             &missing,
             whose,
-            &mut Snapshots::new(usize::MAX, deadline),
+            Runs::Request(Own {
+                snapshots: &mut Snapshots::new(usize::MAX, deadline),
+                acts: &acts(),
+            }),
             deadline,
         )
         .await
@@ -445,6 +528,7 @@ async fn a_capture_keeps_the_page_as_it_stands() {
     let mut page = FakePage::with(&["#first"]);
     let sight = &mut FakeSight::resting_at(started);
     let mut snapshots = Snapshots::new(4096, deadline);
+    let acts = acts();
     let capture = |name: &str| Action::Capture { name: s(name) };
     let actions = [
         capture("page1"),
@@ -458,10 +542,13 @@ async fn a_capture_keeps_the_page_as_it_stands() {
         action(
             &mut page,
             sight,
-            index,
+            Place::of(index),
             one,
             FailureReason::ActionMisfit,
-            &mut snapshots,
+            Runs::Request(Own {
+                snapshots: &mut snapshots,
+                acts: &acts,
+            }),
             deadline,
         )
         .await
@@ -483,9 +570,74 @@ async fn a_capture_keeps_the_page_as_it_stands() {
             },
         ]
     );
-    // Read at once, within the traffic the step was given.
-    assert_eq!(started.elapsed(), Duration::ZERO);
+    // Read at once (the time is the click's pace), within the traffic the step was given.
+    assert!(started.elapsed() <= CLICK_MOST);
     assert!(page.calls().contains(&s("snapshot within 4096")));
+}
+
+/// Each `click`, `type`, `press`, `select` and `move` of a step's own is an act, and each screen its
+/// `scroll` turns the wheel down; a `wait`, a `wait_for` and a `capture` are none.
+#[tokio::test(start_paused = true)]
+async fn each_act_of_a_steps_own_actions_is_told_as_it_begins() {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut page = FakePage::high(1800.0);
+    page.present
+        .lock()
+        .unwrap()
+        .extend(["#go", "#q", "select"].map(s));
+    page.options = vec![(s("de-DE"), s("Deutschland"), s(""))];
+    let sight = &mut FakeSight::resting_at(Instant::now());
+    let mut snapshots = Snapshots::new(usize::MAX, deadline);
+    let counted = Arc::new(CountedActs::default());
+    let acts: Arc<dyn Acts> = counted.clone();
+    let click = Action::Click {
+        selector: s("#go"),
+        optional: false,
+    };
+    for (one, after) in [
+        (Action::Wait { ms: 10 }, 0),
+        (
+            Action::WaitFor {
+                selector: s("#go"),
+                timeout_ms: None,
+                optional: false,
+            },
+            0,
+        ),
+        (Action::Capture { name: s("page") }, 0),
+        (click, 1),
+        (
+            Action::Type {
+                selector: s("#q"),
+                text: s("ab"),
+                optional: false,
+            },
+            2,
+        ),
+        (Action::Press { key: s("Enter") }, 3),
+        (
+            Action::Select {
+                selector: s("select"),
+                value: s("de-DE"),
+                optional: false,
+            },
+            4,
+        ),
+        (Action::Move { x: 1.0, y: 2.0 }, 5),
+        // A page three screens high: two screens down.
+        (Action::Scroll { screens: None }, 7),
+    ] {
+        let own = Runs::Request(Own {
+            snapshots: &mut snapshots,
+            acts: &acts,
+        });
+        let at = Place::of(0);
+        let misfit = FailureReason::ActionMisfit;
+        action(&mut page, sight, at, &one, misfit, own, deadline)
+            .await
+            .unwrap();
+        assert_eq!(counted.began(), after, "{one:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -495,7 +647,7 @@ async fn a_program_takes_no_snapshot() {
         &mut FakePage::default(),
         &mut FakeSight::default(),
         &[Action::Capture { name: s("page1") }],
-        "US",
+        Some(Country::from_static("US")),
         deadline,
     )
     .await
@@ -504,5 +656,51 @@ async fn a_program_takes_no_snapshot() {
         err.message.contains("a program takes no snapshot"),
         "{}",
         err.message
+    );
+}
+
+/// In a loop, an action whose target the page lacks ends its loop; one that does not fit the page
+/// otherwise fails as out of a loop, and an optional one is passed over.
+#[tokio::test(start_paused = true)]
+async fn a_loops_action_whose_target_is_missing_ends_its_loop() {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let in_loop = Place::looped(2, 1, 3);
+    let run_at = |at, one: Action| async move {
+        action(
+            &mut FakePage::with(&["select"]),
+            &mut FakeSight::resting_at(Instant::now()),
+            at,
+            &one,
+            FailureReason::ActionMisfit,
+            Runs::Request(Own {
+                snapshots: &mut Snapshots::new(usize::MAX, deadline),
+                acts: &acts(),
+            }),
+            deadline,
+        )
+        .await
+    };
+    let click = |optional| Action::Click {
+        selector: s("#next"),
+        optional,
+    };
+    let Ok(Ran::Lacked(why)) = run_at(in_loop, click(false)).await else {
+        panic!("a missing target ends the loop");
+    };
+    assert!(why.starts_with("no element matches \"#next\""), "{why}");
+    assert_eq!(run_at(in_loop, click(true)).await.unwrap(), Ran::Done);
+    let out = run_at(Place::of(2), click(false)).await.unwrap_err();
+    assert_eq!(out.reason, FailureReason::ActionMisfit);
+    // The select is there, its option is not: no missing target.
+    let select = Action::Select {
+        selector: s("select"),
+        value: s("de-DE"),
+        optional: false,
+    };
+    let misfit = run_at(in_loop, select).await.unwrap_err();
+    assert!(
+        misfit.message.starts_with("action #2.1 (turn 3) select"),
+        "{}",
+        misfit.message
     );
 }

@@ -1,10 +1,14 @@
-//! The high-entropy user-agent client hints, as a browser sends them.
+//! The high-entropy user-agent client hints, as a browser sends them, and those each origin asked
+//! for during a step ([`AskedHints`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
-use http::HeaderValue;
 use http::header::InvalidHeaderValue;
+use http::{HeaderMap, HeaderName, HeaderValue};
+use nr_shared::site::origin_of;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use super::BrowserIdentity;
 
@@ -103,3 +107,60 @@ impl Hint {
 
 /// What each origin asked for: origin -> hints.
 pub type AskedByOrigin = BTreeMap<String, BTreeSet<Hint>>;
+
+/// The origin of `url` as hints are kept by (scheme, host and port), when it is one a browser sends
+/// hints to.
+fn origin(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    (url.scheme() == "https").then(|| origin_of(&url))
+}
+
+/// What each origin asked for, as a step goes.
+#[derive(Default)]
+pub(crate) struct AskedHints(Mutex<AskedByOrigin>);
+
+impl AskedHints {
+    /// Starting from what a session recorded.
+    pub(crate) fn from(recorded: &AskedByOrigin) -> Self {
+        Self(Mutex::new(recorded.clone()))
+    }
+
+    /// Note what a navigation's response at `url` asked for.
+    pub(crate) fn observe(&self, url: &str, headers: &HeaderMap) {
+        let accept = HeaderName::from_static("accept-ch");
+        if !headers.contains_key(&accept) {
+            return;
+        }
+        let Some(origin) = origin(url) else {
+            return;
+        };
+        let asked: BTreeSet<Hint> = headers
+            .get_all(&accept)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .filter_map(Hint::named)
+            .collect();
+        self.lock().insert(origin, asked);
+    }
+
+    /// The hints to send with a request to `url`.
+    pub(crate) fn for_url(&self, url: &str) -> BTreeSet<Hint> {
+        origin(url)
+            .and_then(|origin| self.lock().get(&origin).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Everything asked so far, for a session bundle.
+    pub(crate) fn recorded(&self) -> AskedByOrigin {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, AskedByOrigin> {
+        self.0.lock().expect("hints lock")
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/interfaces/bundle/hints.rs"]
+mod tests;

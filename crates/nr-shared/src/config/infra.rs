@@ -1,6 +1,6 @@
 //! The top-level keys of the file: infrastructure every service shares.
 
-use crate::telemetry::LogFormat;
+use crate::lifecycle::LogFormat;
 
 /// Top-level keys, in file order.
 pub(super) const KEYS: &[&str] = &[

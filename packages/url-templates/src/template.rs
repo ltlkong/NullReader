@@ -1,6 +1,6 @@
 //! A template: a page's by itself, and two templates of alike pages merged.
 
-use html_markdown::ParsedPage;
+use doc_markdown::ParsedPage;
 
 use crate::shape::{AddressShape, text_of};
 
@@ -41,15 +41,15 @@ impl Template {
     }
 }
 
-/// The template of `page` by itself.
-pub fn of_page(page: &ParsedPage) -> Template {
-    let shape = AddressShape::of(page.url());
-    Template {
+/// The template of `page` by itself; none for a page that has no address.
+pub fn of_page(page: &ParsedPage) -> Option<Template> {
+    let shape = AddressShape::of(page.url()?);
+    Some(Template {
         segments: shape.segments.into_iter().map(Some).collect(),
         names: shape.names,
         fingerprint: page_reading::tag_paths(page),
         pages: 1,
-    }
+    })
 }
 
 /// `older` and `newer` merged, when their shapes are the same and their fingerprints are

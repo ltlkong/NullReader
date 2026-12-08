@@ -2,13 +2,13 @@
 
 use std::fmt;
 
-use nr_shared::machine::{Bytes, Capacity, Machine, Sampler};
+use nr_shared::machine::{Bytes, Capacity, Machine, Sampler, Share};
 
 use crate::engine::heavy::HeavySizes;
 use crate::engine::light::LightSizes;
 
 /// The share of the memory a scraper gives its holdings by default.
-pub(crate) const SHARE: f64 = 0.0625;
+pub(crate) const SHARE: Share = Share::constant(0.0625);
 
 /// What a browser page takes.
 pub(crate) const PAGE_BYTES: u64 = 256 << 20;
@@ -18,8 +18,10 @@ pub(crate) const PAGE_BYTES: u64 = 256 << 20;
 pub struct Holdings {
     /// The loaded session bundles.
     pub bundles: u64,
-    /// The light engine's warm origins.
-    pub warm_origins: u64,
+    /// The visitors' connections the light engine keeps between steps (warm states' and sessions').
+    pub connections: u64,
+    /// The delivered pages waiting to be filed or being filed among their sites' templates.
+    pub filings: u64,
     /// The resource store's resource bodies and agreed heads.
     pub resources: u64,
 }
@@ -29,11 +31,13 @@ impl Holdings {
     pub fn of(machine: &Machine, share: f64) -> Self {
         let all = machine.share(share);
         let bundles = all / 4;
-        let warm_origins = all / 256;
+        let connections = all / 16;
+        let filings = all / 16;
         Self {
             bundles,
-            warm_origins,
-            resources: all - bundles - warm_origins,
+            connections,
+            filings,
+            resources: all - bundles - connections - filings,
         }
     }
 }
@@ -42,12 +46,22 @@ impl fmt::Display for Holdings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "session bundles {}, warm origins {}, resources {}",
+            "session bundles {}, kept connections {}, filings {}, resources {}",
             Bytes(self.bundles),
-            Bytes(self.warm_origins),
+            Bytes(self.connections),
+            Bytes(self.filings),
             Bytes(self.resources)
         )
     }
+}
+
+/// What the delivered pages filed among their sites' templates take.
+#[derive(Debug, Clone)]
+pub struct Filings {
+    /// How many are filed at once.
+    pub at_once: Capacity,
+    /// What the pages waiting to be filed or being filed may weigh in all ([`Holdings::filings`]).
+    pub bytes: u64,
 }
 
 /// Everything a scraper sizes from the machine; the assembly gives the engine theirs.
@@ -56,8 +70,8 @@ pub struct Sizes {
     pub held: Holdings,
     pub heavy: HeavySizes,
     pub light: LightSizes,
-    /// The delivered pages filed at once.
-    pub filings: Capacity,
+    /// The delivered pages filed among their sites' templates.
+    pub filings: Filings,
 }
 
 impl Sizes {
@@ -70,16 +84,15 @@ impl Sizes {
             .max(1);
         Self {
             held,
-            heavy: HeavySizes {
-                pages: sampler.capacity_within(room),
-                room,
-                steps: sampler.capacity(),
-            },
+            heavy: HeavySizes::of(room, sampler),
             light: LightSizes {
                 steps: sampler.capacity(),
-                warm_origins: held.warm_origins,
+                connections: held.connections,
             },
-            filings: sampler.capacity(),
+            filings: Filings {
+                at_once: sampler.capacity(),
+                bytes: held.filings,
+            },
         }
     }
 }
@@ -94,7 +107,7 @@ impl fmt::Display for Sizes {
             pages.current(),
             steps.current(),
             self.light.steps.current(),
-            self.filings.current()
+            self.filings.at_once.current()
         )
     }
 }

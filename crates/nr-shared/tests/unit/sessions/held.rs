@@ -1,3 +1,4 @@
+use crate::model::Country;
 use std::collections::HashMap;
 
 use super::*;
@@ -42,24 +43,27 @@ async fn sessions_are_read_once_then_picked_from_memory_kept_by_changes() {
     ];
     let now = NOW;
     let ask = Ask {
-        country: "US",
+        country: Country::from_static("US"),
         seeds: &seeds,
         exits: Exits::Any,
         now_ms: now,
     };
-    pool.add(SITE, &session("a", &seeds[0], now), None)
+    store
+        .add(SITE, &session("a", &seeds[0], now), None)
         .await
         .unwrap();
     assert_eq!(keys(&pick(&pool, &ask).await), ["a"]);
     assert_eq!(store.reads(), 1, "the origin, at once");
     // What is written from now on is heard, not read.
-    pool.add(SITE, &session("b", &seeds[1], now), None)
+    store
+        .add(SITE, &session("b", &seeds[1], now), None)
         .await
         .unwrap();
     assert_eq!(pick(&pool, &ask).await.usable().len(), 2);
-    pool.discard(SITE, "a").await.unwrap();
+    store.discard(SITE, "a").await.unwrap();
     assert_eq!(keys(&pick(&pool, &ask).await), ["b"]);
-    pool.add(SITE, &session("c", &seeds[0], now), Some("b"))
+    store
+        .add(SITE, &session("c", &seeds[0], now), Some("b"))
         .await
         .unwrap();
     assert_eq!(keys(&pick(&pool, &ask).await), ["c"], "b replaced");
@@ -67,20 +71,26 @@ async fn sessions_are_read_once_then_picked_from_memory_kept_by_changes() {
         ms: 1,
         forgotten_at_ms: now + 1_000_000,
     };
-    pool.set_lifetime(SITE, "us", Some(known)).await.unwrap();
+    store
+        .set_lifetime(SITE, Country::from_static("US"), Some(known))
+        .await
+        .unwrap();
     let later = Ask {
         now_ms: now + 1,
         ..ask
     };
     assert!(pick(&pool, &later).await.usable().is_empty());
-    pool.set_lifetime(SITE, "US", None).await.unwrap();
+    store
+        .set_lifetime(SITE, Country::from_static("US"), None)
+        .await
+        .unwrap();
     assert_eq!(keys(&pick(&pool, &later).await), ["c"]);
     assert_eq!(store.reads(), 1, "never read again");
 }
 
 #[tokio::test]
 async fn successive_requests_for_a_site_spread_over_its_sessions() {
-    let (pool, _) = pool().await;
+    let (pool, store) = pool().await;
     let seeds = [
         seed("isp-1", ProxyKind::Isp, None),
         seed("isp-2", ProxyKind::Isp, None),
@@ -88,12 +98,13 @@ async fn successive_requests_for_a_site_spread_over_its_sessions() {
     ];
     let now = NOW;
     for (key, seed) in ["a", "b", "c"].iter().zip(&seeds) {
-        pool.add(SITE, &session(key, seed, now), None)
+        store
+            .add(SITE, &session(key, seed, now), None)
             .await
             .unwrap();
     }
     let ask = Ask {
-        country: "US",
+        country: Country::from_static("US"),
         seeds: &seeds,
         exits: Exits::Any,
         now_ms: now,
@@ -111,20 +122,22 @@ async fn successive_requests_for_a_site_spread_over_its_sessions() {
 
 #[tokio::test]
 async fn a_deleted_seeds_sessions_leave_the_pool() {
-    let (pool, _) = pool().await;
+    let (pool, store) = pool().await;
     let seeds = [
         seed("isp-1", ProxyKind::Isp, None),
         seed("isp-2", ProxyKind::Isp, None),
     ];
     let now = NOW;
-    pool.add(SITE, &session("a", &seeds[0], now), None)
+    store
+        .add(SITE, &session("a", &seeds[0], now), None)
         .await
         .unwrap();
-    pool.add(SITE, &session("b", &seeds[1], now), None)
+    store
+        .add(SITE, &session("b", &seeds[1], now), None)
         .await
         .unwrap();
     assert_eq!(pool.of(SITE).await.unwrap().len(), 2);
-    assert_eq!(pool.exit_gone("isp-1").await.unwrap(), 1);
+    assert_eq!(store.exit_gone("isp-1").await.unwrap(), 1);
     let left = pool.of(SITE).await.unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].storage_key(), "b");
@@ -133,26 +146,30 @@ async fn a_deleted_seeds_sessions_leave_the_pool() {
 /// A lifetime is the site's for the tasks of one country.
 #[tokio::test]
 async fn a_lifetime_holds_for_its_country_alone() {
-    let (pool, _) = pool().await;
+    let (pool, store) = pool().await;
     let seeds = [seed("isp", ProxyKind::Isp, None)];
-    pool.add(SITE, &session("a", &seeds[0], NOW), None)
+    store
+        .add(SITE, &session("a", &seeds[0], NOW), None)
         .await
         .unwrap();
     let known = KnownLifetime {
         ms: 1_000,
         forgotten_at_ms: NOW + 1_000_000,
     };
-    pool.set_lifetime(SITE, "DE", Some(known)).await.unwrap();
+    store
+        .set_lifetime(SITE, Country::from_static("DE"), Some(known))
+        .await
+        .unwrap();
     let at = |country| Ask {
         country,
         seeds: &seeds,
         exits: Exits::Any,
         now_ms: NOW + 1_000,
     };
-    let de = pick(&pool, &at("de")).await;
+    let de = pick(&pool, &at(Country::from_static("DE"))).await;
     assert!(de.usable().is_empty(), "as old as it lives for DE");
     assert_eq!(de.lifetime_ms, Some(1_000));
-    let us = pick(&pool, &at("US")).await;
+    let us = pick(&pool, &at(Country::from_static("US"))).await;
     assert_eq!(keys(&us), ["a"], "not measured for US");
     assert_eq!(us.lifetime_ms, None);
 }

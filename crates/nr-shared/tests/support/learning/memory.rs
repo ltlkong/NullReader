@@ -6,8 +6,10 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use nr_shared::bus::{BusError, Hear, Heard};
-use nr_shared::learning::{Changed, Counted, LearningStore, Level, Of, VENDOR_FIELD, levels};
+use nr_shared::learning::{
+    Changed, Counted, Counts, LearningStore, Level, Of, Row, VENDOR_FIELD, at_vendor, levels,
+};
+use nr_shared::stores::{BusError, Hear, Heard};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -31,13 +33,14 @@ impl std::fmt::Debug for MemoryLearningStore {
 }
 
 impl MemoryLearningStore {
-    /// Add what one step counted, at `now_ms`, as the Valkey store's count does.
+    /// Add what one step counted, at `now_ms`, as the Valkey store's count does: at its levels,
+    /// and at its site's vendor, the one its page named, else the one its origin last had.
     pub fn count(&self, counted: &Counted, now_ms: u64) {
         let day = now_ms / DAY_MS;
         let mut state = self.state.lock().unwrap();
         let mut said = Vec::new();
-        if let Some(vendor) = &counted.vendor {
-            let of = Of::VendorOf(counted.site.origin.clone());
+        let of = Of::VendorOf(counted.site.origin.clone());
+        let vendor = if let Some(vendor) = &counted.vendor {
             state
                 .levels
                 .entry(of.clone())
@@ -48,26 +51,45 @@ impl MemoryLearningStore {
                 field: VENDOR_FIELD.to_string(),
                 value: vendor.clone(),
             });
+            Some(vendor.clone())
+        } else {
+            state
+                .levels
+                .get(&of)
+                .and_then(|fields| fields.get(VENDOR_FIELD))
+                .cloned()
+        };
+        let mut counts = levels(counted);
+        if let Some(vendor) = vendor {
+            counts.push((Of::Vendor(vendor), at_vendor(counted)));
         }
-        for (of, rows) in levels(counted) {
-            for (row, counts) in rows {
-                for (counter, by) in counts.counted() {
-                    let field = format!("{} {day} {}", row.stored(), counter.as_str());
-                    let by = by.round() as i64;
-                    let fields = state.levels.entry(of.clone()).or_default();
-                    let was: i64 = fields.get(&field).map_or(0, |v| v.parse().unwrap());
-                    fields.insert(field.clone(), (was + by).to_string());
-                    said.push(Changed {
-                        of: of.clone(),
-                        field,
-                        value: by.to_string(),
-                    });
-                }
-            }
+        for (of, rows) in counts {
+            state.add(&of, &rows, day, &mut said);
         }
         for change in said {
             for hear in &mut state.followers {
                 hear(Heard::Change(change.clone()));
+            }
+        }
+    }
+}
+
+impl State {
+    /// Add `rows` to the level `of` on `day`, saying each field's total in `said`.
+    fn add(&mut self, of: &Of, rows: &[&(Row, Counts)], day: u64, said: &mut Vec<Changed>) {
+        for (row, counts) in rows {
+            for (counter, by) in counts.counted() {
+                let field = format!("{} {day} {}", row.stored(), counter.as_str());
+                let by = by.round() as i64;
+                let fields = self.levels.entry(of.clone()).or_default();
+                let was: i64 = fields.get(&field).map_or(0, |v| v.parse().unwrap());
+                let total = (was + by).to_string();
+                fields.insert(field.clone(), total.clone());
+                said.push(Changed {
+                    of: of.clone(),
+                    field,
+                    value: total,
+                });
             }
         }
     }

@@ -74,7 +74,7 @@ pub fn rules_of(dirs: &[PathBuf]) -> Result<UrlRules, String> {
             let folder = dir.ancestors().nth(2).and_then(Path::file_name);
             Ok(NamedSet {
                 name: folder.map_or("set".into(), |n| n.to_string_lossy().into_owned()),
-                docs: read_dir(dir)?,
+                files: read_dir(dir)?,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;

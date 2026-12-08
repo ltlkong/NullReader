@@ -1,10 +1,11 @@
 use super::*;
+use crate::model::Country;
 use crate::model::{ExitPlace, GeoPoint, ProxyKind};
 
 #[test]
 fn stored_plan_keeps_proxy_id_and_kind_but_not_the_url() {
     let place = ExitPlace {
-        country: Some("DE".into()),
+        country: Some(Country::from_static("DE")),
         timezone: Some("Europe/Berlin".into()),
         location: Some(GeoPoint {
             latitude: 52.52,
@@ -17,19 +18,22 @@ fn stored_plan_keeps_proxy_id_and_kind_but_not_the_url() {
             template: None,
         },
         steps: vec![Step {
+            sheets: false,
             id: 0,
             scraper: ScraperKind::parse("light-a").unwrap(),
             class: crate::model::EngineClass::Light,
             late_after_ms: None,
+            exit_late_after_ms: None,
             proxy: Some(ProxyRef {
                 id: "isp1".into(),
                 kind: ProxyKind::Isp,
                 sticky_ms: None,
                 url: Some("http://user:secret@p.example:8080".into()),
-                market: Some("DE".into()),
+                market: Some(Country::from_static("DE")),
                 place: Some(place.clone()),
                 group: Some("isp".into()),
                 exit_ip: Some("198.51.100.4".into()),
+                token: None,
             }),
             route: crate::model::Route::New,
             capture_session: false,

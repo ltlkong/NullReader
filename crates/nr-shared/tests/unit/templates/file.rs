@@ -49,7 +49,7 @@ struct Origin {
 
 impl Origin {
     fn file(&mut self, page: &Template, now_ms: u64) -> StoredTemplate {
-        let filed = filed(&self.held, page, now_ms);
+        let filed = filed("https://a.example", &self.held, page, now_ms);
         self.held.apply(self.held.version + 1, &filed);
         filed
     }
@@ -96,17 +96,11 @@ fn a_page_by_itself_is_a_template_kept_a_day() {
 fn a_merged_template_is_kept_a_week_and_keeps_its_id() {
     let mut forum = Origin::default();
     let first = forum.file(
-        &thread(
-            "https://forum.example/r/jobs/comments/1abc/a_title/",
-            1,
-        ),
+        &thread("https://forum.example/r/jobs/comments/1abc/a_title/", 1),
         NOW,
     );
     let merged = forum.file(
-        &thread(
-            "https://forum.example/r/campus/comments/1abd/another/",
-            2,
-        ),
+        &thread("https://forum.example/r/campus/comments/1abd/another/", 2),
         NOW + 1_000,
     );
     assert_eq!(merged.id, first.id, "what is learned under it stays");
@@ -192,7 +186,36 @@ fn no_two_templates_of_an_origin_are_named_alike() {
 #[test]
 fn two_filers_of_one_page_at_one_version_name_it_alike() {
     let held = OriginTemplates::default();
-    let one = filed(&held, &thread("https://a.example/p/1/", 1), NOW);
-    let other = filed(&held, &thread("https://a.example/p/1/", 1), NOW + 5);
+    let one = filed(
+        "https://a.example",
+        &held,
+        &thread("https://a.example/p/1/", 1),
+        NOW,
+    );
+    let other = filed(
+        "https://a.example",
+        &held,
+        &thread("https://a.example/p/1/", 1),
+        NOW + 5,
+    );
     assert_eq!(one.id, other.id);
+}
+
+#[test]
+fn one_home_page_filed_on_two_origins_gets_two_ids() {
+    let held = OriginTemplates::default();
+    let one = filed(
+        "https://a.example",
+        &held,
+        &thread("https://a.example/", 1),
+        NOW,
+    );
+    let other = filed(
+        "https://b.example",
+        &held,
+        &thread("https://b.example/", 1),
+        NOW,
+    );
+    assert_eq!(one.template.text(), other.template.text());
+    assert_ne!(one.id, other.id);
 }

@@ -4,10 +4,10 @@ use async_trait::async_trait;
 
 use super::conn::Kv;
 use super::keys;
-use crate::bus::BusError;
 use crate::element_traces::{
     ElementTrace, ElementTraceStore, KeptElement, KeptTrace, LearnedElement, Presence,
 };
+use crate::stores::BusError;
 
 /// The fields of a selector at a place, in this order: its trace, then its presence flags.
 const PARTS: [&str; 3] = ["trace", "missed", "optional"];

@@ -6,8 +6,10 @@
 #   selectors  CSS selectors: an element one of them matches
 #   names      what is named, each with its names: `<named>: [<name>, ...]`
 # A selector list is where a part of a page is written, once: a rule reads it by its id,
-# `seen: { list: <id> }` in the pass and `list('<id>')` in an XPath expression; the in-page
-# probe reads `page-frame` and `declared-loaders`.
+# `seen: { list: <id> }` or `empty: { list: <id> }` in the pass and `list('<id>')` in an
+# XPath expression; the in-page probe reads `page-frame` and `declared-loaders`. A selector
+# list of another id is the rules' own, as a condition of conditions.yaml is: a part a rule's
+# sign and its decision both find (2026-12-08: logic fix).
 # (see seed/scraper/judge/rules.yaml for what a seed directory holds)
 
 # What the markup hides with the element itself and all it holds: nothing of it is shown.
@@ -24,9 +26,10 @@
     - 'dialog:not([open])'
     - '[popover]:not(dialog)'
 # Elements whose content is not shown though the element is: templates kept for later (a
-# declarative shadow root's content is drawn).
+# declarative shadow root's content is drawn), written once (`&kept-templates`) for
+# parked-content too.
 - id: unshown-content
-  selectors: ['template:not([shadowrootmode]):not([shadowroot])']
+  selectors: [&kept-templates 'template:not([shadowrootmode]):not([shadowroot])']
 
 # The page's main content: `main_shown_text` counts the shown text in it.
 - id: main-content
@@ -67,6 +70,57 @@
     - '[role=progressbar]:not([aria-valuenow])'
     - 'progress:not([value])'
 
+# --- The parts of a page the rules find, each where a rule's sign and its decision both find
+# it (rules.yaml): read by no part of the judge but the rules (2026-12-08: logic fix).
+
+# A rating's or a review count's link with no destination (review-preview-undrawn).
+- id: review-count-links
+  selectors:
+    - 'a[href="#"][itemprop~="ratingCount" i]'
+    - 'a[href="#"][itemprop~="reviewCount" i]'
+# An element whose address asks for a next part: a parameter of a cursor, an offset or a page
+# (next-part-named).
+- id: next-part-sources
+  selectors:
+    - '[src*="?after=" i]'
+    - '[src*="&after=" i]'
+    - '[src*="?before=" i]'
+    - '[src*="&before=" i]'
+    - '[src*="?cursor=" i]'
+    - '[src*="&cursor=" i]'
+    - '[src*="?offset=" i]'
+    - '[src*="&offset=" i]'
+    - '[src*="?page=" i]'
+    - '[src*="&page=" i]'
+# A part streamed after the page, its template or its hidden segment (streamed-part-unplaced).
+- id: streamed-parts
+  selectors: ['template[for]', 'div[hidden][id^="S:"]']
+# An inline script of JSON data, not JSON-LD (content-in-data, list-ids-undrawn).
+- id: data-scripts
+  selectors: ['script[type*="json" i]:not([src]):not([type*="ld+json" i])']
+# What holds no text to read: scripts, style sheets, noscripts and templates, left out of the
+# text the conditions count (conditions.yaml: language-chooser, parked-words,
+# parked-hidden-words; main-unrevealed).
+- id: no-text-to-read
+  selectors: [script, style, noscript, template]
+# A component that carries its data in an attribute (conditions.yaml: components).
+- id: prop-components
+  selectors: ['[props]', '[data-props]', '[data-react-props]']
+# A list or a table, which a template may stamp the rows of (list-unstamped).
+- id: list-containers
+  selectors: [table, tbody, ul, ol]
+# A table with an id, which a script may fill (table-rows-undrawn).
+- id: tables-with-ids
+  selectors: ['table[id]']
+# A figure, or a chart's mount point (figure-undrawn).
+- id: figure-mounts
+  selectors: [figure, 'div[data-chart]', 'div[data-plot]', 'div[class*="plotly-graph-div"]']
+# The tab a page opens, and a tab's panel (open-tab-empty).
+- id: open-tabs
+  selectors: ['[role=tab][aria-selected=true]']
+- id: tab-panels
+  selectors: ['[role=tabpanel]']
+
 # An input or textarea whose name or id says this is a captcha's: no field a visitor fills.
 - id: captcha-field-names
   words: [captcha]
@@ -86,7 +140,7 @@
 # Where a page keeps content for later: `parked_text` counts the text in these (a template
 # kept for later, an element the markup marks hidden), and `parked-words` the words.
 - id: parked-content
-  selectors: ['template:not([shadowrootmode]):not([shadowroot])', '[hidden]']
+  selectors: [*kept-templates, '[hidden]']
 # A list of ids in a page's JSON data (`data_lists_ids`): four ids on end, as a list of ids
 # is written.
 - id: id-list-json

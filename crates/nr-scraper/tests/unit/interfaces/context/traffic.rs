@@ -57,3 +57,14 @@ fn clones_share_one_count() {
     assert_eq!(traffic.bytes(), 10);
     assert!(traffic.is_spent());
 }
+
+#[test]
+fn what_is_left_is_what_it_was_given_less_what_crossed() {
+    let traffic = Traffic::new(100);
+    assert_eq!(traffic.left(), Some(100));
+    traffic.cross(30);
+    assert_eq!(traffic.left(), Some(70));
+    traffic.cross(90);
+    assert_eq!(traffic.left(), Some(0));
+    assert_eq!(Traffic::default().left(), None);
+}

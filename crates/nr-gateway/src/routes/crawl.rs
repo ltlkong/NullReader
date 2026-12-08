@@ -9,6 +9,7 @@ use crate::app::AppState;
 #[utoipa::path(
     post,
     path = paths::CRAWL,
+    operation_id = "crawl",
     tag = "Crawl",
     summary = "Crawl a site from a page",
     description = "Creates a crawl: it collects the page `url` and the pages of its site found from it, by \
@@ -34,7 +35,7 @@ use crate::app::AppState;
             body = TaskView,
             headers(("Location" = String, description = "`/v1/tasks/{task_id}`"))
         ),
-        (status = 400, description = "The request is not valid: `invalid_url`, `forbidden_host`, `refused_url`, `invalid_formats`, `invalid_limit` (`limit` outside 1 to 1,000), `invalid_patterns` (`include` or `exclude` holding more than 50 patterns, one not of 1 to 1,000 characters, or one that does not compile; the message says which and why), `invalid_under` (`under` is not `url` itself or a level above it on its host; the message lists the levels), `invalid_country`, or `invalid_body` (the body is not valid JSON, or does not fit the schema: a field missing, of the wrong type, or one the schema does not have).", body = ErrorBody),
+        (status = 400, description = "The request is not valid: `invalid_url`, `forbidden_host`, `refused_url`, `invalid_formats`, `invalid_limit` (`limit` outside 1 to 1,000), `invalid_patterns` (`include` or `exclude` holding more than 50 patterns, one not of 1 to 1,000 characters, or one that does not compile; the message says which and why), `invalid_under` (`under` is not `url` itself or a level above it on its host; the message lists the levels), `invalid_timeout` (`timeout_ms` outside 1 to 3,600,000), `invalid_country`, or `invalid_body` (the body is not valid JSON, or does not fit the schema: a field missing, of the wrong type, or one the schema does not have).", body = ErrorBody),
         (status = 413, description = "The request body is too large (`body_too_large`).", body = ErrorBody),
         (status = 415, description = "The body is not `application/json` (`unsupported_media_type`).", body = ErrorBody),
         (status = 422, description = "With `sync: true`, the crawl failed because its start page failed by the request itself, its failure blamed on the `request`, among them a start page the site's robots.txt disallows (task shape with `status: failed`).", body = TaskView),

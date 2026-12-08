@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::Registration;
-use crate::bus::{BusError, Hear};
 use crate::model::ScraperStatus;
+use crate::stores::{BusError, Hear};
 
 /// What an instance says to the registry's followers.
 #[derive(Debug, Clone, Serialize, Deserialize)]

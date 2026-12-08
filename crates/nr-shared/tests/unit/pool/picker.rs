@@ -6,8 +6,8 @@ use futures::FutureExt;
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::bus::{BusError, Hear};
 use crate::pool::{ItemState, MemoryPoolStore, PoolItem};
+use crate::stores::{BusError, Hear};
 
 /// What the picker's claims are made on: an in-memory pool's pool `p`.
 trait Claims {

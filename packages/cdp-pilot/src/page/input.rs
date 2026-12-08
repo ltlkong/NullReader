@@ -43,16 +43,6 @@ fn appears(selector: &str) -> String {
     )
 }
 
-/// The element brought into view, and the middle of its box in viewport coordinates.
-fn middle(selector: &str) -> String {
-    format!(
-        "(() => {{ const e = document.querySelector({}); if (!e) return null; \
-         e.scrollIntoViewIfNeeded(true); const r = e.getBoundingClientRect(); \
-         return [r.left + r.width / 2, r.top + r.height / 2, r.width, r.height]; }})()",
-        literal(selector)
-    )
-}
-
 /// Choose the option whose value is `value` of the `<select>` `selector` matches.
 fn choose(selector: &str, value: &str) -> String {
     format!(
@@ -112,23 +102,6 @@ impl Page {
             .await
     }
 
-    /// Move to `(x, y)` and press and release the left button there.
-    ///
-    /// # Errors
-    /// [`Error::Transport`] when the connection is gone, [`Error::Timeout`] when the browser does
-    /// not answer in time, [`Error::Unsupported`] when it does not implement
-    /// `Input.dispatchMouseEvent`, [`Error::Refused`] when it refuses an event.
-    pub async fn click_at(&self, x: f64, y: f64) -> Result<()> {
-        for kind in [
-            DispatchMouseEventType::MouseMoved,
-            DispatchMouseEventType::MousePressed,
-            DispatchMouseEventType::MouseReleased,
-        ] {
-            self.send(mouse(kind, x, y)).await?;
-        }
-        Ok(())
-    }
-
     /// Press the left button at `(x, y)` and keep it down.
     ///
     /// # Errors
@@ -162,38 +135,6 @@ impl Page {
         wheel.delta_x = Some(dx);
         wheel.delta_y = Some(dy);
         self.send(wheel).await
-    }
-
-    /// The box of the element `selector` matches, brought into view first; none when nothing
-    /// matches.
-    ///
-    /// # Errors
-    /// A selector that is not one is [`Error::Script`].
-    pub async fn element_box(&self, selector: &str) -> Result<Option<ElementBox>> {
-        let found: Option<(f64, f64, f64, f64)> = self.in_world(&middle(selector)).await?;
-        Ok(found.map(|(x, y, width, height)| ElementBox {
-            x,
-            y,
-            width,
-            height,
-        }))
-    }
-
-    /// Click the middle of the element `selector` matches, as a person does.
-    ///
-    /// # Errors
-    /// [`Error::Element`] when no element matches `selector`, or it has no box to click.
-    pub async fn click(&self, selector: &str) -> Result<()> {
-        let found = self
-            .element_box(selector)
-            .await?
-            .ok_or_else(|| Error::Element(format!("no element matches {selector:?}")))?;
-        if found.width <= 0.0 || found.height <= 0.0 {
-            return Err(Error::Element(format!(
-                "element {selector:?} has no box to click"
-            )));
-        }
-        self.click_at(found.x, found.y).await
     }
 
     /// Type `text` into whatever has the focus.

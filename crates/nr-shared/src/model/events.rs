@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Ended, EngineClass, Failure, Plan, ProxyRef, RouteState, ScraperKind, SessionRef, StepId,
-    StepRecord, TaskEnd, TaskId, TaskResult, TaskSpec,
+    CheckId, Country, Ended, EngineClass, Failure, Plan, ProxyRef, RouteState, ScraperKind,
+    SessionRef, StepId, StepRecord, TaskEnd, TaskId, TaskResult, TaskSpec,
 };
 
 /// Published on `keys::CH_TASK_ENDED` for every task once Postgres holds it finished and its live
@@ -16,7 +16,7 @@ pub struct TaskEnded {
     /// `scheme://host[:port]` of it: the site, as the session pool keeps its sessions.
     pub origin: String,
     /// The task's country ([`TaskSpec::country`]).
-    pub country: String,
+    pub country: Country,
     /// When the task was accepted (unix ms, [`TaskSpec::created_at_ms`]).
     pub created_at_ms: u64,
     /// How it ended ([`TaskResult::status`]).
@@ -46,9 +46,6 @@ pub struct EndedStep {
     pub class: EngineClass,
     /// When its scraper claimed it ([`StepRecord::claimed_at_ms`]).
     pub claimed_at_ms: u64,
-    /// From its claim until it had the page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub page_ms: Option<u64>,
     /// Succeeded with its page judged whole ([`StepRecord::whole`]).
     pub whole: bool,
     /// Why it did not succeed ([`StepRecord::failure`]); none when it did.
@@ -59,6 +56,10 @@ pub struct EndedStep {
     pub session: Option<EndedSession>,
     /// What it was to the site as it ran ([`StepRecord::state`]).
     pub state: RouteState,
+    /// The check a document of it showed before a later one opened as its page
+    /// ([`StepRecord::passed_check`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_check: Option<CheckId>,
     /// The kind that captured the session it captured ([`StepRecord::session_captured`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured: Option<ScraperKind>,
@@ -71,62 +72,56 @@ pub struct EndedSession {
     pub session: SessionRef,
     /// The country the step's exit comes out in ([`ProxyRef::country`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub country: Option<String>,
+    pub country: Option<Country>,
 }
 
 impl TaskEnded {
     /// The task `spec` ended as `held` (what Postgres holds), after the steps of `plan` reported
-    /// `attempts`, `winner` having won it.
+    /// `attempts`, `winner` having won it; none for a task with no address (a parse task), which
+    /// has no site to tell of.
     pub fn of(
         spec: &TaskSpec,
         plan: Option<&Plan>,
         attempts: &[StepRecord],
         winner: Option<StepId>,
         held: &TaskResult,
-    ) -> Self {
+    ) -> Option<Self> {
+        let (url, origin) = (spec.url.clone()?, spec.origin.clone()?);
         let mut steps: Vec<EndedStep> = attempts
             .iter()
             .filter_map(|a| {
                 let step = plan?.step(a.step_id)?;
                 let session = step.route.session().map(|session| EndedSession {
                     session: session.clone(),
-                    country: step
-                        .proxy
-                        .as_ref()
-                        .and_then(ProxyRef::country)
-                        .map(str::to_string),
+                    country: step.proxy.as_ref().and_then(ProxyRef::country),
                 });
                 Some(EndedStep {
                     step_id: a.step_id,
                     scraper: a.scraper.clone(),
                     class: step.class,
                     claimed_at_ms: a.claimed_at_ms,
-                    page_ms: a
-                        .timings
-                        .ttfb_ms
-                        .zip(a.timings.hold_ms)
-                        .map(|(to, held)| to + held),
                     whole: a.whole(),
                     failure: a.failure.clone(),
                     session,
                     state: a.state,
+                    passed_check: a.passed_check.clone(),
                     captured: a.session_captured.as_ref().map(|s| s.scraper.clone()),
                 })
             })
             .collect();
         steps.sort_by_key(|s| s.step_id);
-        Self {
+        Some(Self {
             task_id: spec.id,
-            url: spec.url.clone(),
-            origin: spec.origin.clone(),
-            country: spec.country.clone(),
+            url,
+            origin,
+            country: spec.country,
             created_at_ms: spec.created_at_ms,
             status: held.status(),
             total_ms: held.total_ms(),
             winner: winner.filter(|_| held.status() == Ended::Success),
             steps,
             ended: held.failure().map(|(_, ended)| ended.clone()),
-        }
+        })
     }
 
     /// The step that won the task, when it succeeded.

@@ -8,33 +8,37 @@
 //! Use a scratch Valkey database: its bundle timetable is deleted.
 
 use bytes::Bytes;
-use nr_shared::held::budget::SiteHoldings;
-use nr_shared::model::ExitBinding;
 use nr_shared::model::{
     ProxyKind, ProxyRef, ScraperKind, SessionRef, SiteKeys, StepRecord, TaskResult,
 };
 use nr_shared::sessions::PooledSession;
-use nr_shared::storage_key;
 use nr_shared::stores::Stores;
 use nr_shared::time::Clock;
 use nr_shared::valkey::Kv;
 use nr_shared::valkey::keys;
-use uuid::Uuid;
 
 use super::bundles::{self, Stored, delete};
-use super::{HeldSessions, SESSION_TYPE};
+use super::{SESSION_TYPE, SessionBundles};
 use crate::services::storage::memory::{artifact, fixture, holds};
 use nr_shared::records as tasks;
 use nr_testing::records::{NOTE_WRITES, Scratch, snapshot, spec, succeeded, writes};
-
-/// What the holders built here are given.
-const HELD: SiteHoldings = SiteHoldings::of(1 << 26);
 
 async fn valkey() -> Kv {
     let url = std::env::var("NR_SESSIONS_SMOKE_VALKEY").expect("NR_SESSIONS_SMOKE_VALKEY");
     let kv = Kv::connect(&url).await.unwrap();
     kv.clear_keys(&[&keys::timetable(bundles::TIMETABLE)]).await;
     kv
+}
+
+/// The bundle timetable's entries due at `now_ms`, taken out.
+async fn taken(timetable: &dyn nr_shared::sched::TimetableStore, now_ms: u64) -> Vec<Stored> {
+    timetable
+        .take_due(now_ms, 10, None)
+        .await
+        .unwrap()
+        .iter()
+        .map(|entry| serde_json::from_str(entry).unwrap())
+        .collect()
 }
 
 fn body() -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Unpin {
@@ -48,13 +52,13 @@ async fn a_bundle_is_stored_under_its_scrapers_key_and_deleted_when_it_expires()
 
     let kv = valkey().await;
     let fx = fixture(&["l1", "l2"], false);
-    let pool = HeldSessions::new(
+    let pool = SessionBundles::new(
         fx.storage.clone(),
         &Stores::on(kv.clone(), Clock::simulated(T)),
     );
 
     // The scraper that captured the session made the key.
-    let key = storage_key::session(T);
+    let key = nr_shared::storage::key::session(T);
     let stored = pool.store(&key, 60_000, body()).await.unwrap();
     assert_eq!(stored.storage_key, key);
     assert_eq!(stored.expires_at_ms, T + 60_000);
@@ -63,16 +67,16 @@ async fn a_bundle_is_stored_under_its_scrapers_key_and_deleted_when_it_expires()
     let blob = fx.storage.open(&key).await.unwrap().expect("stored");
     assert_eq!(blob.content_type, SESSION_TYPE);
     // Only a session bundle's key is taken.
-    let not_a_bundle = artifact(Uuid::now_v7(), 0);
+    let not_a_bundle = artifact(nr_shared::time::Clock::Wall.new_id(), 0);
     assert!(pool.store(&not_a_bundle, 60_000, body()).await.is_err());
 
     // Its expiry is in the timetable from when it was stored.
     let timetable = Stores::on(kv.clone(), Clock::Wall).timetable(bundles::TIMETABLE);
     assert_eq!(timetable.earliest().await.unwrap(), Some(T + 60_000));
-    let early: Vec<Stored> = timetable.pop_due(T + 59_999, 10).await.unwrap();
+    let early: Vec<Stored> = taken(timetable.as_ref(), T + 59_999).await;
     assert!(early.is_empty());
     // At its expiry it is deleted, and nothing is left to wait for.
-    let due: Vec<Stored> = timetable.pop_due(T + 60_000, 10).await.unwrap();
+    let due: Vec<Stored> = taken(timetable.as_ref(), T + 60_000).await;
     assert_eq!(
         due,
         [Stored {
@@ -95,17 +99,17 @@ async fn a_task_that_captured_a_session_writes_postgres_twice() {
     let fx = fixture(&["l1"], false);
     // The worker's storage with the task database behind it, as it runs.
     let storage = crate::services::storage::StorageService::new(fx.storage.storages().clone());
-    let pool = HeldSessions::new(storage.clone(), &Stores::on(kv.clone(), Clock::Wall));
+    let pool = SessionBundles::new(storage.clone(), &Stores::on(kv.clone(), Clock::Wall));
 
     // 1. The planner creates the task.
-    let id = Uuid::now_v7();
+    let id = nr_shared::time::Clock::Wall.new_id();
     let spec = spec(id);
     tasks::insert(&pg.db, &spec).await.unwrap();
 
     // While it runs: the browser step captures a session, makes the bundle's key and hands it to
     // the worker with the bundle...
     let kind = ScraperKind::parse("heavy-a").unwrap();
-    let key = storage_key::session(Clock::Wall.now_ms());
+    let key = nr_shared::storage::key::session(Clock::Wall.now_ms());
     let stored = pool.store(&key, 600_000, body()).await.unwrap();
     let captured = SessionRef {
         storage_key: stored.storage_key,
@@ -116,27 +120,21 @@ async fn a_task_that_captured_a_session_writes_postgres_twice() {
     };
     // ...the step wins, and its session joins the pool with its exit...
     let site = SiteKeys {
-        origin: spec.origin.clone(),
+        origin: spec.origin.clone().unwrap(),
         template: None,
     };
-    let exit = ExitBinding {
-        proxy: ProxyRef {
-            id: "local".into(),
-            kind: ProxyKind::Local,
-            sticky_ms: None,
-            url: None,
-            market: None,
-            place: None,
-            group: None,
-            exit_ip: None,
-        },
-        bound_at_ms: Clock::Wall.now_ms(),
+    let exit = ProxyRef {
+        id: "local".into(),
+        kind: ProxyKind::Local,
+        sticky_ms: None,
+        url: None,
+        market: None,
+        place: None,
+        group: None,
+        exit_ip: None,
+        token: None,
     };
-    let sessions = nr_shared::sessions::HeldSessions::new(
-        Stores::on(kv.clone(), Clock::Wall).sessions(),
-        Clock::Wall,
-        &HELD,
-    );
+    let sessions = Stores::on(kv.clone(), Clock::Wall).sessions();
     sessions
         .add(
             &site.origin,

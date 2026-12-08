@@ -12,17 +12,22 @@
 //! The fingerprint comes from the first fresh connection, headers and
 //! report from the second (a secure context, needed for client hints).
 //!
+//! The measurement is made for a step: the first after a browser start,
+//! and after a failed one the next that needs the identity. It runs in the
+//! background, beside that step, bounded by its deadline alone: it wakes on
+//! the page's events and the endpoint's captures, no wait of its own.
+//!
 //! On failure the browser still serves steps but session capture fails
 //! with the reason; the next step that needs the identity retries.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use nr_shared::error::chain;
 use nr_shared::model::{Delivers, Loads, Route, ScrapeJob, SiteKeys, TaskId};
+use nr_shared::time::Clock;
 use tokio::time::Instant;
 
 use super::Browser;
@@ -32,10 +37,6 @@ use crate::interfaces::bundle::{BrowserIdentity, BrowserReport, Transport};
 use crate::interfaces::{EngineNotes, FetchContext, Traffic};
 use crate::net::capture::{Captured, Endpoint, Reply};
 
-/// The whole measurement, browser page included.
-const TIMEOUT: Duration = Duration::from_secs(20);
-/// Each of its two navigations.
-const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(10);
 const COOKIE: &str = "nr_measure=1";
 
 /// A measurement under way or done: the identity, or why there is none.
@@ -56,10 +57,18 @@ impl<B: Browser> Measurements<B> {
     }
 
     /// The measurement of browser `generation`, started in the background
-    /// when this is the first ask for it, or when the last one failed and
-    /// the asker `needs` the identity. Awaiting it waits for it to end; an
-    /// error: it failed (logged), or `generation` is no longer the browser.
-    pub(super) fn of(&self, generation: u64, needs: bool) -> Pending {
+    /// for the asking step when this is the first ask for it, or when the
+    /// last one failed and the step `needs` the identity, bounded by the
+    /// step's `deadline`, the time read by its `clock`. Awaiting it waits
+    /// for it to end; an error: it failed (logged), or `generation` is no
+    /// longer the browser.
+    pub(super) fn of(
+        &self,
+        generation: u64,
+        needs: bool,
+        deadline: Instant,
+        clock: Clock,
+    ) -> Pending {
         let mut current = self.current.lock().expect("current lock");
         match &*current {
             Some((measured, pending))
@@ -77,7 +86,9 @@ impl<B: Browser> Measurements<B> {
             }
             _ => {}
         }
-        let pending = measure(self.browser.clone(), generation).boxed().shared();
+        let pending = measure(self.browser.clone(), generation, deadline, clock)
+            .boxed()
+            .shared();
         tokio::spawn(pending.clone());
         *current = Some((generation, pending.clone()));
         pending
@@ -87,11 +98,13 @@ impl<B: Browser> Measurements<B> {
 async fn measure<B: Browser>(
     browser: Arc<B>,
     generation: u64,
+    deadline: Instant,
+    clock: Clock,
 ) -> Result<Arc<BrowserIdentity>, String> {
     let started = Instant::now();
-    let measured = tokio::time::timeout(TIMEOUT, run(&*browser, generation))
+    let measured = tokio::time::timeout_at(deadline, run(&*browser, generation, deadline, clock))
         .await
-        .unwrap_or_else(|_| Err(format!("not done within {TIMEOUT:?}")));
+        .unwrap_or_else(|_| Err("not done by the deadline of the step it was made for".into()));
     let took_ms = started.elapsed().as_millis() as u64;
     match measured {
         Ok(identity) => {
@@ -119,9 +132,9 @@ async fn measure<B: Browser>(
 
 /// The measurement page's step: no proxy, nothing replayed or captured,
 /// its traffic counted with no limit (nothing of it crosses an exit; the
-/// job's own limit is not read), and no market (nothing acts on its page).
-fn context(url: &str) -> FetchContext {
-    let deadline = Instant::now() + TIMEOUT;
+/// job's own limit is not read), and no market (nothing acts on its page);
+/// its deadline and clock the step's it is made for.
+fn context(url: &str, deadline: Instant, clock: Clock) -> FetchContext {
     FetchContext {
         job: ScrapeJob {
             task_id: TaskId::nil(),
@@ -135,7 +148,7 @@ fn context(url: &str) -> FetchContext {
             },
             // No market: the measurement is no step of a task or a
             // background job, and nothing acts on its page.
-            country: String::new(),
+            country: None,
             proxy: None,
             route: Route::New,
             capture_session: false,
@@ -143,11 +156,13 @@ fn context(url: &str) -> FetchContext {
             actions: Vec::new(),
             site_actions: None,
             may_ask_outside: false,
+            sheets: false,
             deadline_at_ms: 0,
             traffic_left_bytes: 0,
         },
         session: None,
         claimed_at_ms: 0,
+        clock,
         files: Vec::new(),
         deadline,
         notes: EngineNotes::default(),
@@ -155,13 +170,23 @@ fn context(url: &str) -> FetchContext {
     }
 }
 
-async fn run<B: Browser>(browser: &B, generation: u64) -> Result<BrowserIdentity, String> {
+async fn run<B: Browser>(
+    browser: &B,
+    generation: u64,
+    deadline: Instant,
+    clock: Clock,
+) -> Result<BrowserIdentity, String> {
     // Only the requests for this measurement's own paths count.
     let bind = browser.callback_bind();
-    let token = TaskId::now_v7().simple().to_string();
+    let token = clock.new_id().simple().to_string();
     let (first, second) = (format!("/{token}/a"), format!("/{token}/b"));
+    // Its place in the browser's room is kept apart from the steps' places (`HeavySizes`).
     let mut page = browser
-        .open(&context("https://localhost/"), Arc::new(SendsAll))
+        .open(
+            &context("https://localhost/", deadline, clock),
+            Arc::new(SendsAll),
+            None,
+        )
         .await
         .map_err(|e| format!("open the measurement page: {}", chain(&e)))?;
     if page.generation() != generation {
@@ -190,8 +215,8 @@ async fn run<B: Browser>(browser: &B, generation: u64) -> Result<BrowserIdentity
             SocketAddr::new(bind, endpoint.port).to_string()
         };
         let url = |path: &str| format!("https://{authority}{path}");
-        let fresh = visit(&mut page, &mut endpoint, &url(&first), &first).await?;
-        let navigation = visit(&mut page, &mut endpoint, &url(&second), &second).await?;
+        let fresh = visit(&mut page, &mut endpoint, &url(&first), &first, deadline).await?;
+        let navigation = visit(&mut page, &mut endpoint, &url(&second), &second, deadline).await?;
         let report = page
             .report()
             .await
@@ -219,14 +244,16 @@ async fn run<B: Browser>(browser: &B, generation: u64) -> Result<BrowserIdentity
     result
 }
 
-/// Navigate to `url` and return the endpoint's capture of it.
+/// Navigate to `url` by `deadline` and return the endpoint's capture of it.
 async fn visit<P: BrowserPage>(
     page: &mut P,
     endpoint: &mut Endpoint,
     url: &str,
     path: &str,
+    deadline: Instant,
 ) -> Result<Captured, String> {
-    page.goto(url, NAVIGATION_TIMEOUT)
+    // What the page shows is not read: the endpoint's capture of the request is.
+    page.goto(url, deadline)
         .await
         .map_err(|e| format!("navigate to the endpoint: {}", chain(&e)))?;
     loop {

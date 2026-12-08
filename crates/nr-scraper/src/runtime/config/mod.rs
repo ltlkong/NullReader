@@ -1,12 +1,15 @@
-//! Scraper runtime configuration: the `scraper` section of the config file.
+//! Scraper runtime configuration: the `scraper` section of the config file, and the light
+//! engine's (`light`).
 
+mod light;
 pub(crate) mod machine;
 
 use nr_shared::config::{ConfigFile, InfraConfig, Section, instance_id};
-use nr_shared::machine::{Machine, Sampler};
+use nr_shared::machine::{Machine, Sampler, Share};
 use nr_shared::model::ScraperKind;
 use serde::Deserialize;
 
+pub use self::light::LightConfig;
 use self::machine::Sizes;
 
 /// Settings of the shared scraper runtime.
@@ -19,7 +22,7 @@ pub struct RuntimeConfig {
     /// This process's own name (`scraper-<kind>-<uuid>`), new on every start.
     pub instance: String,
     /// The share of the memory it has that its holdings are given (`machine`).
-    pub memory_share: f64,
+    pub memory_share: Share,
     /// The machine it runs on, as read at start.
     pub machine: Machine,
     /// The process's sampler, of which every capacity is made: the renderer makes its tabs' of it.
@@ -32,7 +35,7 @@ pub struct RuntimeConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ScraperSection {
-    memory_share: f64,
+    memory_share: Share,
 }
 
 impl Default for ScraperSection {
@@ -48,13 +51,31 @@ impl Section for ScraperSection {
 }
 
 impl RuntimeConfig {
-    /// `kind` is the assembly's; what is sized is sized from `machine`, and what is done at once is
-    /// a capacity of `sampler`, the process's.
+    /// The runtime of the scraper of `kind` (the assembly's `KIND`), configured by `file`: its
+    /// shared keys, its `scraper` section, and what is sized from the machine it runs on and from
+    /// the process's sampler.
     ///
     /// # Errors
-    /// `ConfigError` when the file is not YAML, its `scraper` section does not read (a key it does
-    /// not know), or its `memory_share` is not more than 0 and at most 1.
-    pub fn load(
+    /// When the file is not YAML, its shared keys or its `scraper` section do not read (a key it
+    /// does not know, a `memory_share` not more than 0 and at most 1), or the machine cannot be
+    /// read.
+    ///
+    /// # Panics
+    /// When `kind` is not a valid kind name.
+    pub fn load(file: &ConfigFile, kind: &'static str) -> anyhow::Result<Self> {
+        let machine = Machine::read()?;
+        let sampler = machine.sampler()?;
+        Self::of(
+            file,
+            file.infra()?,
+            ScraperKind::from_static(kind),
+            &machine,
+            &sampler,
+        )
+    }
+
+    /// `kind`'s runtime on `machine`, what is done at once a capacity of `sampler`.
+    fn of(
         file: &ConfigFile,
         infra: InfraConfig,
         kind: ScraperKind,
@@ -62,24 +83,25 @@ impl RuntimeConfig {
         sampler: &Sampler,
     ) -> anyhow::Result<Self> {
         let s: ScraperSection = file.section()?;
-        if !(s.memory_share > 0.0 && s.memory_share <= 1.0) {
-            return Err(file
-                .invalid(format!(
-                    "scraper.memory_share must be more than 0 and at most 1 (got {})",
-                    s.memory_share
-                ))
-                .into());
-        }
         Ok(Self {
             infra,
-            instance: instance_id(&format!("scraper-{kind}")),
+            instance: instance_id(&service(&kind)),
             scraper: kind,
             memory_share: s.memory_share,
             machine: *machine,
             sampler: sampler.clone(),
-            sizes: Sizes::of(machine, s.memory_share, sampler),
+            sizes: Sizes::of(machine, s.memory_share.get(), sampler),
         })
     }
+
+    /// The name its logs start under and its instances are named by: `scraper-<kind>`.
+    pub(crate) fn service(&self) -> String {
+        service(&self.scraper)
+    }
+}
+
+fn service(kind: &ScraperKind) -> String {
+    format!("scraper-{kind}")
 }
 
 #[cfg(test)]

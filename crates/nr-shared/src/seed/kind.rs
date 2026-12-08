@@ -3,17 +3,21 @@
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 /// A set's documents: each by its name (a seed file's) with its text.
 pub type Docs = BTreeMap<String, String>;
 
-/// One set: its name and its documents.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One set: its name and its documents. The one shape of a set, whether a kind merges it or the
+/// worker lists it (served as `SetListed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(as = SetListed))]
+#[serde(deny_unknown_fields)]
 pub struct NamedSet {
     /// The set's name.
     pub name: String,
-    /// Its documents.
-    pub docs: Docs,
+    /// Document name (a seed file's, for example `rules.yaml`) -> its text.
+    pub files: Docs,
 }
 
 impl NamedSet {
@@ -30,7 +34,7 @@ impl NamedSet {
     /// # Errors
     /// `<set>/<document>: <why>` when the document does not read as a `T`.
     pub fn one<T: DeserializeOwned>(&self, document: &str) -> Result<Option<T>, String> {
-        match self.docs.get(document) {
+        match self.files.get(document) {
             Some(text) => read(&format!("{}/{document}", self.name), text),
             None => Ok(None),
         }
@@ -54,17 +58,19 @@ pub trait SeedKind: Send + Sync + 'static {
     /// The sets merged.
     type Merged: Send;
     /// What a holder compiles from the merged set and works with.
-    type Held: Send + 'static;
+    type Held: Send + Sync + 'static;
 
-    /// Check `sets`, in their order, and merge them into one.
+    /// Check `sets`, in their order, and merge them into one: what reads, ids, names and order. What
+    /// compiles is checked once, by [`Self::compile`].
     ///
     /// # Errors
     /// Why the sets do not check, naming the set, the document and the item.
     fn merge(sets: &[NamedSet]) -> Result<Self::Merged, String>;
 
-    /// Compile the merged set for use.
+    /// Compile the merged set for use: the one place a set is compiled, once a take.
     ///
     /// # Errors
-    /// Why the merged set does not compile (a pattern in it that does not, for one).
+    /// Why the merged set does not compile (a pattern in it that does not, for one), naming the set
+    /// where it can.
     fn compile(merged: Self::Merged) -> Result<Self::Held, String>;
 }

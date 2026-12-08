@@ -6,29 +6,36 @@
 //! * [`Due::NewSeed`]: check a new or moved seed at once
 //!   ([`ProxyPool::check_new`]).
 //! * [`Due::ExitGone`]: drop sessions of a deleted or moved seed
-//!   ([`HeldSessions::exit_gone`]), retried until done.
+//!   ([`SessionStore::exit_gone`]), retried until done.
 //! * [`Due::CleanUp`]: each UTC day, delete by-day keys past keeping
 //!   ([`clean_up`]): leftover session bundles and old resource bodies.
 //!
 //! `ProxyCheck` and `CleanUp` are standing entries: re-added when missing and
-//! rescheduled before they run, so a failure does not lose them.
+//! rescheduled before they run, so a failure does not lose them. Every entry
+//! is held while it runs ([`Taking::Held`], [`HELD_MS`]): one whose worker
+//! stopped mid-run runs again, in any worker, when its hold ends (owner,
+//! 2026-12-06).
 
 use std::sync::Arc;
 
 use nr_shared::resources::BODY_KEPT_DAYS;
-use nr_shared::sched::{self, Failed, TimetableStore};
-use nr_shared::sessions::{HeldSessions, KEPT_AT_MOST_MS};
-use nr_shared::storage_key::{RESOURCE_PREFIX, SESSION_PREFIX};
+use nr_shared::sched::{self, Failed, Taking, TimetableStore};
+use nr_shared::sessions::{KEPT_AT_MOST_MS, SessionStore};
+use nr_shared::storage::key::{RESOURCE_PREFIX, SESSION_PREFIX};
 use nr_shared::time::{self, Clock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::proxy_pool::{CHECK_EVERY_MS, ProxyPool};
+use super::proxy_pool::{CHECK_EVERY_MS, ProxyPool, Unchecked};
 use super::storage::{self, StorageService};
 
 /// The name of the worker's upkeep timetable.
 pub(crate) const TIMETABLE: &str = "upkeep";
+
+/// How long a run holds its entry: past it, a run cut short runs again. Longer than a run of any
+/// entry that is not set due again before it runs (a new seed's check, a gone exit's drop).
+const HELD_MS: u64 = 60_000;
 
 /// An entry of the upkeep timetable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,8 +63,8 @@ struct Upkeep {
     timetable: Arc<dyn TimetableStore>,
     storage: StorageService,
     proxies: ProxyPool,
-    /// It drops sessions, and holds none.
-    sessions: HeldSessions,
+    /// Where a gone exit's sessions are dropped.
+    sessions: Arc<dyn SessionStore>,
 }
 
 /// Run the upkeep timetable until `shutdown`.
@@ -65,7 +72,7 @@ pub(crate) fn spawn(
     timetable: Arc<dyn TimetableStore>,
     storage: StorageService,
     proxies: ProxyPool,
-    sessions: HeldSessions,
+    sessions: Arc<dyn SessionStore>,
     clock: Clock,
     shutdown: CancellationToken,
 ) {
@@ -79,6 +86,7 @@ pub(crate) fn spawn(
     tokio::spawn(sched::run(
         timetable,
         clock,
+        Taking::Held { lease_ms: HELD_MS },
         vec![Due::ProxyCheck, Due::CleanUp],
         shutdown,
         move |due: Due, now| {
@@ -89,22 +97,35 @@ pub(crate) fn spawn(
 }
 
 /// Set a new seed's check due at once as this worker hears the seed written unchecked, until
-/// `shutdown`.
+/// `shutdown`; and, each time its subscription is in place, every seed stored unchecked then,
+/// written before it or while it was lost (a fresh stack's seed file, loaded as the worker starts).
 fn follow_new_seeds(
     proxies: ProxyPool,
     timetable: Arc<dyn TimetableStore>,
     clock: Clock,
     shutdown: CancellationToken,
 ) {
-    let (tell, mut written) = mpsc::unbounded_channel();
-    proxies.follow_unchecked(shutdown, move |id| {
-        let _ = tell.send(id);
+    let (tell, mut heard) = mpsc::unbounded_channel();
+    proxies.follow_unchecked(shutdown, move |one| {
+        let _ = tell.send(one);
     });
     tokio::spawn(async move {
-        while let Some(id) = written.recv().await {
-            let due = Due::NewSeed { id };
-            if let Err(err) = timetable.schedule_missing(&due, clock.now_ms()).await {
-                tracing::warn!(?due, error = %nr_shared::error::chain(&err), "a new proxy seed's check was not set; the next round checks it");
+        while let Some(one) = heard.recv().await {
+            let ids = match one {
+                Unchecked::Written(id) => vec![id],
+                Unchecked::Subscribed => match proxies.unchecked_now().await {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        tracing::warn!(error = %nr_shared::error::chain(&err), "the proxy seeds stored unchecked were not read; the next round checks them");
+                        continue;
+                    }
+                },
+            };
+            for id in ids {
+                let due = Due::NewSeed { id };
+                if let Err(err) = timetable.schedule_missing(&due, clock.now_ms()).await {
+                    tracing::warn!(?due, error = %nr_shared::error::chain(&err), "a new proxy seed's check was not set; the next round checks it");
+                }
             }
         }
     });
@@ -155,5 +176,5 @@ async fn clean_up(storage: &StorageService, now_ms: u64) -> anyhow::Result<usize
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/services/upkeep.rs"]
+#[path = "../../../tests/unit/services/upkeep/mod.rs"]
 mod tests;

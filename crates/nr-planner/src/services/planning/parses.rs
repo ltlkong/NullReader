@@ -39,9 +39,7 @@ impl ParseTimes {
             let Some(record) = parse.record.as_ref().filter(|r| r.ok()) else {
                 continue;
             };
-            let Some(ms) = record.duration_ms else {
-                continue;
-            };
+            let ms = record.duration_ms;
             let mut made: Vec<&Format> = Vec::with_capacity(record.artifacts.len());
             for artifact in &record.artifacts {
                 if !made.contains(&&artifact.format) {

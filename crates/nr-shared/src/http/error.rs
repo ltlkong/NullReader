@@ -6,9 +6,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use crate::api::{ErrorBody, ErrorDetail};
-use crate::bus::BusError;
 use crate::error::chain;
 use crate::model::TaskId;
+use crate::stores::BusError;
 
 /// A failed request, answered in the API's error shape.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,4 +1,5 @@
-//! [`HeldSessions`]: the pool as every service uses it.
+//! [`HeldSessions`]: the pool as every service reads it. Its writers write through the store
+//! ([`SessionStore`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,13 +10,13 @@ use tokio_util::sync::CancellationToken;
 use super::model::{KnownLifetime, PooledSession, SiteSessions};
 use super::pick::{self, Ask, Picked};
 use super::store::{Change, SessionStore};
-use crate::bus::BusError;
 use crate::held::budget::SiteHoldings;
 use crate::held::{self, Follow, Held, Weigh, weigh};
 use crate::model::{ScraperKind, SessionRef};
+use crate::stores::BusError;
 use crate::time::Clock;
 
-/// The session pool as every service uses it.
+/// The session pool as every service reads it.
 #[derive(Clone)]
 pub struct HeldSessions {
     store: Arc<dyn SessionStore>,
@@ -89,58 +90,6 @@ impl HeldSessions {
             .collect())
     }
 
-    /// `session`, captured through its exit, joins the pool under `origin`, in one write.
-    ///
-    /// # Errors
-    /// [`BusError`] when the store cannot be reached or refuses the write.
-    pub async fn add(
-        &self,
-        origin: &str,
-        session: &PooledSession,
-        replaces: Option<&str>,
-    ) -> Result<(), BusError> {
-        self.store.add(origin, session, replaces).await
-    }
-
-    /// The session no longer works (a site refused it): it leaves the pool.
-    ///
-    /// # Errors
-    /// [`BusError`] when the store cannot be reached or refuses the write.
-    pub async fn discard(&self, origin: &str, storage_key: &str) -> Result<(), BusError> {
-        self.store.discard(origin, storage_key).await
-    }
-
-    /// A user step got a whole page with the session.
-    ///
-    /// # Errors
-    /// [`BusError`] when the store cannot be reached or refuses the write.
-    pub async fn prove(&self, origin: &str, storage_key: &str) -> Result<(), BusError> {
-        self.store.prove(origin, storage_key).await
-    }
-
-    /// The seed was deleted, or redefined to another address.
-    ///
-    /// # Errors
-    /// [`BusError`] when the store cannot be reached or refuses the write.
-    pub async fn exit_gone(&self, seed_id: &str) -> Result<usize, BusError> {
-        self.store.exit_gone(seed_id).await
-    }
-
-    /// How long the sessions of `origin` live for the tasks of `country` was measured.
-    ///
-    /// # Errors
-    /// [`BusError`] when the store cannot be reached or refuses the write.
-    pub async fn set_lifetime(
-        &self,
-        origin: &str,
-        country: &str,
-        lifetime: Option<KnownLifetime>,
-    ) -> Result<(), BusError> {
-        self.store
-            .set_lifetime(origin, &country.to_ascii_uppercase(), lifetime)
-            .await
-    }
-
     /// The origin's sessions and their measured lifetimes.
     async fn read(&self, origin: &str) -> Result<Arc<SiteSessions>, BusError> {
         let origin = origin.to_string();
@@ -184,7 +133,7 @@ impl Follow for HeldSessions {
                 lifetime,
             } => {
                 held.change(&origin, |site| {
-                    Arc::make_mut(site).set_lifetime(&country, lifetime);
+                    Arc::make_mut(site).set_lifetime(country, lifetime);
                 });
             }
         }

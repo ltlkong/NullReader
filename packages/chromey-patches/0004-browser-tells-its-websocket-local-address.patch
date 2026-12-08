@@ -1,0 +1,74 @@
+--- a/src/browser.rs
++++ b/src/browser.rs
+@@ -81,6 +81,8 @@
+     debug_ws_url: String,
+     /// The context of the browser
+     pub browser_context: BrowserContext,
++    /// The address this end of the websocket is bound to
++    local_addr: Option<std::net::SocketAddr>,
+ }
+ 
+ /// Browser connection information.
+@@ -228,6 +230,7 @@
+             ..Default::default()
+         };
+ 
++        let local_addr = conn.local_addr();
+         let fut = Handler::new(conn, rx, config)?;
+         let browser_context = fut.default_browser_context().clone();
+ 
+@@ -237,6 +240,7 @@
+             child: None,
+             debug_ws_url,
+             browser_context,
++            local_addr,
+         };
+ 
+         Ok((browser, fut))
+@@ -348,6 +352,7 @@
+             connect_headers: config.connect_headers.clone(),
+         };
+ 
++        let local_addr = conn.local_addr();
+         let fut = Handler::new(conn, rx, handler_config)?;
+         let browser_context = fut.default_browser_context().clone();
+ 
+@@ -357,6 +362,7 @@
+             child: Some(child),
+             debug_ws_url,
+             browser_context,
++            local_addr,
+         };
+ 
+         Ok((browser, fut))
+@@ -522,6 +528,12 @@
+     /// Returns the address of the websocket this browser is attached to
+     pub fn websocket_address(&self) -> &String {
+         &self.debug_ws_url
++    }
++
++    /// The address this end of the websocket is bound to: the interface of
++    /// this host that reaches the browser. `None` over TLS.
++    pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
++        self.local_addr
+     }
+ 
+     /// Whether the BrowserContext is incognito.
+--- a/src/conn.rs
++++ b/src/conn.rs
+@@ -234,6 +234,15 @@
+ }
+ 
+ impl<T: EventMessage + Unpin> Connection<T> {
++    /// The address this end of the websocket is bound to, for a socket over
++    /// plain TCP; `None` over TLS.
++    pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
++        match self.ws.get_ref() {
++            MaybeTlsStream::Plain(stream) => stream.local_addr().ok(),
++            _ => None,
++        }
++    }
++
+     pub async fn connect(debug_ws_url: impl AsRef<str>) -> Result<Self> {
+         Self::connect_with_retries(debug_ws_url, DEFAULT_CONNECTION_RETRIES).await
+     }

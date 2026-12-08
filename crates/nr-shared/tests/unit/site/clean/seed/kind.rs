@@ -10,7 +10,7 @@ use super::*;
 fn set(name: &str, providers: &str) -> NamedSet {
     NamedSet {
         name: name.into(),
-        docs: [(
+        files: [(
             DOCUMENT.to_string(),
             format!(r#"{{"providers": {{{providers}}}}}"#),
         )]
@@ -35,7 +35,7 @@ fn the_sets_merge_in_their_order() {
         ),
     ])
     .unwrap();
-    let names: Vec<&str> = merged.iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<&str> = merged.providers.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["b", "a", "c"]);
     let rules = UrlCleanSeed::compile(merged).unwrap();
     assert_eq!(
@@ -63,11 +63,12 @@ fn two_sets_naming_one_provider_are_refused() {
 
 #[test]
 fn a_set_whose_pattern_does_not_compile_is_refused_saying_where() {
-    let error = UrlCleanSeed::merge(&[
+    let merged = UrlCleanSeed::merge(&[
         set("base", r#""a": {"urlPattern": ".*"}"#),
         set("closed", r#""b": {"urlPattern": ".*", "rules": ["(x"]}"#),
     ])
-    .unwrap_err();
+    .unwrap();
+    let error = UrlCleanSeed::compile(merged).unwrap_err();
     assert!(
         error.starts_with("closed/rules.json: provider \"b\": rules[0] \"(x\": "),
         "{error}"
@@ -78,13 +79,13 @@ fn a_set_whose_pattern_does_not_compile_is_refused_saying_where() {
 fn a_set_is_its_one_file_of_rules() {
     let empty = NamedSet {
         name: "base".into(),
-        docs: BTreeMap::default(),
+        files: BTreeMap::default(),
     };
     let error = UrlCleanSeed::merge(&[empty]).unwrap_err();
     assert!(error.starts_with("base: holds no rules.json"), "{error}");
     let error = UrlCleanSeed::merge(&[NamedSet {
         name: "base".into(),
-        docs: [(DOCUMENT.to_string(), "[]".to_string())].into(),
+        files: [(DOCUMENT.to_string(), "[]".to_string())].into(),
     }])
     .unwrap_err();
     assert!(error.starts_with("base/rules.json: "), "{error}");

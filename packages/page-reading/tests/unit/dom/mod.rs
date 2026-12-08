@@ -11,7 +11,10 @@ fn indexes_body_in_preorder_without_skipped_content() {
     let dom = Dom::build(&html);
     let tags: Vec<&str> = (0..dom.len()).map(|i| dom.node(i).tag).collect();
     assert_eq!(tags, ["body", "ul", "li", "b", "li", "p"]);
-    assert_eq!(dom.base().as_str(), "https://cdn.example/root/");
+    assert_eq!(
+        dom.base().map(Url::as_str),
+        Some("https://cdn.example/root/")
+    );
     assert_eq!(dom.node(1).end, 5);
     assert_eq!(dom.node(1).text_len, "one1two".len());
     assert_eq!(dom.node(0).text_len, "one1twotail".len());

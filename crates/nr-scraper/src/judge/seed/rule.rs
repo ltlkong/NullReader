@@ -67,6 +67,7 @@ mod seed_means {
     use nr_shared::model::Means;
     use serde::de::Error as _;
     use serde::{Deserialize, Deserializer, Serializer};
+    use strum::VariantArray as _;
 
     /// `means` as the seed spells it.
     fn name(means: Means) -> String {
@@ -89,12 +90,13 @@ mod seed_means {
         let Some(written) = Option::<String>::deserialize(d)? else {
             return Ok(None);
         };
-        Means::ALL
-            .into_iter()
+        Means::VARIANTS
+            .iter()
+            .copied()
             .find(|m| name(*m) == written)
             .map(Some)
             .ok_or_else(|| {
-                let names: Vec<String> = Means::ALL.into_iter().map(name).collect();
+                let names: Vec<String> = Means::VARIANTS.iter().copied().map(name).collect();
                 D::Error::custom(format!(
                     "unknown means `{written}`, expected one of {}",
                     names.join(", ")
@@ -133,12 +135,12 @@ pub enum Condition {
     /// The final URL (after redirects) matches the pattern.
     FinalUrl {
         /// The pattern.
-        matches: String,
+        matches: Pattern,
     },
     /// The asked URL matches the pattern.
     AskedUrl {
         /// The pattern.
-        matches: String,
+        matches: Pattern,
     },
     /// A test of one page fact.
     Fact {
@@ -157,10 +159,11 @@ pub enum Condition {
         /// How many elements it must find; one at least when none.
         count: Option<FactTest>,
     },
-    /// The document has elements the selector finds that show nothing.
+    /// The document has elements the selector finds that show nothing, or a selector list of
+    /// `lists.yaml` by its id.
     Empty {
-        /// The selector.
-        selector: String,
+        /// The selector, or the selector list.
+        selector: Selection,
         /// The selector of an element each one counted must hold.
         holding: Option<String>,
         /// How many elements it must find; one at least when none.
@@ -169,14 +172,14 @@ pub enum Condition {
     /// The document has elements the pattern names, counted as it streams.
     Named {
         /// The pattern.
-        pattern: String,
+        pattern: Pattern,
         /// How many elements it must name; one at least when none.
         count: Option<FactTest>,
     },
     /// The pattern is found somewhere in the document's bytes, read once the document is whole.
     Body {
-        /// The pattern.
-        matches: String,
+        /// The pattern, compiled as one of bytes.
+        matches: Pattern,
     },
     /// The parsed document has elements the CSS selector finds: one at least, or as many as `count`
     /// says.
@@ -196,8 +199,38 @@ pub enum Condition {
     Not(Box<Condition>),
 }
 
-/// What a `seen` counts: the elements a selector written there finds, or those a selector list of
-/// `lists.yaml` finds (`{ list: <id> }`), the one place a part of a page is written.
+/// A pattern a condition tests: one written in the rule, or the one `conditions.yaml` writes as one
+/// string under an id, named `$<id>`: the words a rule's xpath reads by the same name, written once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum Pattern {
+    /// Written in the rule.
+    Written(String),
+    /// `conditions.yaml`'s, by its id.
+    Condition(String),
+}
+
+impl From<String> for Pattern {
+    fn from(written: String) -> Self {
+        match written.strip_prefix('$') {
+            Some(id) => Pattern::Condition(id.to_string()),
+            None => Pattern::Written(written),
+        }
+    }
+}
+
+impl From<Pattern> for String {
+    fn from(pattern: Pattern) -> Self {
+        match pattern {
+            Pattern::Written(written) => written,
+            Pattern::Condition(id) => format!("${id}"),
+        }
+    }
+}
+
+/// What a `seen` or an `empty` counts: the elements a selector written there finds, or those a
+/// selector list of `lists.yaml` finds (`{ list: <id> }`), the one place a part of a page is
+/// written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Selection {
@@ -261,7 +294,7 @@ pub enum FactTest {
     /// A number at most this many percent of another fact's.
     AtMostPercentOf(u64, Fact),
     /// The text matches the pattern (a list: some item does).
-    Matches(String),
+    Matches(Pattern),
     /// Some item of the list is exactly this.
     Has(String),
 }
@@ -307,11 +340,11 @@ struct Written {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unframed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    empty: Option<String>,
+    empty: Option<Selection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     holding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    named: Option<String>,
+    named: Option<Pattern>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body: Option<WrittenPattern>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,7 +358,7 @@ struct Written {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     is: Option<Literal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    matches: Option<String>,
+    matches: Option<Pattern>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     has: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,7 +400,7 @@ struct WrittenCookie {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WrittenPattern {
-    matches: String,
+    matches: Pattern,
 }
 
 const KINDS: &str = "status, header, cookie, document, live, runs, url, final_url, asked_url, fact, \
@@ -560,8 +593,6 @@ impl Written {
 impl From<Condition> for Written {
     fn from(c: Condition) -> Self {
         let mut w = Written::default();
-        let named = matches!(c, Condition::Named { .. });
-        let empty = matches!(c, Condition::Empty { .. });
         match &c {
             Condition::Seen { unframed: true, .. } => w.unframed = Some(true),
             Condition::Empty { holding, .. } => w.holding.clone_from(holding),
@@ -623,21 +654,18 @@ impl From<Condition> for Written {
                 w.seen = Some(selector);
                 w.count(count);
             }
-            Condition::Css { selector, count }
-            | Condition::Empty {
+            Condition::Empty {
                 selector, count, ..
-            }
-            | Condition::Named {
-                pattern: selector,
-                count,
             } => {
-                if empty {
-                    w.empty = Some(selector);
-                } else if named {
-                    w.named = Some(selector);
-                } else {
-                    w.css = Some(selector);
-                }
+                w.empty = Some(selector);
+                w.count(count);
+            }
+            Condition::Named { pattern, count } => {
+                w.named = Some(pattern);
+                w.count(count);
+            }
+            Condition::Css { selector, count } => {
+                w.css = Some(selector);
                 w.count(count);
             }
             Condition::XPath(expression) => w.xpath = Some(expression),

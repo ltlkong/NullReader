@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use nr_shared::bus::{BusError, Hear, Heard};
 use nr_shared::pool::{ItemState, PoolItem, PoolStore};
+use nr_shared::stores::{BusError, Hear, Heard};
 
 #[derive(Default)]
 struct State {

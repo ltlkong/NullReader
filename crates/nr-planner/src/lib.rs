@@ -7,7 +7,6 @@
 mod app;
 mod config;
 mod helpers;
-mod middleware;
 mod records;
 mod routes;
 mod services;

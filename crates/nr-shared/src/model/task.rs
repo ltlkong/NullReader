@@ -1,14 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Action, Artifact, CrawlPage, Failure, Format, NotMade, ScraperKind, Selectors, TaskId,
-    TaskTypeSpec,
+    Action, Artifact, BatchPage, Blame, Country, CrawlPage, Failure, Format, NotMade, ScraperKind,
+    Selectors, ServedFrom, TaskId, TaskTypeSpec,
 };
 
 /// Where a task stands, as a client sees it (the API's `status`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum TaskStatus {
     /// Accepted: no step or child of it is set yet.
     Todo,
@@ -24,12 +25,7 @@ pub enum TaskStatus {
 impl TaskStatus {
     /// The name as written (`todo`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            TaskStatus::Todo => "todo",
-            TaskStatus::Running => "running",
-            TaskStatus::Success => "success",
-            TaskStatus::Failed => "failed",
-        }
+        self.into()
     }
 
     /// Finished: `success` or `failed`.
@@ -48,7 +44,8 @@ impl From<Ended> for TaskStatus {
 }
 
 /// Where a task stands in its live data (the task store, while it is there).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString)]
+#[strum(serialize_all = "snake_case")]
 pub enum LiveState {
     /// Made: no step or child of it is set yet.
     Todo,
@@ -61,28 +58,25 @@ pub enum LiveState {
 impl LiveState {
     /// The name as the task store writes it (`todo`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            LiveState::Todo => "todo",
-            LiveState::Running => "running",
-            LiveState::Ending => "ending",
-        }
-    }
-
-    /// The state of a name as written; none for a name it is not.
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "todo" => LiveState::Todo,
-            "running" => LiveState::Running,
-            "ending" => LiveState::Ending,
-            _ => return None,
-        })
+        self.into()
     }
 }
 
 /// How a task ended: of its result ([`TaskResult::status`]), of a child as its parent reads it
 /// ([`super::ChildEnd`]), and of a task ended ([`super::TaskEnded`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::EnumString,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Ended {
     /// It succeeded.
     Success,
@@ -93,10 +87,7 @@ pub enum Ended {
 impl Ended {
     /// The name as written (`success`), as a task's row holds it.
     pub fn as_str(self) -> &'static str {
-        match self {
-            Ended::Success => "success",
-            Ended::Failed => "failed",
-        }
+        self.into()
     }
 }
 
@@ -124,7 +115,7 @@ pub enum TaskEnd {
     Traffic,
     /// It lost its scraper twice.
     Lost,
-    /// The site's server errors were its own reply.
+    /// The site's errors were its own reply: the same status through enough exit groups.
     OwnAnswer,
     /// A parse of its winning step failed.
     Parse,
@@ -135,12 +126,49 @@ pub enum TaskEnd {
     TooLarge,
     /// A crawl or a map closed with nothing to deliver.
     Closed,
-    /// A follower whose leader was lost before it ended it.
-    LeaderLost,
     /// The planner could not plan it.
     Unplanned,
     /// Its end could not be written to Postgres as it was decided.
     Unrecorded,
+}
+
+impl TaskEnd {
+    /// Whether the task ran out of time: its deadline passed, or every route left needed more time
+    /// than it had.
+    pub fn out_of_time(&self) -> bool {
+        matches!(self, TaskEnd::Deadline | TaskEnd::OutOfTime)
+    }
+
+    /// The HTTP status of a task that ended failed so, its cause held against `blame`: one rule,
+    /// read by the planner's answer and by the clients. A task that ran out of time answers 504,
+    /// whoever its last route's failure is held against; else the request's fault answers 422, the
+    /// site's 502, our exits' and sessions' 503 (ours, and the proxy checks take a bad exit out:
+    /// owner, 2026-12-06), and the rest of ours (the planner's budgets, the service) 503 when
+    /// nothing of ours could take it on (no route left of ours, not planned, not recorded), else
+    /// 500.
+    pub fn status(&self, blame: Blame) -> u16 {
+        if self.out_of_time() {
+            return 504;
+        }
+        match blame {
+            Blame::Request => 422,
+            Blame::Site => 502,
+            Blame::Exit | Blame::Session => 503,
+            Blame::Planner | Blame::Service => match self {
+                TaskEnd::NoRoute | TaskEnd::Unplanned | TaskEnd::Unrecorded => 503,
+                TaskEnd::Deadline
+                | TaskEnd::OutOfTime
+                | TaskEnd::Refused { .. }
+                | TaskEnd::Traffic
+                | TaskEnd::Lost
+                | TaskEnd::OwnAnswer
+                | TaskEnd::Parse
+                | TaskEnd::Request
+                | TaskEnd::TooLarge
+                | TaskEnd::Closed => 500,
+            },
+        }
+    }
 }
 
 /// The normalized, validated task as it travels through the pipeline.
@@ -148,22 +176,27 @@ pub enum TaskEnd {
 pub struct TaskSpec {
     /// The task's id.
     pub id: TaskId,
-    /// What the task is: a scrape, or a crawl or a map with its own request's fields.
+    /// What the task is: a scrape, a parent with its own request's fields, or the parse of an
+    /// uploaded file.
     #[serde(rename = "kind")]
     pub type_spec: TaskTypeSpec,
-    /// The crawl or the map the task is a page of (a child, always a scrape).
+    /// The parent the task is a page of (a child, always a scrape).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<TaskId>,
-    /// Normalized URL; this is what gets fetched.
-    pub url: String,
-    /// The URL as the request sent it.
-    pub original_url: String,
-    /// `scheme://host[:port]`.
-    pub origin: String,
+    /// Normalized URL; this is what gets fetched. None for a parse task, whose uploaded file has
+    /// no address; every other task has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The URL as the request sent it; none for a parse task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_url: Option<String>,
+    /// `scheme://host[:port]`; none for a parse task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// The formats asked for, the default ones when the request named none.
     pub formats: Vec<Format>,
     /// The country the task runs in, its preferred exit market.
-    pub country: String,
+    pub country: Country,
     /// How the planner chose its country; its plan's notes say it ([`CountryChoice::note`]).
     pub country_chosen: CountryChoice,
     /// What the page does once it is ready: the request's own actions.
@@ -182,6 +215,10 @@ pub struct TaskSpec {
     /// The planner instance holding the request (a sync request).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    /// The oldest stored page it takes, in ms from when that page was fetched: its request's
+    /// `max_age_ms`, else the deployment's default; 0 takes none (a parent's, and every child's).
+    #[serde(default)]
+    pub max_age_ms: u64,
 }
 
 /// How the planner chose a task's country, once, when it made the task.
@@ -214,8 +251,8 @@ pub enum UrlPlace {
 }
 
 impl UrlPlace {
-    /// The place in words (`top-level domain`).
-    pub fn as_str(self) -> &'static str {
+    /// The place in words (`top-level domain`): not its name, which serde writes.
+    pub fn in_words(self) -> &'static str {
         match self {
             UrlPlace::TopLevelDomain => "top-level domain",
             UrlPlace::Subdomain => "subdomain",
@@ -226,13 +263,13 @@ impl UrlPlace {
 
 impl CountryChoice {
     /// What a task's plan says of its country `country` chosen so ([`crate::model::Plan::notes`]).
-    pub fn note(&self, country: &str) -> String {
+    pub fn note(&self, country: Country) -> String {
         match self {
             CountryChoice::Named => format!("the country {country}: the request named it"),
             CountryChoice::Url { place, written } => format!(
                 "the country {country}: the request named none, and the URL's {} `{written}` \
                  names it, a market an exit serves",
-                place.as_str()
+                place.in_words()
             ),
             CountryChoice::Default => format!(
                 "the country {country}: the request named none, and the URL shows no country \
@@ -244,7 +281,7 @@ impl CountryChoice {
 
 /// Final state of a task: what Postgres holds once it is finished, and what its caller is answered
 /// with.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TaskResult {
     /// It succeeded.
@@ -265,6 +302,12 @@ pub enum TaskResult {
         /// The formats asked for that its page could not be made into, each with why.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_made: Vec<NotMade>,
+        /// A finished batch's addresses, in its request's order, each with its child's result.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        results: Vec<BatchPage>,
+        /// The earlier task's step its page was served from, when it came from the cache.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        served_from: Option<ServedFrom>,
     },
     /// It failed.
     Failed {
@@ -276,6 +319,9 @@ pub enum TaskResult {
         cause: Failure,
         /// Why the task ended with it.
         ended: TaskEnd,
+        /// A failed batch's addresses, as [`TaskResult::Success`]'s.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        results: Vec<BatchPage>,
     },
 }
 

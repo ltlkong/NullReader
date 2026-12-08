@@ -13,7 +13,9 @@ mod normalize;
 mod registrable;
 
 #[cfg(feature = "server")]
-pub use address::{bare_host, is_hash_route, page_address};
+pub use address::{
+    bare_host, is_below, is_hash_route, is_on_or_under, origin_of, page_address, request_address,
+};
 #[cfg(feature = "server")]
 pub use clean::{
     HeldCleaner, NamedProvider, Provider, Refused, UrlCleanSeed, UrlCleaner, UrlRules,
@@ -23,4 +25,4 @@ pub use cleaners::{Drops, PassThrough, Refuses, base_dir, base_rules, rules_of};
 #[cfg(feature = "server")]
 pub use normalize::{NormalizedUrl, UrlError, is_private_target, normalize};
 #[cfg(feature = "server")]
-pub use registrable::{is_public_suffix, same_site, site};
+pub use registrable::{is_public_suffix, same_site, site, site_name};

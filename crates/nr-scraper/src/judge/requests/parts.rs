@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use nr_shared::site::origin_of;
 use tokio::sync::OnceCell;
 use url::Url;
 use url::form_urlencoded;
@@ -12,13 +13,16 @@ use url::form_urlencoded;
 use crate::judge::seed::ActivityRules;
 
 /// Reads the body of a reply the page was served, when it is asked for.
-type ReadBody = Box<dyn Fn() -> BoxFuture<'static, Result<Bytes, String>> + Send + Sync>;
+pub(crate) type ReadBody = Box<dyn Fn() -> BoxFuture<'static, Result<Bytes, String>> + Send + Sync>;
 
-/// A data request the page was served: the values it carried and its reply's body, kept once read.
+/// A data request the page sent: the values it carried, the act it was sent in and its reply's
+/// body, kept once read.
 struct Served {
     values: HashSet<String>,
+    /// The act of the page's in force when it was sent ([`ListParts::keep`]).
+    act: u64,
     body: OnceCell<Bytes>,
-    read: Option<ReadBody>,
+    read: ReadBody,
 }
 
 impl Served {
@@ -26,8 +30,7 @@ impl Served {
         if let Some(body) = self.body.get() {
             return Some(body);
         }
-        let read = self.read.as_ref()?;
-        match self.body.get_or_try_init(read).await {
+        match self.body.get_or_try_init(&self.read).await {
             Ok(body) => Some(body),
             Err(why) => {
                 tracing::debug!(%why, "a data request's reply was not read: read again when asked again");
@@ -37,7 +40,11 @@ impl Served {
     }
 }
 
-/// The data a page was served, by where its data requests went.
+/// The data a page was served, by where its data requests went, each with the act it was sent in.
+///
+/// A page's acts are the acts of its request's own actions, numbered from 1 (0 while it loads, no
+/// act yet); the engine counts them. A list's next part is one whose cursor a reply gave, and what
+/// matters of it is the act the request that gave the cursor was sent in.
 pub struct ListParts {
     rules: Arc<ActivityRules>,
     served: Mutex<HashMap<String, Vec<Arc<Served>>>>,
@@ -53,11 +60,7 @@ impl std::fmt::Debug for ListParts {
 
 /// Where a request goes across its queries.
 fn place(method: &str, url: &Url) -> String {
-    format!(
-        "{method} {}{}",
-        url.origin().ascii_serialization(),
-        url.path()
-    )
+    format!("{method} {}{}", origin_of(url), url.path())
 }
 
 /// The values of `pairs` (`name=value&...`) whose name `named` takes, each as written and decoded.
@@ -135,28 +138,13 @@ impl ListParts {
         values
     }
 
-    /// Keep what a data request, which carried the body `sent`, was served (`body`).
-    pub fn keep(&self, method: &str, url: &Url, sent: Option<&[u8]>, body: Bytes) {
-        self.kept(method, url, sent, OnceCell::new_with(Some(body)), None);
-    }
-
-    /// Keep a data request the page was served, which carried the body `sent`, its reply's body
-    /// read by `read` when it is asked for.
-    pub fn keep_unread(&self, method: &str, url: &Url, sent: Option<&[u8]>, read: ReadBody) {
-        self.kept(method, url, sent, OnceCell::new(), Some(read));
-    }
-
-    fn kept(
-        &self,
-        method: &str,
-        url: &Url,
-        sent: Option<&[u8]>,
-        body: OnceCell<Bytes>,
-        read: Option<ReadBody>,
-    ) {
+    /// Keep a data request the page sent in the act `act`, which carried the body `sent`, its
+    /// reply's body read by `read` when it is asked for (an error until the reply came).
+    pub fn keep(&self, method: &str, url: &Url, sent: Option<&[u8]>, read: ReadBody, act: u64) {
         let served = Arc::new(Served {
             values: self.values(url, sent),
-            body,
+            act,
+            body: OnceCell::new(),
             read,
         });
         self.served()
@@ -165,11 +153,11 @@ impl ListParts {
             .push(served);
     }
 
-    /// Whether the data request, which carries the body `sent`, asks for the next part of a list.
-    pub async fn asks_next_part(&self, method: &str, url: &Url, sent: Option<&[u8]>) -> bool {
-        let Some(earlier) = self.served().get(&place(method, url)).cloned() else {
-            return false;
-        };
+    /// Whether the data request, which carries the body `sent`, asks for the next part of a list:
+    /// the act the request whose reply gave its cursor was sent in (the earliest, when several
+    /// replies gave it); none when it asks for none.
+    pub async fn next_part(&self, method: &str, url: &Url, sent: Option<&[u8]>) -> Option<u64> {
+        let earlier = self.served().get(&place(method, url)).cloned()?;
         let cursors: Vec<String> = self
             .values(url, sent)
             .into_iter()
@@ -177,16 +165,20 @@ impl ListParts {
             .filter(|v| !earlier.iter().any(|one| one.values.contains(v)))
             .collect();
         if cursors.is_empty() {
-            return false;
+            return None;
         }
+        let mut gave: Option<u64> = None;
         for one in &earlier {
+            if gave.is_some_and(|act| one.act >= act) {
+                continue;
+            }
             if let Some(body) = one.body().await
                 && cursors.iter().any(|c| contains(body, c))
             {
-                return true;
+                gave = Some(one.act);
             }
         }
-        false
+        gave
     }
 }
 

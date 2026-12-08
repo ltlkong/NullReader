@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::files::read_dir;
 use super::{Docs, NamedSet, SeedStore, Stored, Swap, new_version};
-use crate::bus::BusError;
+use crate::stores::BusError;
 
 /// A configured set: its name, and the directory that is its starting content.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -40,55 +40,30 @@ pub struct SetApplied {
     pub version: String,
 }
 
-/// A kind's sets as stored, in their order: what the worker lists.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct SetsListed {
-    /// The kind's version stamp.
-    pub version: String,
-    /// Its sets, in the order the services that take them merge them.
-    pub sets: Vec<SetListed>,
-}
-
-/// One set as stored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct SetListed {
-    /// The set's name.
-    pub name: String,
-    /// Document name -> its text.
-    pub files: Docs,
-}
-
-impl SetsListed {
-    /// What `stored` lists; `None` when it holds no set in an order.
-    ///
-    /// # Errors
-    /// [`BusError::Encode`] (its JSON error) when a set as stored does not read as a set's
-    /// documents.
-    pub fn of(stored: &Stored) -> Result<Option<Self>, BusError> {
-        let Some(version) = stored.version.clone() else {
-            return Ok(None);
-        };
-        if stored.order.is_empty() {
-            return Ok(None);
-        }
-        let sets = stored
-            .order
-            .iter()
-            .map(|name| -> Result<SetListed, BusError> {
-                let files: Docs = match stored.sets.get(name) {
-                    Some(json) => serde_json::from_str(json)?,
-                    None => Docs::new(),
-                };
-                Ok(SetListed {
-                    name: name.clone(),
-                    files,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(Self { version, sets }))
+/// What `stored` lists: its sets, in their order, each with its documents; `None` when it holds no
+/// set in an order.
+///
+/// # Errors
+/// [`BusError::Encode`] (its JSON error) when a set as stored does not read as a set's documents.
+pub fn listed(stored: &Stored) -> Result<Option<Vec<NamedSet>>, BusError> {
+    if stored.version.is_none() || stored.order.is_empty() {
+        return Ok(None);
     }
+    stored
+        .order
+        .iter()
+        .map(|name| -> Result<NamedSet, BusError> {
+            let files: Docs = match stored.sets.get(name) {
+                Some(json) => serde_json::from_str(json)?,
+                None => Docs::new(),
+            };
+            Ok(NamedSet {
+                name: name.clone(),
+                files,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 /// Whether `name` can name a kind or a set: 1-64 of a-z, 0-9, `-`, `_`.
@@ -271,7 +246,7 @@ pub async fn upload<S: SeedStore>(
     kind: &str,
     upload: NamedSet,
 ) -> Result<String, UploadError> {
-    let set = serde_json::to_string(&upload.docs).map_err(BusError::from)?;
+    let set = serde_json::to_string(&upload.files).map_err(BusError::from)?;
     let write = [(upload.name.clone(), set)];
     loop {
         let stored = store.read(kind).await?;

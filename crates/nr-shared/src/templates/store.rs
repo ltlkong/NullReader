@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use super::model::StoredTemplate;
-use crate::bus::{BusError, Hear};
 use crate::held::Weigh;
+use crate::stores::{BusError, Hear};
 
 /// The field of an origin's templates hash that holds its version; no template id.
 pub const VERSION_FIELD: &str = "v";

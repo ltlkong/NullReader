@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use nr_shared::bus::Heard;
 use nr_shared::proxy_pool::{ProxyStore, SeedWritten};
 use nr_shared::sched::TimetableStore;
+use nr_shared::stores::Heard;
 use nr_shared::time::Clock;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;

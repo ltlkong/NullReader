@@ -22,6 +22,7 @@ use nr_shared::model::Failure;
 use tokio::time::Instant;
 
 use crate::actions::page::Page;
+use crate::actions::pace::Strokes;
 use crate::interfaces::helpers::Exit;
 
 /// One unit: passes kinds of check on a page.
@@ -77,6 +78,9 @@ pub struct Given<'a> {
     /// ([`Solver::asks_outside`]); none for every other unit, and for a step
     /// out directly.
     pub exit: Option<&'a Exit>,
+    /// The hand's strokes over a page whose check measures it, as the actions seed says
+    /// ([`crate::actions::pace::strokes`]).
+    pub strokes: Strokes,
 }
 
 /// What a step that may ask an outside solving service gives a unit that

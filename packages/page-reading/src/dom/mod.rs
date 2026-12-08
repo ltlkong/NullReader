@@ -8,7 +8,7 @@ pub(crate) mod labels;
 pub(crate) mod paths;
 pub(crate) mod shown;
 
-use html_markdown::ParsedPage;
+use doc_markdown::ParsedPage;
 use scraper::{ElementRef, Node as HtmlNode};
 use url::Url;
 
@@ -130,8 +130,9 @@ impl<'a> Dom<'a> {
         &self.nodes[ix]
     }
 
-    /// Base for resolving relative URLs ([`ParsedPage::base`]).
-    pub fn base(&self) -> &'a Url {
+    /// Base for resolving relative URLs ([`ParsedPage::base`]); none for a page with no address
+    /// that names no base whole.
+    pub fn base(&self) -> Option<&'a Url> {
         self.page.base()
     }
 

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use html_markdown::ElementId;
+use doc_markdown::ElementId;
 
 use super::{HEADINGS, PartsReading, Viewed};
 use page_reading::collapsed;

@@ -17,7 +17,7 @@ use nr_shared::model::{Failure, FailureReason, Means};
 
 use super::Attempt;
 use crate::judge::compile::Lists;
-use crate::judge::judging::judgement::Judgement;
+use crate::judge::judging::Judgement;
 use crate::judge::seed::Passes;
 
 /// What is known of a reply once it is judged.
@@ -84,11 +84,19 @@ fn refusal(kind: Refusal, at: Attempt) -> FailureReason {
     }
 }
 
-/// The failure a judgement makes by itself, whatever the step is for: a
-/// challenge, a block, an address denied or a rate limit. Any other judgement leaves the
-/// status to decide, or [`unwhole`] for a step for the page.
-fn judged_failure(judgement: &Judgement, status: u16, at: Attempt) -> Option<Failure> {
-    let reason = match judgement.means {
+/// The reason of the failure a judgement makes by itself, whatever the step
+/// is for: a challenge, a block, an address denied or a rate limit. Any other
+/// judgement makes none: it leaves the status to decide, or [`unwhole`] for a
+/// step for the page.
+///
+/// The one reading of a judged page's refusal: a reply's failure
+/// ([`reply`]), a page that went to a document without one ([`went_to`]), and
+/// the page a step was stopped on (`StepRecord::stopped_on`, 2026-12-08: logic
+/// fix: learning read a stopped step's page by a mapping of its own, so an
+/// address denied out directly, or a check a proven session met, counted
+/// otherwise than on a step that ended on the same page).
+pub fn judged_reason(judgement: &Judgement, at: Attempt) -> Option<FailureReason> {
+    Some(match judgement.means {
         // A check only a person gets past is a captcha.
         Means::Challenged => refusal(
             Refusal::Challenge {
@@ -103,7 +111,12 @@ fn judged_failure(judgement: &Judgement, status: u16, at: Attempt) -> Option<Fai
         Means::Refused | Means::NotFound | Means::SentHome | Means::Error | Means::Incomplete => {
             return None;
         }
-    };
+    })
+}
+
+/// The failure a judgement makes by itself ([`judged_reason`]).
+fn judged_failure(judgement: &Judgement, status: u16, at: Attempt) -> Option<Failure> {
+    let reason = judged_reason(judgement, at)?;
     // A challenge on a request that carried a previously working session
     // means the session expired, not that the site got harder.
     let prefix = if reason == FailureReason::SessionExpired {
@@ -276,14 +289,22 @@ fn no_page(
         // gave up waiting on it) is the site's answer to us, and so is a
         // server error and a redirect we did not (or could not) follow.
         300..=599 => http(FailureReason::HttpStatus),
+        // A status no HTTP class names (LinkedIn's `999`) says nothing by
+        // itself: what the judge made of the reply decides, as for a page
+        // with a success status (a page withheld is the visitor refused),
+        // and with no rule naming it, it is the site's answer to us all the
+        // same, never our engine's fault.
+        600..=999 => judgement
+            .and_then(|j| unwhole(j, status, at))
+            .unwrap_or_else(|| http(FailureReason::HttpStatus)),
         _ => Failure::new(FailureReason::Engine, format!("unexpected status {status}")),
     }
 }
 
-/// A document a live page went to that the site answered with a status
-/// and nothing its tool shows (an error status with no body, say): its
-/// tool's own error page committed in its place, so no page of it was
-/// judged ([`went_to`]).
+/// A document a live page went to, its first as any other, that the site
+/// answered with a status and nothing its tool shows (an error status with
+/// no body, say): its tool's own error page committed in its place, so no
+/// page of it was judged ([`went_to`]).
 #[derive(Debug, Clone)]
 pub struct WentTo {
     /// The status the site answered the document with.
@@ -291,6 +312,9 @@ pub struct WentTo {
     /// The reply carries a header only a proxy writes (the seed's
     /// `proxy-error-headers`, [`crate::judge::Judge::proxy_wrote`]).
     pub proxy_wrote: bool,
+    /// The document is the one the step asked for, the page's first; not
+    /// one the page went to by itself.
+    pub asked: bool,
     /// What the page was judged last before it went there (none: whole,
     /// or never judged).
     pub before: Option<Before>,
@@ -308,22 +332,23 @@ pub struct Before {
 /// What a document the page navigated to without a page ([`WentTo`]) means
 /// for the step at `at`. If a judgement had already failed the page (check,
 /// block, address denied, rate limit), that judgement stands with its vendor
-/// and check. Otherwise it is a bodiless reply with its status from an
-/// address the page chose (so a missing address is the site's doing).
-/// Proxy-written replies (its 407, or 502/504 for unreachable sites) are
-/// never the site's.
+/// and check. Otherwise it is a bodiless reply with its status, as
+/// [`no_page`] reads one: to the address the step asked for (a missing
+/// address the request's), or to one the page chose (a missing address the
+/// site's doing). Proxy-written replies (its 407, or 502/504 for unreachable
+/// sites) are never the site's.
 pub fn went_to(went: &WentTo, at: Attempt) -> Failure {
     let status = went.status;
     let by_proxy = matches!(status, 502 | 504) && at.used_proxy && went.proxy_wrote;
     if status == 407 || by_proxy {
-        return no_page(status, None, at, by_proxy, false);
+        return no_page(status, None, at, by_proxy, went.asked);
     }
     let refused = went.before.as_ref().and_then(|before| {
         let mut failure = judged_failure(&before.judgement, before.status, at)?;
         failure.message = format!("what the page showed before it: {}", failure.message);
         Some(carrying(failure, &before.judgement))
     });
-    refused.unwrap_or_else(|| no_page(status, None, at, false, false))
+    refused.unwrap_or_else(|| no_page(status, None, at, false, went.asked))
 }
 
 /// A gateway error written by the proxy rather than the origin: the reply

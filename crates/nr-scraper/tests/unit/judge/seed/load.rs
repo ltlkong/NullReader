@@ -1,26 +1,38 @@
+use std::path::PathBuf;
+
 use super::*;
+use crate::judge::compile::Compiled;
 use crate::judge::judges::{base_dir, read_dirs};
 
-/// The base seed directory as read, and one more holding `files`.
-fn layered(files: &[(&'static str, &str)]) -> Result<Option<Read>, SeedError> {
-    merge(&[base(), dir("extra", files)])
+/// `sets` merged and, as a take does, compiled: the merged set.
+fn taken(sets: &[NamedSet]) -> Result<Option<Seeds>, SeedError> {
+    let Some(seeds) = merge(sets)? else {
+        return Ok(None);
+    };
+    Compiled::compile(seeds.clone())?;
+    Ok(Some(seeds))
 }
 
-fn base() -> Dir {
+/// The base seed directory as read, and one more holding `files`.
+fn layered(files: &[(&'static str, &str)]) -> Result<Option<Seeds>, SeedError> {
+    taken(&[base(), dir("extra", files)])
+}
+
+fn base() -> NamedSet {
     let path = base_dir();
-    Dir {
-        files: FILES
-            .into_iter()
-            .filter_map(|n| std::fs::read_to_string(path.join(n)).ok().map(|t| (n, t)))
-            .collect(),
-        path,
+    NamedSet {
+        name: path.display().to_string(),
+        files: nr_shared::seed::files::read_dir(&path).unwrap(),
     }
 }
 
-fn dir(path: &str, files: &[(&'static str, &str)]) -> Dir {
-    Dir {
-        path: PathBuf::from(path),
-        files: files.iter().map(|(n, t)| (*n, t.to_string())).collect(),
+fn dir(name: &str, files: &[(&'static str, &str)]) -> NamedSet {
+    NamedSet {
+        name: name.into(),
+        files: files
+            .iter()
+            .map(|(n, t)| ((*n).to_string(), t.to_string()))
+            .collect(),
     }
 }
 
@@ -30,11 +42,11 @@ fn err(files: &[(&'static str, &str)]) -> String {
 
 #[test]
 fn the_base_directory_is_a_whole_set() {
-    let read = read_dirs(&[base_dir()]).unwrap().unwrap();
-    assert!(read.seeds.activity.is_some() && read.seeds.probe.is_some());
-    assert!(!read.seeds.interception.block.is_empty());
-    assert!(read.seeds.vendors.is_empty(), "the core names no vendor");
-    assert!(read.seeds.rules.iter().all(|r| r.vendor.is_none()));
+    let read = read_dirs(&[base_dir()]).unwrap();
+    assert!(read.activity.is_some() && read.probe.is_some());
+    assert!(!read.interception.block.is_empty());
+    assert!(read.vendors.is_empty(), "the core names no vendor");
+    assert!(read.rules.iter().all(|r| r.vendor.is_none()));
 }
 
 #[test]
@@ -61,7 +73,7 @@ fn an_id_twice_names_both_files() {
         "{e}"
     );
     let twice = "- id: v\n- id: v\n";
-    let e = merge(&[base(), dir("extra", &[("vendors.yaml", twice)])])
+    let e = taken(&[base(), dir("extra", &[("vendors.yaml", twice)])])
         .unwrap_err()
         .to_string();
     assert!(
@@ -77,15 +89,15 @@ fn a_rule_names_only_what_is_declared_at_or_before_it() {
     assert_eq!(
         e,
         "extra/rules.yaml: item 1 (id \"x-blocked\"): vendor `x` is declared in no vendors.yaml \
-         of this directory or one before"
+         of this set or one before"
     );
     // Declared in the same directory: it holds.
     let read = layered(&[("rules.yaml", rule), ("vendors.yaml", "- id: x\n")])
         .unwrap()
         .unwrap();
-    assert!(read.seeds.rules.iter().any(|r| r.id == "x-blocked"));
+    assert!(read.rules.iter().any(|r| r.id == "x-blocked"));
     // Declared only in a later directory: it does not.
-    let e = merge(&[
+    let e = taken(&[
         base(),
         dir("first", &[("rules.yaml", rule)]),
         dir("second", &[("vendors.yaml", "- id: x\n")]),
@@ -120,18 +132,75 @@ fn a_bad_item_is_named_where_it_is_written() {
     assert!(e.starts_with("extra/lists.yaml: "), "{e}");
 }
 
+/// A part of a page a rule's sign and its decision both find is a selector list of the rules' own,
+/// in any directory: read by `seen` or `empty` and by `list()`, and selectors whether read or not.
+#[test]
+fn a_rules_selector_list_is_read_by_its_id() {
+    let parts = "- { id: extra-parts, selectors: ['[data-extra]'] }\n";
+    let rule = "- id: extra-part\n  means: incomplete\n  when:\n    - empty: { list: extra-parts }\n    - xpath: list('extra-parts')[not(drawn(.))]\n";
+    assert!(layered(&[("lists.yaml", parts), ("rules.yaml", rule)]).is_ok());
+    assert!(layered(&[("lists.yaml", parts)]).is_ok());
+    let e = err(&[(
+        "lists.yaml",
+        "- { id: extra-parts, selectors: ['a > > b'] }\n",
+    )]);
+    assert!(e.starts_with("list `extra-parts`: "), "{e}");
+    let e = err(&[("rules.yaml", rule)]);
+    assert!(
+        e.ends_with("empty { list: extra-parts }: no selector list of lists.yaml"),
+        "{e}"
+    );
+}
+
+/// The probe's loader names are the pattern of conditions.yaml the rules' loader signs read, which
+/// the probe and `loaders()` read in any case: its leading `(?i)` is theirs.
+#[test]
+fn the_probes_loader_names_are_a_pattern_of_conditions_yaml() {
+    let with_probe = |named: &str| {
+        let mut set = base();
+        let probe =
+            set.files["probe.yaml"].replace("named: $loader-names", &format!("named: {named}"));
+        set.files.insert("probe.yaml".into(), probe);
+        taken(&[set])
+    };
+    let seeds = with_probe("$loader-names").unwrap().unwrap();
+    let probe = Compiled::compile(seeds).unwrap().probe();
+    let named = &probe.params.loaders.named;
+    assert!(
+        named.starts_with("skeleton|") && named.ends_with("|animate-pulse"),
+        "{named}"
+    );
+    assert!(with_probe("'spinner|loader'").is_ok());
+    for (named, says) in [
+        (
+            "$nope",
+            "$nope: no condition of conditions.yaml written as one string (a pattern)",
+        ),
+        (
+            "$titles",
+            "$titles: no condition of conditions.yaml written as one string (a pattern)",
+        ),
+        (
+            "$no-results-words",
+            "$no-results-words: read in any case, its pattern begins with (?i)",
+        ),
+    ] {
+        assert_eq!(
+            with_probe(named).unwrap_err().to_string(),
+            format!("probe.yaml: loaders.named: {says}")
+        );
+    }
+}
+
 #[test]
 fn activity_and_probe_are_in_one_directory() {
     let activity = std::fs::read_to_string(base_dir().join("activity.yaml")).unwrap();
     let e = err(&[("activity.yaml", &activity)]);
-    assert!(
-        e.starts_with("activity.yaml is in two seed directories: "),
-        "{e}"
-    );
+    assert!(e.starts_with("activity.yaml is in two seed sets: "), "{e}");
     // The base directory without it: no set.
     let mut without = base();
-    without.files.retain(|(name, _)| *name != "activity.yaml");
-    let e = merge(&[without]).unwrap_err().to_string();
+    without.files.retain(|name, _| name != "activity.yaml");
+    let e = taken(&[without]).unwrap_err().to_string();
     assert_eq!(e, "no activity.yaml");
 }
 
@@ -140,7 +209,7 @@ fn interception_items_merge() {
     // Block items of a later directory are added to the base's.
     let mine = "block:\n- id: mine\n  rule: '||mine.example^$script'\n  why: a test\n";
     let read = layered(&[("interception.yaml", mine)]).unwrap().unwrap();
-    let block = &read.seeds.interception.block;
+    let block = &read.interception.block;
     assert!(
         block.iter().any(|i| i.id == "medallia-survey") && block.iter().any(|i| i.id == "mine")
     );
@@ -154,6 +223,48 @@ fn interception_items_merge() {
             && e.ends_with("and extra/interception.yaml: item 1 (id \"medallia-survey\")"),
         "{e}"
     );
+}
+
+#[test]
+fn a_sister_brands_least_characters_are_one_directorys_and_at_least_one() {
+    let read = layered(&[]).unwrap().unwrap();
+    assert_eq!(read.interception.sister_brand_characters, Some(4));
+    // Given by a second directory too: refused, naming both.
+    let e = err(&[("interception.yaml", "sister_brand_characters: 3\n")]);
+    assert!(
+        e.starts_with("interception.yaml's sister_brand_characters is in two seed sets: ")
+            && e.ends_with(" and extra/interception.yaml"),
+        "{e}"
+    );
+    // The base directory with it changed, or without it.
+    let given = |value: Option<&str>| {
+        let mut changed = base();
+        for (name, text) in &mut changed.files {
+            if name == "interception.yaml" {
+                let line = text
+                    .lines()
+                    .find(|l| l.starts_with("sister_brand_characters:"))
+                    .unwrap()
+                    .to_string();
+                let now = value.map_or(String::new(), |v| format!("sister_brand_characters: {v}"));
+                *text = text.replace(&line, &now);
+            }
+        }
+        taken(&[changed]).map(drop).map_err(|e| e.to_string())
+    };
+    given(Some("1")).unwrap();
+    assert_eq!(
+        given(None).unwrap_err(),
+        "interception.yaml: no sister_brand_characters"
+    );
+    assert_eq!(
+        given(Some("0")).unwrap_err(),
+        "interception.yaml: sister_brand_characters is at least 1 character"
+    );
+    for wrong in ["-1", "four", "[4]"] {
+        let e = given(Some(wrong)).unwrap_err();
+        assert!(e.contains("interception.yaml: "), "{wrong}: {e}");
+    }
 }
 
 #[test]
@@ -178,19 +289,17 @@ fn the_interception_seed_is_strict() {
 #[test]
 fn nothing_in_any_directory_is_no_set() {
     assert!(
-        merge(&[dir("a", &[]), dir("b", &[("rules.yaml", "# none\n")])])
+        taken(&[dir("a", &[]), dir("b", &[("rules.yaml", "# none\n")])])
             .unwrap()
             .is_none()
     );
-    let e = read_dirs(&[PathBuf::from("/nowhere/judge")])
-        .unwrap_err()
-        .to_string();
+    let e = read_dirs(&[PathBuf::from("/nowhere/judge")]).unwrap_err();
     assert_eq!(e, "seed directory /nowhere/judge is not there");
 }
 
 #[test]
 fn where_a_vendor_draws_a_check_names_a_declared_check_by_a_selector() {
-    // The set is compiled as it is read.
+    // The set is compiled as it is taken.
     let compile = |vendors: &str| layered(&[("vendors.yaml", vendors)]).map(drop);
     compile("- id: x\n  checks: { captcha: '#x-box' }\n").unwrap();
     let e = compile("- id: x\n  checks: { hold-tight: '#x-box' }\n").unwrap_err();
@@ -202,6 +311,46 @@ fn where_a_vendor_draws_a_check_names_a_declared_check_by_a_selector() {
     let e = compile("- id: x\n  checks: { captcha: 'div[' }\n").unwrap_err();
     assert!(
         e.to_string().contains("`x` draws `captcha` in \"div[\""),
+        "{e}"
+    );
+}
+
+#[test]
+fn shared_hosting_domains_of_every_directory_are_merged_each_once() {
+    let base = layered(&[]).unwrap().unwrap().interception.shared_hosting;
+    assert!(base.iter().any(|item| item.domain == "cloudfront.net"));
+    let read = layered(&[(
+        "interception.yaml",
+        "shared_hosting:\n- { domain: hosting.example, why: w }\n",
+    )])
+    .unwrap()
+    .unwrap();
+    let domains: Vec<&str> = read
+        .interception
+        .shared_hosting
+        .iter()
+        .map(|item| item.domain.as_str())
+        .collect();
+    assert_eq!(domains.len(), base.len() + 1);
+    assert_eq!(domains.last(), Some(&"hosting.example"));
+    assert!(domains.contains(&"cloudfront.net"));
+    // A domain written in two directories: refused, naming both.
+    let e = err(&[(
+        "interception.yaml",
+        "shared_hosting:\n- { domain: cloudfront.net, why: w }\n",
+    )]);
+    assert!(
+        e.starts_with("shared hosting domain \"cloudfront.net\" is written twice: ")
+            && e.ends_with("and extra/interception.yaml: item 1 (id \"cloudfront.net\")"),
+        "{e}"
+    );
+    // A domain that is not a host name in lower case refuses the set.
+    let e = err(&[(
+        "interception.yaml",
+        "shared_hosting:\n- { domain: '*.Hosting.example', why: w }\n",
+    )]);
+    assert!(
+        e.contains("interception.yaml: shared hosting domain \"*.Hosting.example\""),
         "{e}"
     );
 }

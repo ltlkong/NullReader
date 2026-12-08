@@ -31,6 +31,7 @@ fn a_failures_blame_follows_from_its_reason() {
         (R::NotTaken, Blame::Planner),
         (R::UsageLimit, Blame::Planner),
         (R::NoParkedPage, Blame::Planner),
+        (R::NoStoredPage, Blame::Planner),
         (R::RenderFailed, Blame::Service),
         (R::Lost, Blame::Service),
         (R::Internal, Blame::Service),

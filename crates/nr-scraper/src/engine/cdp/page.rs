@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::actions::{Area, PageError, Posts, ScreenFrame, Walk};
+use crate::actions::{Area, PageError, Posts, ScreenFrame};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cdp_pilot::{
@@ -13,8 +13,9 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::context::ContextGuard;
+use super::events;
 use super::shot::{self, Camera};
-use super::{events, navigate};
+use super::storage;
 use crate::engine::live::{LivePage, PageEvents};
 use crate::interfaces::ScrapeError;
 
@@ -34,8 +35,18 @@ pub trait Side: Send + Sync + 'static {
         None
     }
 
-    /// The page was not closed or its context not disposed.
-    fn retired(&mut self) {}
+    /// What a navigation the tool failed is to the step: `err`, [`cdp_pilot::Error::Timeout`] for
+    /// one not committed by its bound. By default, the tool failing to `navigate`.
+    fn navigation_failed(&self, err: cdp_pilot::Error) -> ScrapeError {
+        self.failure("navigate", err)
+    }
+
+    /// The tool committed its own error page in place of the document asked: `Ok` when the page is
+    /// driven on so, its driver reading what failed from the page's events as of any document the
+    /// page goes to (`crate::engine::drive`), else what that is to the step.
+    fn error_page(&self) -> Result<(), ScrapeError> {
+        Ok(())
+    }
 }
 
 /// A page and its context, and its tool's side, closed as one.
@@ -55,6 +66,8 @@ pub struct CdpPage<S: Side> {
     navigation: Option<Navigation>,
     /// It was loaded again (`reload`) in the current step.
     reloaded: bool,
+    /// Where the last pointer event sent to it put the pointer.
+    pointer: std::sync::Mutex<Option<(f64, f64)>>,
 }
 
 impl<S: Side> std::fmt::Debug for CdpPage<S> {
@@ -80,7 +93,16 @@ impl<S: Side> CdpPage<S> {
             init_scripts: Vec::new(),
             navigation: None,
             reloaded: false,
+            pointer: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The pointer is sent to `(x, y)`.
+    fn pointed(&self, x: f64, y: f64) {
+        *self
+            .pointer
+            .lock()
+            .expect("the pointer's lock is never poisoned") = Some((x, y));
     }
 
     pub(crate) fn page(&self) -> &Page {
@@ -92,6 +114,12 @@ impl<S: Side> CdpPage<S> {
     pub(crate) fn context(&self) -> &ContextGuard {
         self.context
             .as_ref()
+            .expect("a page has its context until it is closed")
+    }
+
+    pub(crate) fn context_mut(&mut self) -> &mut ContextGuard {
+        self.context
+            .as_mut()
             .expect("a page has its context until it is closed")
     }
 
@@ -115,6 +143,17 @@ impl<S: Side> CdpPage<S> {
         }
     }
 
+    /// A session's cookies not planted ([`storage::plant`]): the tool failing is the side's failure,
+    /// a cookie it did not keep the engine's.
+    pub(crate) fn unplanted(&self, err: storage::Unplanted) -> ScrapeError {
+        match err {
+            storage::Unplanted::Tool { what, err } => self.failure(what, err),
+            dropped @ storage::Unplanted::Dropped { .. } => {
+                ScrapeError::engine("session cookies", dropped)
+            }
+        }
+    }
+
     /// The page sets off to another document: no document response or navigation of the last one is
     /// kept.
     fn new_navigation(&mut self) {
@@ -124,17 +163,41 @@ impl<S: Side> CdpPage<S> {
         self.navigation = None;
     }
 
-    /// Navigate the main frame to `url` within `timeout`, through the context's forwarder when it
-    /// goes out through one.
-    pub(crate) async fn goto_within(
-        &mut self,
-        url: &str,
-        timeout: Duration,
-    ) -> Result<&Navigation, ScrapeError> {
+    /// Navigate the main frame to `url` by `until`: the one navigation of a page, on either engine.
+    /// It returns at the commit, with what was committed, the document going on loading; its
+    /// tool's own error page in the document's place is as its side says ([`Side::error_page`]). A
+    /// navigation that failed before it committed, or did not commit by `until`, is what its side
+    /// says ([`Side::navigation_failed`]), but the forwarder's failure when the context goes out
+    /// through one that failed it.
+    pub(crate) async fn goto(&mut self, url: &str, until: Instant) -> Result<Commit, ScrapeError> {
         self.new_navigation();
-        let navigation =
-            navigate::goto(self.page(), url, timeout, self.context().forwarded()).await?;
-        Ok(self.navigation.insert(navigation))
+        let started = Instant::now();
+        let went = tokio::time::timeout_at(until, self.page().goto(url))
+            .await
+            .unwrap_or(Err(cdp_pilot::Error::Timeout));
+        match went {
+            Ok(navigation) => {
+                let commit = navigation.commit();
+                if commit == Commit::ErrorPage {
+                    self.side().error_page()?;
+                }
+                tracing::debug!(
+                    committed_ms = started.elapsed().as_millis() as u64,
+                    ?commit,
+                    "committed"
+                );
+                self.navigation = Some(navigation);
+                Ok(commit)
+            }
+            Err(err) => Err(self
+                .context()
+                .forwarded()
+                .and_then(|f| f.failure_for(url, started))
+                .unwrap_or_else(|| match err {
+                    cdp_pilot::Error::Moved(why) => ScrapeError::Moved(format!("navigate: {why}")),
+                    err => self.side().navigation_failed(err),
+                })),
+        }
     }
 
     /// The current navigation's document loaded: what a reply's body is read after.
@@ -144,18 +207,6 @@ impl<S: Side> CdpPage<S> {
         };
         let loaded = navigation.loaded().await;
         loaded.map_err(|e| self.failure("load", e))
-    }
-
-    /// Navigate the main frame to `url` by the tool's own navigation, bounded by nothing but its
-    /// caller.
-    pub(crate) async fn go(&mut self, url: &str) -> Result<Commit, ScrapeError> {
-        self.new_navigation();
-        let navigation = self
-            .page()
-            .goto(url)
-            .await
-            .map_err(|e| self.failure("navigate", e))?;
-        Ok(self.navigation.insert(navigation).commit())
     }
 
     /// Report `zone` (IANA) as the time zone of the page's documents, its cross-site frames' too.
@@ -179,12 +230,12 @@ impl<S: Side> CdpPage<S> {
         Ok(())
     }
 
-    /// The page's screenshot (`shot`).
-    pub(crate) async fn screenshot(&self) -> Result<Bytes, ScrapeError> {
-        shot::screenshot(self).await
+    /// The page's screenshot (`shot`), made by `until`.
+    pub(crate) async fn screenshot(&self, until: Instant) -> Result<Bytes, ScrapeError> {
+        shot::screenshot(self, until).await
     }
 
-    /// Ready the page for another step.
+    /// Ready the page for another step, within `timeout`.
     pub(crate) async fn blank(&mut self, timeout: Duration) -> bool {
         if self.navigation.as_ref().is_some_and(|n| !n.is_over()) {
             return false;
@@ -195,17 +246,11 @@ impl<S: Side> CdpPage<S> {
                 return false;
             }
         }
-        self.navigation = None;
         self.reloaded = false;
-        let blank = async {
-            let Ok(mut navigation) =
-                navigate::goto(self.page(), "about:blank", timeout, None).await
-            else {
-                return false;
-            };
-            navigation.loaded().await.is_ok()
-        };
-        matches!(tokio::time::timeout(timeout, blank).await, Ok(true))
+        let until = Instant::now() + timeout;
+        let blank =
+            async { self.goto("about:blank", until).await.is_ok() && self.loaded().await.is_ok() };
+        matches!(tokio::time::timeout_at(until, blank).await, Ok(true))
     }
 
     /// Close the page, then dispose its context, then let its side go; return once all is done.
@@ -234,24 +279,18 @@ struct Parts<S> {
 }
 
 impl<S: Side> Parts<S> {
-    /// Close the page and dispose of its context.
-    async fn close(mut self) {
+    /// Close the page and dispose of its context (which takes its pages with it). What the context
+    /// takes of its tool's room is given back by its disposal ([`ContextGuard`]), even when this is
+    /// cut short.
+    async fn close(self) {
         if let Some(page) = self.page
             && let Err(err) = page.close().await
         {
             tracing::warn!(error = %chain(&err), "a page was not closed");
-            if let Some(side) = self.side.as_mut() {
-                side.retired();
-            }
         }
         drop(self.frames);
-        if let Some(context) = self.context
-            && let Err(err) = context.dispose().await
-        {
-            tracing::warn!(error = %chain(&err), "a page's browser context was not disposed");
-            if let Some(side) = self.side.as_mut() {
-                side.retired();
-            }
+        if let Some(context) = self.context {
+            context.dispose().await;
         }
         drop(self.side);
     }
@@ -360,10 +399,6 @@ impl<S: Side> Camera for CdpPage<S> {
             .map_err(|e| self.failure("screenshot", e))
     }
 
-    async fn to(&self, top: f64) -> Result<(), String> {
-        Walk::window_to(self, top).await.map_err(|e| e.to_string())
-    }
-
     async fn capture(&self, clip: Clip, beyond_view: bool) -> Result<Vec<u8>, ScrapeError> {
         self.page()
             .capture(clip, beyond_view)
@@ -379,6 +414,34 @@ impl<S: Side> Camera for CdpPage<S> {
     }
 }
 
+/// What `told` holds, made into what `of` makes of it, kept current in a task of its own until
+/// either side is gone.
+fn mapped<A, B>(
+    mut told: watch::Receiver<A>,
+    of: impl Fn(&A) -> B + Send + 'static,
+) -> watch::Receiver<B>
+where
+    A: Send + Sync + 'static,
+    B: Send + Sync + 'static,
+{
+    let (tell, receiver) = watch::channel(of(&told.borrow_and_update()));
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = tell.closed() => break,
+                changed = told.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let made = of(&told.borrow_and_update());
+                    tell.send_replace(made);
+                }
+            }
+        }
+    });
+    receiver
+}
+
 /// An operation of the actions module the package failed.
 fn act_error(err: cdp_pilot::Error) -> PageError {
     match err {
@@ -391,10 +454,6 @@ fn act_error(err: cdp_pilot::Error) -> PageError {
 /// The actions module's adaptor.
 #[async_trait]
 impl<S: Side> crate::actions::Page for CdpPage<S> {
-    async fn click(&self, selector: &str) -> Result<(), PageError> {
-        self.page().click(selector).await.map_err(act_error)
-    }
-
     async fn type_text(&self, text: &str) -> Result<(), PageError> {
         self.page().type_text(text).await.map_err(act_error)
     }
@@ -404,18 +463,29 @@ impl<S: Side> crate::actions::Page for CdpPage<S> {
     }
 
     async fn wheel(&self, x: f64, y: f64, dx: f64, dy: f64) -> Result<(), PageError> {
+        self.pointed(x, y);
         self.page().wheel(x, y, dx, dy).await.map_err(act_error)
     }
 
+    fn pointer(&self) -> Option<(f64, f64)> {
+        *self
+            .pointer
+            .lock()
+            .expect("the pointer's lock is never poisoned")
+    }
+
     async fn pointer_move(&self, x: f64, y: f64) -> Result<(), PageError> {
+        self.pointed(x, y);
         self.page().mouse_move(x, y).await.map_err(act_error)
     }
 
     async fn pointer_down(&self, x: f64, y: f64) -> Result<(), PageError> {
+        self.pointed(x, y);
         self.page().mouse_down(x, y).await.map_err(act_error)
     }
 
     async fn pointer_up(&self, x: f64, y: f64) -> Result<(), PageError> {
+        self.pointed(x, y);
         self.page().mouse_up(x, y).await.map_err(act_error)
     }
 
@@ -430,26 +500,13 @@ impl<S: Side> crate::actions::Page for CdpPage<S> {
     }
 
     async fn screencast(&self) -> Result<watch::Receiver<Option<ScreenFrame>>, PageError> {
-        let mut drawn = self.page().screencast().await.map_err(act_error)?;
-        let (frames, receiver) = watch::channel(None);
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = frames.closed() => break,
-                    changed = drawn.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        let frame = drawn.borrow_and_update().clone();
-                        frames.send_replace(frame.map(|f| ScreenFrame {
-                            png: f.png,
-                            view_width: f.view_width,
-                        }));
-                    }
-                }
-            }
-        });
-        Ok(receiver)
+        let drawn = self.page().screencast().await.map_err(act_error)?;
+        Ok(mapped(drawn, |frame| {
+            frame.clone().map(|f| ScreenFrame {
+                png: f.png,
+                view_width: f.view_width,
+            })
+        }))
     }
 
     async fn wait_for(&self, selector: &str, until: Instant) -> Result<(), PageError> {
@@ -497,40 +554,20 @@ impl<S: Side> crate::actions::Page for CdpPage<S> {
             .side()
             .posts()
             .ok_or_else(|| PageError::Tool("the page does not follow its posts".into()))?;
-        let mut told = posts.told();
-        let of = |sent: cdp_pilot::PostsSent| Posts {
+        Ok(mapped(posts.told(), |sent| Posts {
             document: sent.document,
             sent: sent.sent,
             open: sent.open,
-        };
-        let (tell, receiver) = watch::channel(of(*told.borrow_and_update()));
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = tell.closed() => break,
-                    changed = told.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        let sent = *told.borrow_and_update();
-                        tell.send_replace(of(sent));
-                    }
-                }
-            }
-        });
-        Ok(receiver)
+        }))
     }
 
-    /// Bounded by `until`, as a step's navigation is by its deadline, through the context's
-    /// forwarder when it goes out through one.
+    /// The page's one navigation ([`CdpPage::goto`]), bounded by `until`: the document it commits,
+    /// its tool's own error page as much as the one asked, is the page's next.
     async fn visit(&mut self, url: &str, until: Instant) -> Result<(), PageError> {
-        self.goto_within(url, until.saturating_duration_since(Instant::now()))
-            .await
-            .map(drop)
-            .map_err(|e| match e {
-                ScrapeError::Moved(why) => PageError::Moved(why),
-                e => PageError::Tool(chain(&e).to_string()),
-            })
+        self.goto(url, until).await.map(drop).map_err(|e| match e {
+            ScrapeError::Moved(why) => PageError::Moved(why),
+            e => PageError::Tool(chain(&e).to_string()),
+        })
     }
 
     async fn read(&self, expression: &str) -> Result<serde_json::Value, PageError> {

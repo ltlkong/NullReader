@@ -1,3 +1,4 @@
+use nr_shared::model::Country;
 use nr_shared::model::{
     CountryChoice, Ended, Failure, FailureReason, MapSpec, Reach, SitemapUse, TaskEnd, TaskSpec,
     TaskStatus, TaskType, TaskTypeSpec,
@@ -10,11 +11,11 @@ fn spec(id: u128, kind: TaskTypeSpec, parent: Option<TaskId>) -> TaskSpec {
         id: TaskId::from_u128(id),
         type_spec: kind,
         parent,
-        url: "https://a.example/page".into(),
-        original_url: "a.example/page?utm_source=x".into(),
-        origin: "https://a.example".into(),
+        url: Some("https://a.example/page".into()),
+        original_url: Some("a.example/page?utm_source=x".into()),
+        origin: Some("https://a.example".into()),
         formats: Vec::new(),
-        country: "US".into(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions: Vec::new(),
         selectors: std::collections::BTreeMap::default(),
@@ -22,6 +23,7 @@ fn spec(id: u128, kind: TaskTypeSpec, parent: Option<TaskId>) -> TaskSpec {
         traffic_limit_bytes: 1,
         created_at_ms: 1_790_000_000_000 + id as u64,
         reply_to: None,
+        max_age_ms: 0,
     }
 }
 
@@ -59,7 +61,8 @@ fn a_task_is_shown_by_what_its_row_holds() {
     let todo = summary((open(1), Some(LiveState::Todo)));
     assert_eq!(todo.task_type, TaskType::Scrape);
     assert_eq!(
-        todo.url, "a.example/page?utm_source=x",
+        todo.url.as_deref(),
+        Some("a.example/page?utm_source=x"),
         "as the request sent it"
     );
     assert_eq!(todo.status, TaskStatus::Todo);

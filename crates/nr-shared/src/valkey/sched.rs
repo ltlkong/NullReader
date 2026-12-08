@@ -11,11 +11,13 @@ use super::conn::Kv;
 use super::keys;
 use super::lua;
 use super::signals;
-use crate::bus::{BusError, Hear};
 use crate::sched::TimetableStore;
+use crate::stores::{BusError, Hear};
 
 static TAKE_DUE: LazyLock<Script> =
-    LazyLock::new(|| lua::script(&[include_str!("scripts/sched_take_due.lua")]));
+    LazyLock::new(|| lua::script(&[lua::SCHED_ADD, include_str!("scripts/sched_take_due.lua")]));
+static DONE: LazyLock<Script> =
+    LazyLock::new(|| lua::script(&[include_str!("scripts/sched_done.lua")]));
 static ADD: LazyLock<Script> =
     LazyLock::new(|| lua::script(&[lua::SCHED_ADD, include_str!("scripts/sched_entry_add.lua")]));
 
@@ -70,11 +72,28 @@ impl TimetableStore for ValkeyTimetableStore {
         Ok(first.first().map(|(_, at)| *at as u64))
     }
 
-    async fn take_due(&self, now_ms: u64, limit: usize) -> Result<Vec<String>, BusError> {
-        let cfg = json!({"now": now_ms.to_string(), "limit": limit});
+    async fn take_due(
+        &self,
+        now_ms: u64,
+        limit: usize,
+        held_until_ms: Option<u64>,
+    ) -> Result<Vec<String>, BusError> {
+        let cfg = json!({
+            "now": now_ms.to_string(),
+            "limit": limit,
+            "held_until": held_until_ms.map_or_else(String::new, |at| at.to_string()),
+        });
         Ok(lua::call(&TAKE_DUE, std::slice::from_ref(&self.key), &cfg)
             .invoke_async(&mut self.kv.conn())
             .await?)
+    }
+
+    async fn done(&self, entry: &str, held_until_ms: u64) -> Result<(), BusError> {
+        let cfg = json!({"entry": entry, "held_until": held_until_ms.to_string()});
+        let _: i64 = lua::call(&DONE, std::slice::from_ref(&self.key), &cfg)
+            .invoke_async(&mut self.kv.conn())
+            .await?;
+        Ok(())
     }
 
     fn follow(&self, shutdown: CancellationToken, hear: Hear<u64>) {

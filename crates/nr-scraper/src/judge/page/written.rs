@@ -99,6 +99,20 @@ fn lex(source: &str) -> Result<Vec<Lexed>, String> {
     Ok(out)
 }
 
+/// The text of `source` when it is one string and nothing else (a pattern a named condition
+/// writes).
+pub(super) fn literal(source: &str) -> Result<Option<String>, String> {
+    Ok(match lex(source)?.as_slice() {
+        [
+            Lexed {
+                token: Token::Literal(text),
+                ..
+            },
+        ] => Some(text.clone()),
+        _ => None,
+    })
+}
+
 /// The named conditions of a seed set (`conditions.yaml`), each an XPath expression read as
 /// `$<id>`.
 pub(crate) type Conditions = HashMap<String, String>;

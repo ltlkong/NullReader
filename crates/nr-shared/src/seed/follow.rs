@@ -8,8 +8,8 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::{Docs, NamedSet, SeedKind, SeedStore, Stored};
-use crate::bus::BusError;
 use crate::held::{self, Follow};
+use crate::stores::BusError;
 
 /// `K`'s sets as `stored`, in their order, checked and compiled.
 ///
@@ -21,9 +21,9 @@ pub fn take<K: SeedKind>(stored: &Stored) -> Result<K::Held, String> {
         let Some(json) = stored.sets.get(name) else {
             return Err(format!("{name}: the set is not stored"));
         };
-        let docs: Docs = serde_json::from_str(json)
+        let files: Docs = serde_json::from_str(json)
             .map_err(|e| format!("{name}: not a set's documents as stored: {e}"))?;
-        if let Some(other) = docs.keys().find(|d| !K::DOCUMENTS.contains(&d.as_str())) {
+        if let Some(other) = files.keys().find(|d| !K::DOCUMENTS.contains(&d.as_str())) {
             return Err(format!(
                 "{name}/{other}: a {} set holds no such document; it may hold: {}",
                 K::NAME,
@@ -32,7 +32,7 @@ pub fn take<K: SeedKind>(stored: &Stored) -> Result<K::Held, String> {
         }
         sets.push(NamedSet {
             name: name.clone(),
-            docs,
+            files,
         });
     }
     K::compile(K::merge(&sets)?)
@@ -43,7 +43,7 @@ pub fn take<K: SeedKind>(stored: &Stored) -> Result<K::Held, String> {
 /// # Errors
 /// [`LoadError`] when the store cannot be read, holds no set of the kind, or its sets do not check
 /// (`take`).
-pub async fn load<K: SeedKind>(
+pub(super) async fn load<K: SeedKind>(
     store: &impl SeedStore,
 ) -> Result<(K::Held, Option<String>), LoadError> {
     let stored = store.read(K::NAME).await.map_err(|err| LoadError {
@@ -67,7 +67,7 @@ pub async fn load<K: SeedKind>(
     Ok((held, stored.version))
 }
 
-/// Why a kind's sets were not loaded ([`load`]).
+/// Why a kind's sets were not loaded ([`super::Held::load`]).
 #[derive(Debug, thiserror::Error)]
 #[error("{what}")]
 pub struct LoadError {
@@ -79,8 +79,8 @@ pub struct LoadError {
 /// What takes seed data in a process.
 #[async_trait]
 pub trait Take: Send + 'static {
-    /// The kinds whose changes it takes.
-    fn kinds(&self) -> &[&'static str];
+    /// Whether it takes the changes of `kind`.
+    fn takes(&self, kind: &str) -> bool;
 
     /// Take what is stored now.
     async fn take(&mut self);
@@ -105,7 +105,7 @@ impl Takers {
     /// Each taker of `kind` takes, in order (of every kind: `None`).
     async fn take(&self, kind: Option<&str>) {
         for taker in self.0.lock().await.iter_mut() {
-            if kind.is_none_or(|k| taker.kinds().contains(&k)) {
+            if kind.is_none_or(|k| taker.takes(k)) {
                 taker.take().await;
             }
         }

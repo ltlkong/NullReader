@@ -1,11 +1,12 @@
 //! A process's capacity for work, moved by its measured load.
 //!
 //! One [`Sampler`] per process measures each second: task scheduling delay
-//! (work given to [`Capacity::instrument`]), free memory, container CPU, and
-//! any extra [`Reading`]s. Each [`Capacity`] follows the curve ([`Pace`]):
+//! (work given to [`Capacity::instrument`]), free memory and the CPU its work runs on: the busier
+//! of its container and the machine.
+//! Each [`Capacity`] follows the curve ([`Pace`]):
 //! starts at the core count, grows while used and on time, and backs off by
 //! up to a tenth a second under lateness, low memory or saturated CPU.
-//! [`Machine`] is what the process runs on; [`Sampler::on`] with
+//! [`Machine`] is what the process runs on; [`Machine::sampler`] on
 //! [`Machine::of`] measures lateness only.
 //!
 //! ```
@@ -28,5 +29,5 @@ mod sampler;
 
 pub use capacity::{Capacity, Place};
 pub use curve::{MOST_FALL, MOST_GROWTH, Pace, Sample, TARGET};
-pub use machine::{Machine, ReadError};
-pub use sampler::{Reading, Sampler};
+pub use machine::{Bytes, Machine, ReadError, Source};
+pub use sampler::Sampler;

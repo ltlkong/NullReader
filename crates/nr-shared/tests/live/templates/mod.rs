@@ -6,7 +6,7 @@ use url::Url;
 use url_templates::{AddressShape, Template};
 
 use super::*;
-use crate::bus::{self, BusError, Heard};
+use crate::stores::{self, BusError, Heard};
 use crate::time::Clock;
 use crate::valkey::{Kv, ValkeyTemplateStore, keys};
 
@@ -40,7 +40,7 @@ async fn a_filing_is_conditional_on_the_version_heard_as_written_and_each_templa
     let _: () = kv.conn().del(&key).await.unwrap();
     let store = ValkeyTemplateStore::new(kv.clone());
     let shutdown = CancellationToken::new();
-    let (hear, mut heard) = bus::changes();
+    let (hear, mut heard) = stores::changes();
     store.follow(shutdown.clone(), hear);
     assert!(matches!(heard.recv().await, Some(Heard::Subscribed)));
     let now = Clock::Wall.now_ms();
@@ -52,7 +52,7 @@ async fn a_filing_is_conditional_on_the_version_heard_as_written_and_each_templa
         OriginTemplates::default()
     );
     // A page by itself: its template kept a day, and the hash with it.
-    let first = filed(&OriginTemplates::default(), &page("p/1"), now);
+    let first = filed(ORIGIN, &OriginTemplates::default(), &page("p/1"), now);
     assert!(store.write(ORIGIN, 0, &first).await.unwrap());
     assert!(
         !store.write(ORIGIN, 0, &first).await.unwrap(),
@@ -116,7 +116,7 @@ async fn a_filing_is_conditional_on_the_version_heard_as_written_and_each_templa
     // A template whose expiry has come is gone at once; the version stays.
     let gone = StoredTemplate {
         forgotten_at_ms: 1,
-        ..filed(&read, &page("q/x/y/z"), now + 4)
+        ..filed(ORIGIN, &read, &page("q/x/y/z"), now + 4)
     };
     assert!(store.write(ORIGIN, 4, &gone).await.unwrap());
     let left = store.read(ORIGIN).await.unwrap();
@@ -137,7 +137,7 @@ async fn what_does_not_read_is_the_error_naming_it_and_a_change_is_read_again() 
     let key = keys::templates(origin);
     let store = ValkeyTemplateStore::new(kv.clone());
     let shutdown = CancellationToken::new();
-    let (hear, mut heard) = bus::changes();
+    let (hear, mut heard) = stores::changes();
     store.follow(shutdown.clone(), hear);
     assert!(matches!(heard.recv().await, Some(Heard::Subscribed)));
 

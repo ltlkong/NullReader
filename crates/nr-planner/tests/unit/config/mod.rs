@@ -41,7 +41,7 @@ async fn defaults_apply_per_key() {
     assert_eq!(cfg.proxies.site_limit, 5);
     assert!(cfg.proxies.use_local);
     assert_eq!(cfg.memory_share, machine::SHARE);
-    assert_eq!(cfg.held, Holdings::of(&machine(), machine::SHARE));
+    assert_eq!(cfg.held, Holdings::of(&machine(), machine::SHARE.get()));
     assert_eq!(
         cfg.pg_connections,
         nr_shared::records::connections(&machine())
@@ -78,7 +78,8 @@ async fn rejects_bad_values_and_unknown_keys() {
     assert_eq!(
         load("planner:\n  memory_share: 0.5\n")
             .unwrap()
-            .memory_share,
+            .memory_share
+            .get(),
         0.5
     );
     let err = load("proxies:\n  site_limt: 5\n").unwrap_err();
@@ -174,8 +175,14 @@ async fn the_parent_keys_are_read_and_required() {
 async fn the_time_each_type_of_task_is_given_is_read_within_its_bounds() {
     let given = load("").unwrap().limits.deadlines;
     assert_eq!(
-        (given.scrape, given.crawl, given.map, given.search),
-        (30_000, 1_800_000, 1_800_000, 120_000)
+        (
+            given.scrape,
+            given.crawl,
+            given.map,
+            given.search,
+            given.batch
+        ),
+        (30_000, 1_800_000, 1_800_000, 120_000, 1_800_000)
     );
     let given = load("planner:\n  deadline_ms:\n    scrape: 45000\n    map: 3600000\n")
         .unwrap()
@@ -186,7 +193,12 @@ async fn the_time_each_type_of_task_is_given_is_read_within_its_bounds() {
         (45_000, 1_800_000, 3_600_000),
         "each key its own default"
     );
-    for (key, ms) in [("scrape", 999), ("crawl", 3_600_001), ("map", 0)] {
+    for (key, ms) in [
+        ("scrape", 999),
+        ("crawl", 3_600_001),
+        ("map", 0),
+        ("batch", 3_600_001),
+    ] {
         let err = load(&format!("planner:\n  deadline_ms:\n    {key}: {ms}\n")).unwrap_err();
         assert!(
             err.to_string().contains(&format!(
@@ -197,4 +209,32 @@ async fn the_time_each_type_of_task_is_given_is_read_within_its_bounds() {
     }
     let err = load("planner:\n  deadline_ms:\n    scrapes: 45000\n").unwrap_err();
     assert!(err.to_string().contains("scrapes"), "{err}");
+}
+
+#[tokio::test]
+async fn the_oldest_stored_page_is_bounded_by_how_long_results_are_kept() {
+    let day_ms = 24 * 3_600_000;
+    let cfg = load("").unwrap();
+    assert_eq!(cfg.limits.default_max_age_ms, 0, "none by default");
+    assert_eq!(cfg.limits.max_age_most_ms, 7 * day_ms, "results.keep_days");
+
+    let cfg = load(&format!(
+        "results:\n  keep_days: 2\nplanner:\n  default_max_age_ms: {}\n",
+        2 * day_ms
+    ))
+    .unwrap();
+    assert_eq!(cfg.limits.default_max_age_ms, 2 * day_ms);
+    assert_eq!(cfg.limits.max_age_most_ms, 2 * day_ms);
+
+    let err = load(&format!(
+        "results:\n  keep_days: 2\nplanner:\n  default_max_age_ms: {}\n",
+        2 * day_ms + 1
+    ))
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("planner.default_max_age_ms"),
+        "{err}"
+    );
+    let err = load("results:\n  keep_days: 0\n").unwrap_err();
+    assert!(err.to_string().contains("results.keep_days"), "{err}");
 }

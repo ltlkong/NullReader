@@ -28,6 +28,7 @@ fn picture_and_window(top: f64) -> (Whole, Stand) {
         view: 700.0,
         height: 9_000.0,
         hidden: 0,
+        scroller: None,
     };
     (whole, stand)
 }

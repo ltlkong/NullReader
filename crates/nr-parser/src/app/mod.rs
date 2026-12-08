@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use nr_shared::cancel::CancelRegistry;
-use nr_shared::clients::{WorkerClient, internal_http};
 use nr_shared::config::instance_id;
+use nr_shared::http::internal_client;
 use nr_shared::lifecycle::shutdown_token;
 use nr_shared::machine::Machine;
 use nr_shared::model::Format;
 use nr_shared::pool::Picked;
 use nr_shared::producer::OutputStore;
-use nr_shared::registry::{Changes, Registration, spawn_heartbeat};
+use nr_shared::registry::{Always, Changes, Registration, spawn_heartbeat};
+use nr_shared::storage::WorkerClient;
 use nr_shared::stores::Stores;
 use nr_shared::tasks::PickedParse;
 
@@ -45,10 +46,11 @@ pub async fn run(cfg: Config, machine: Machine, parsers: Parsers) -> anyhow::Res
         parser: parsers.name().to_string(),
         declaration: declaration.clone(),
     };
-    // What it registers never changes.
+    // What it registers never changes, and it depends on nothing apart from itself.
     spawn_heartbeat(
         stores.registry(),
         move || registration.clone(),
+        Always,
         Changes::default(),
         shutdown.clone(),
     );
@@ -63,7 +65,7 @@ pub async fn run(cfg: Config, machine: Machine, parsers: Parsers) -> anyhow::Res
         instance = %instance, "parser registered"
     );
 
-    let worker = WorkerClient::new(internal_http(), &cfg.infra.worker_url);
+    let worker = WorkerClient::new(internal_client()?, &cfg.infra.worker_url);
     let name = parsers.name();
     let pipeline = Pipeline {
         parsers,

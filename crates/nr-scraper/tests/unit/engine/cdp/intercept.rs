@@ -4,7 +4,7 @@ use cdp_pilot::ResourceType;
 use http::{HeaderMap, HeaderValue};
 
 use super::*;
-use crate::engine::requests::PagePolicy;
+use crate::engine::requests::{GivenFrom, PagePolicy};
 
 fn shown(policy: &dyn RequestPolicy) -> Vec<ResourceType> {
     patterns(policy)
@@ -63,6 +63,7 @@ fn a_request_given_from_the_store_is_fulfilled_with_the_stored_headers_bytes() {
     let served = Served {
         headers,
         body: Bytes::from_static(b"1"),
+        from: GivenFrom::Store,
     };
     let mut given = fulfilment(&served);
     given.sort_unstable();
@@ -111,7 +112,14 @@ const PAUSABLE: [ResourceType; 12] = [
 fn each_kind_pauses_types_the_browser_pauses_by_and_told_as_it() {
     // A prefetch is one by its headers, which the policy tells.
     let judge = crate::judge::judges::base();
-    let policy = PagePolicy::browser(&judge, "https://shop.example/p", &[], Vec::new(), None);
+    let policy = PagePolicy::browser(
+        &judge,
+        "https://shop.example/p",
+        Vec::new(),
+        false,
+        crate::engine::equipped::store(),
+        Arc::default(),
+    );
     for kind in KINDS {
         let mut headers = HeaderMap::new();
         if kind == RequestKind::Prefetch {
@@ -130,7 +138,7 @@ fn each_kind_pauses_types_the_browser_pauses_by_and_told_as_it() {
     ] {
         assert!(resource_types(kind).is_empty(), "{kind:?}");
     }
-    assert_eq!(kind_of(ResourceType::EventSource), RequestKind::Other);
+    assert_eq!(kind_of(ResourceType::EventSource), RequestKind::Data);
     assert_eq!(kind_of(ResourceType::Prefetch), RequestKind::Other);
 }
 
@@ -147,8 +155,16 @@ fn every_policy_pauses_only_what_the_browser_pauses_by() {
         (Delivers::Reply, Loads::Least),
     ] {
         for pictured in [true, false] {
-            let unread = Load::of(kind.0, kind.1).left_out(pictured);
-            let policy = PagePolicy::browser(&judge, "https://shop.example/p", &[], unread, None);
+            let load = Load::of(kind.0, kind.1);
+            let unread = load.left_out(pictured);
+            let policy = PagePolicy::browser(
+                &judge,
+                "https://shop.example/p",
+                unread,
+                load.own_site_only,
+                crate::engine::equipped::store(),
+                Arc::default(),
+            );
             for asked in [&policy as &dyn RequestPolicy, &every] {
                 let shown = shown(asked);
                 for t in &shown {
@@ -164,7 +180,7 @@ fn every_policy_pauses_only_what_the_browser_pauses_by() {
 /// item for each of `media` (a rule naming media).
 fn with_media(media: &[&str]) -> crate::judge::Judge {
     use crate::judge::judges::{base_dir, read_dirs};
-    let mut seeds = read_dirs(&[base_dir()]).unwrap().unwrap().seeds;
+    let mut seeds = read_dirs(&[base_dir()]).unwrap();
     let block = &mut seeds.interception.block;
     block.retain(|item| item.media.is_none());
     block.extend(
@@ -180,45 +196,36 @@ fn with_media(media: &[&str]) -> crate::judge::Judge {
             }),
     );
     crate::judge::Judge::new(
-        crate::judge::Compiled::compile(seeds).unwrap(),
+        nr_shared::seed::Held::new(crate::judge::Compiled::compile(seeds).unwrap()),
         crate::judge::Limits::default(),
         std::sync::Arc::new(nr_testing::site::PassThrough),
         nr_shared::time::Clock::simulated(crate::judge::judges::JUDGED_AT_MS),
     )
 }
 
-/// A `media` item naming data requests has a browser's page pause its main frame's, though the
-/// step's actions scroll.
+/// A browser's page pauses its data requests whatever its judge, for its lists' next parts; media
+/// only when a `media` item names it.
 #[test]
-fn a_media_item_naming_data_requests_has_them_paused_whatever_the_actions() {
+fn a_browsers_page_pauses_its_data_requests_and_media_a_media_item_names() {
     use ResourceType::{Fetch, Media, Xhr};
-    let scrolls = [nr_shared::model::Action::Scroll { screens: None }];
     let page = "https://video.example/watch";
     let paused = |judge: &crate::judge::Judge| {
         shown(&PagePolicy::browser(
             judge,
             page,
-            &scrolls,
             Vec::new(),
-            None,
+            false,
+            crate::engine::equipped::store(),
+            Arc::default(),
         ))
     };
     let none = paused(&with_media(&[]));
     assert!(
-        !none.contains(&Xhr) && !none.contains(&Fetch) && !none.contains(&Media),
+        none.contains(&Xhr) && none.contains(&Fetch) && !none.contains(&Media),
         "{none:?}"
     );
     let media = paused(&with_media(&["||video.example/videoplayback$media"]));
-    assert!(media.contains(&Media), "{media:?}");
-    assert!(
-        !media.contains(&Xhr) && !media.contains(&Fetch),
-        "{media:?}"
-    );
-    let data = paused(&with_media(&["||video.example/videoplayback$xhr,media"]));
     for t in [Xhr, Fetch, Media] {
-        assert!(data.contains(&t), "{t:?} in {data:?}");
+        assert!(media.contains(&t), "{t:?} in {media:?}");
     }
-    // The base seed's own: YouTube's video segments, data requests too.
-    let base = paused(&crate::judge::judges::base());
-    assert!(base.contains(&Xhr) && base.contains(&Fetch), "{base:?}");
 }

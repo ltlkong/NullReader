@@ -1,12 +1,12 @@
 -- A step failed, after `pool_items.lua`, `sched_add.lua`,
--- `seed_running.lua`, `session_common.lua` and `task_common.lua`. KEYS[1]
+-- `address_running.lua`, `session_common.lua` and `task_common.lua`. KEYS[1]
 -- = the task's hash, KEYS[2] = the site's origin's hash in the session
 -- pool when the step left its session dead. cfg: its record field
 -- (`attempt`) and the record (`record`), its failure field (`failed`)
 -- and the failure (`failure`), the dead session's storage key (`dead`, ''
 -- none), the step, its item and its pool, the traffic it reported and the
 -- task's hand-back (`hand_back`). The step's item leaves its pool, and the step no longer
--- runs through its seed (`step_ended`). Keeps both (first report wins);
+-- runs through its address (`step_ended`). Keeps both (first report wins);
 -- the failure first recorded hands the task back; with the first report,
 -- the step's traffic is added to the task's and the dead session leaves
 -- the session pool (`discard_session`, as the pool's own discard drops

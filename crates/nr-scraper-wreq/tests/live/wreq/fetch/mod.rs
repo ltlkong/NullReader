@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use nr_scraper::engine::light::built_in_identity;
 use nr_scraper::interfaces::bundle::BrowserIdentity;
 use nr_scraper::net::capture::{Endpoint, Reply};
+use nr_testing::light::IDENTITY;
 use serde_json::Value;
 
 use super::wire::{Seen, answering_ok, ctx, light_request, url};
@@ -71,7 +71,7 @@ async fn real_browser() {
 
     let browser = Seen::of(&first);
     println!("browser: {browser:#?}");
-    let identity: BrowserIdentity = (*built_in_identity()).clone();
+    let identity: BrowserIdentity = (**IDENTITY).clone();
     assert_eq!(browser.transport, identity.transport);
     let recorded: Vec<(String, String)> = identity
         .headers

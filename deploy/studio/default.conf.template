@@ -1,0 +1,54 @@
+# Studio's server: its static build, and the gateway's API on the same
+# origin. The nginx image renders this template at start (envsubst) into
+# /etc/nginx/conf.d/default.conf: NULLREADER_GATEWAY is the gateway
+# (`http://gateway:8088`: scheme, host and port, no path), and
+# NGINX_LOCAL_RESOLVERS the container's resolvers (the Dockerfile has the
+# image's entrypoint read them).
+server {
+    listen 80;
+    root /usr/share/nginx/studio;
+
+    # The gateway's name is resolved as requests come, not once at start: a
+    # gateway recreated has another address.
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=10s;
+    set $gateway ${NULLREADER_GATEWAY};
+
+    # Every path that is not a file is the console: its router reads the path
+    # in the browser.
+    location / {
+        try_files $uri /index.html;
+    }
+
+    # index.html names the build's files: asked again each time.
+    location = /index.html {
+        add_header Cache-Control "no-cache";
+    }
+
+    # The build's files are named by their content: kept long.
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        try_files $uri =404;
+        gzip on;
+        gzip_types text/css application/javascript;
+        gzip_vary on;
+    }
+
+    # The API, its reference and the MCP server, from the gateway.
+    location ~ ^/(v1|docs|mcp)(/|$) {
+        proxy_pass $gateway;
+        proxy_http_version 1.1;
+        # The caller's Host: the gateway's MCP transport accepts loopback
+        # hosts only.
+        proxy_set_header Host $http_host;
+        # One body limit, the gateway's (a file to parse is up to 64 MiB).
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        # Answers as they come: MCP's, and large files from /v1/blobs.
+        proxy_buffering off;
+        # A sync request is held up to 1 h 2 s; the gateway waits for it up
+        # to its forward_timeout_ms (3 605 000 ms by default) and answers
+        # before this.
+        proxy_read_timeout 3610s;
+        proxy_send_timeout 3610s;
+    }
+}

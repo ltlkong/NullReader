@@ -1,6 +1,8 @@
 //! The proxy pool's state.
 
 #[cfg(feature = "server")]
+mod address;
+#[cfg(feature = "server")]
 pub mod choice;
 #[cfg(feature = "server")]
 mod exit;
@@ -14,11 +16,15 @@ mod memory;
 mod place;
 #[cfg(feature = "server")]
 mod store;
+#[cfg(feature = "server")]
+mod tokens;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{ExitPlace, ProxyRef, ProxySeed};
+use crate::model::{Country, ExitPlace, ProxyRef, ProxySeed, SiteToken};
 
+#[cfg(feature = "server")]
+pub use address::{ExitAddress, Limits};
 #[cfg(feature = "server")]
 pub use exit::Standing;
 #[cfg(feature = "server")]
@@ -26,6 +32,7 @@ pub use held::{HeldExits, HeldSeeds, SITE_MAX_MS};
 pub use marks::{
     DOWN_MS, FIRST_REFUSED_MS, FIRST_SLOW_MS, LEFT_OUT_MS, MOST_REFUSED_MS, MOST_SLOW_MS, MarkSet,
     REFUSED_REMEMBERED_MS, SLOW_REMEMBERED_MS, SeedMarks, SiteMark, SiteMarks, StepMark,
+    doubled_ms, outlives_pass,
 };
 #[cfg(all(test, feature = "server"))]
 pub use memory::MemoryProxyStore;
@@ -37,6 +44,8 @@ pub(crate) use store::ranked_speed;
 pub use store::{
     ExitBound, MarkChange, ProxyStore, SeedUsage, SeedWritten, USAGE_WINDOW_MS, usage_window,
 };
+#[cfg(feature = "server")]
+pub use tokens::{SiteTokens, TokenDrop, TokenTake, fresh_token};
 
 /// A seed and what the health checks last measured.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,9 +56,18 @@ pub struct ProxyState {
     pub seed: ProxySeed,
     /// Whether the last health check succeeded.
     pub healthy: bool,
-    /// Latency of the last successful check, in milliseconds.
+    /// How long the last successful check's small reply took, in milliseconds: the exit's usual
+    /// time to open its way and answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_ms: Option<u64>,
+    /// The exit's speed: how long the last successful check took to download its fixed body
+    /// (`worker.proxy_speed_url`), in milliseconds. None before it was measured, or when that
+    /// check's download failed (`download_error`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_ms: Option<u64>,
+    /// Why the last successful check's download failed; none once one succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_error: Option<String>,
     /// The IP address the proxy exits from, as the last check saw it (none when it saw none, or
     /// failed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +106,8 @@ impl ProxyState {
             seed,
             healthy: false,
             speed_ms: None,
+            download_ms: None,
+            download_error: None,
             exit_ip: None,
             exit_place: None,
             check_error: None,
@@ -99,28 +119,35 @@ impl ProxyState {
     }
 
     /// The connection to hand a scraper through the seed, the address `url` (a rotating seed's
-    /// carries its token: [`ProxySeed::url_for`]), with what its check measured now.
-    pub fn exit_through(&self, url: Option<String>) -> ProxyRef {
+    /// carries its site token `token`: [`ProxySeed::url_for`]), with what its check measured now.
+    pub fn exit_through(&self, url: Option<String>, token: Option<SiteToken>) -> ProxyRef {
         ProxyRef {
             id: self.seed.id.clone(),
             kind: self.seed.kind,
             url,
-            market: self.seed.market.clone(),
+            market: self.seed.market,
             sticky_ms: self.seed.sticky_ms,
             place: self.exit_place.clone(),
             group: self.seed.group.clone(),
             exit_ip: self.exit_ip.clone(),
+            token,
         }
     }
 
-    /// A fresh connection through the seed.
-    pub fn exit(&self, token: &str) -> ProxyRef {
-        self.exit_through(self.seed.url_for(token))
+    /// A connection through the seed: a rotating seed's through `token`, its token on the site
+    /// (given by `ProxyStore::take_token`, through `choice::ProxyPool::bind`); any other's through
+    /// its own address, with none.
+    pub fn exit(&self, token: Option<SiteToken>) -> ProxyRef {
+        let url = match &token {
+            Some(token) => self.seed.url_for(&token.token),
+            None => self.seed.url.clone(),
+        };
+        self.exit_through(url, token)
     }
 
     /// The country its exit comes out in, as its last check placed it.
-    pub fn country(&self) -> Option<&str> {
-        self.exit_place.as_ref()?.country.as_deref()
+    pub fn country(&self) -> Option<Country> {
+        self.exit_place.as_ref()?.country
     }
 
     /// The seed redefined: the check counters stay.
@@ -148,6 +175,10 @@ impl ProxyState {
                 self.healthy = true;
                 self.ok_checks += 1;
                 self.speed_ms = Some(probe.latency_ms);
+                (self.download_ms, self.download_error) = match probe.download {
+                    Ok(ms) => (Some(ms), None),
+                    Err(why) => (None, Some(why)),
+                };
                 self.exit_ip = probe.exit_ip;
                 self.exit_place = probe.place;
                 self.check_error = None;
@@ -179,8 +210,11 @@ pub struct ProxyStatus {
 /// Result of one successful health check.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Probe {
-    /// How long the check took, in milliseconds.
+    /// How long its small reply took, in milliseconds.
     pub latency_ms: u64,
+    /// How long its download of the fixed body took, in milliseconds: the exit's speed; or why that
+    /// download failed (its speed is then not measured).
+    pub download: Result<u64, String>,
     /// The exit's IP, when the check service said it.
     pub exit_ip: Option<String>,
     /// Where the exit comes out, when the check service said.

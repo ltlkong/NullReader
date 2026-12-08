@@ -5,10 +5,10 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use nr_shared::bus::BusError;
 use nr_shared::element_traces::{
     ElementTrace, ElementTraceStore, KeptElement, KeptTrace, LearnedElement, Presence,
 };
+use nr_shared::stores::BusError;
 use nr_shared::time::Clock;
 
 /// The origins' element traces in memory, forgotten by `clock`.

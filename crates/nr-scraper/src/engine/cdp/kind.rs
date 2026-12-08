@@ -14,12 +14,14 @@ pub(super) fn kind_of(kind: ResourceType) -> RequestKind {
         ResourceType::Font => RequestKind::Font,
         ResourceType::Script => RequestKind::Script,
         ResourceType::TextTrack => RequestKind::TextTrack,
-        ResourceType::Xhr | ResourceType::Fetch => RequestKind::Data,
+        // An EventSource is a data request, as the browser's network layer types it (an XHR, paused
+        // as one): its reply tells whether it is a stream (2026-12-08: logic fix; the owner picked
+        // recognition by the request header, and is asked).
+        ResourceType::Xhr | ResourceType::Fetch | ResourceType::EventSource => RequestKind::Data,
         ResourceType::WebSocket => RequestKind::Socket,
         ResourceType::Manifest => RequestKind::Manifest,
         ResourceType::Ping | ResourceType::CspViolationReport => RequestKind::Ping,
         ResourceType::Prefetch
-        | ResourceType::EventSource
         | ResourceType::SignedExchange
         | ResourceType::Preflight
         | ResourceType::FedCm

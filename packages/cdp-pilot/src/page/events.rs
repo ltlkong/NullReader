@@ -1,11 +1,12 @@
 //! A page's events as one stream.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use chromey::cdp::browser_protocol::network::{
-    self, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived,
+    self, EventDataReceived, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
+    EventResponseReceived,
 };
 use chromey::cdp::browser_protocol::page::{
     EventDomContentEventFired, EventFrameDetached, EventFrameNavigated,
@@ -143,6 +144,16 @@ pub enum PageEvent {
         /// The redirect's headers.
         headers: HeaderMap,
     },
+    /// A request's reply began to bring its body: its first bytes came, after its head. Told once a
+    /// request, before its end.
+    ReplyBegan {
+        /// The browser's id of the request.
+        id: String,
+        /// Its reply's status, as `Network.responseReceived` told it.
+        status: Option<u16>,
+        /// Its reply's headers.
+        headers: HeaderMap,
+    },
     /// A request of the page ended.
     RequestEnded {
         /// The browser's id of the request.
@@ -203,19 +214,41 @@ fn status_of(told: i64) -> Option<u16> {
     u16::try_from(told).ok()
 }
 
+/// A reply the browser told for a request of the page.
+struct Reply {
+    status: Option<u16>,
+    headers: HeaderMap,
+    /// Its first bytes came.
+    began: bool,
+}
+
 /// The replies the browser told for the page's requests, kept until each request ends.
 #[derive(Default)]
-struct Replies(HashMap<String, (Option<u16>, HeaderMap)>);
+struct Replies(HashMap<String, Reply>);
 
 impl Replies {
     /// Request `id` was answered `status` with `headers`.
     fn received(&mut self, id: String, status: Option<u16>, headers: HeaderMap) {
-        self.0.insert(id, (status, headers));
+        let reply = Reply {
+            status,
+            headers,
+            began: false,
+        };
+        self.0.insert(id, reply);
+    }
+
+    /// Bytes of request `id`'s reply came: the reply's head, the first time.
+    fn came(&mut self, id: &str) -> Option<(Option<u16>, HeaderMap)> {
+        let reply = self.0.get_mut(id).filter(|reply| !reply.began)?;
+        reply.began = true;
+        Some((reply.status, reply.headers.clone()))
     }
 
     /// Request `id` ended: the reply told for it, none when the browser told none.
     fn ended(&mut self, id: &str) -> (Option<u16>, HeaderMap) {
-        self.0.remove(id).unwrap_or_default()
+        self.0
+            .remove(id)
+            .map_or_default(|reply| (reply.status, reply.headers))
     }
 }
 
@@ -229,8 +262,17 @@ struct Events {
     navigated: EventStream<EventFrameNavigated>,
     sent: EventStream<EventRequestWillBeSent>,
     received: EventStream<EventResponseReceived>,
+    /// The bytes of replies as they come.
+    data: EventStream<EventDataReceived>,
     finished: EventStream<EventLoadingFinished>,
     failed: EventStream<EventLoadingFailed>,
+    /// The replies and ends of requests told by a session the browser's handler does not know,
+    /// which it hands over without their session: a dedicated worker's, which tells the reply and
+    /// end of its script, a request the page told sent (Chrome loads a worker's script for it).
+    elsewhere_received: EventStream<EventResponseReceived>,
+    elsewhere_data: EventStream<EventDataReceived>,
+    elsewhere_finished: EventStream<EventLoadingFinished>,
+    elsewhere_failed: EventStream<EventLoadingFailed>,
     parsed: EventStream<EventDomContentEventFired>,
     loaded: EventStream<EventLoadEventFired>,
     stopped: EventStream<EventFrameStoppedLoading>,
@@ -247,6 +289,9 @@ struct Events {
     replies: Replies,
     /// The main frame's requests for a document, by id, with their address, until they end.
     documents: HashMap<String, String>,
+    /// The requests the page told sent, until they end: the only ones whose reply and end told
+    /// elsewhere are the page's.
+    asked: HashSet<String>,
     /// Told next, before anything more is read.
     queued: VecDeque<PageEvent>,
 }
@@ -256,6 +301,7 @@ impl Events {
     /// failure after it, with the status of the reply it got.
     fn failure(&mut self, e: &EventLoadingFailed) {
         let id = e.request_id.inner().clone();
+        self.asked.remove(&id);
         let (status, headers) = self.replies.ended(&id);
         let document = self.documents.remove(&id);
         self.queued.push_back(PageEvent::RequestEnded {
@@ -273,6 +319,41 @@ impl Events {
                 error: e.error_text.clone(),
                 bodyless,
             });
+        }
+    }
+
+    /// Request `e` was answered.
+    fn received(&mut self, e: &EventResponseReceived) {
+        let headers = headers_of(e.response.headers.inner());
+        self.replies.received(
+            e.request_id.inner().clone(),
+            status_of(e.response.status),
+            headers,
+        );
+    }
+
+    /// Bytes of request `id`'s reply came: that its reply began, the first time.
+    fn came(&mut self, id: &str) -> Option<PageEvent> {
+        self.replies
+            .came(id)
+            .map(|(status, headers)| PageEvent::ReplyBegan {
+                id: id.to_string(),
+                status,
+                headers,
+            })
+    }
+
+    /// Request `e` finished: its end, with the reply told for it.
+    fn finished(&mut self, e: &EventLoadingFinished) -> PageEvent {
+        let id = e.request_id.inner().clone();
+        self.asked.remove(&id);
+        self.documents.remove(&id);
+        let (status, headers) = self.replies.ended(&id);
+        PageEvent::RequestEnded {
+            id,
+            status,
+            headers,
+            error: None,
         }
     }
 
@@ -365,6 +446,7 @@ impl Events {
             });
             take!(self.sent, e => {
                 let id = e.request_id.inner().clone();
+                self.asked.insert(id.clone());
                 if e.r#type == Some(network::ResourceType::Document)
                     && e.frame_id.as_ref() == Some(&main)
                 {
@@ -392,18 +474,35 @@ impl Events {
                 })
             });
             take!(self.received, e => {
-                let headers = headers_of(e.response.headers.inner());
-                self.replies.received(e.request_id.inner().clone(), status_of(e.response.status), headers);
+                self.received(&e);
                 None::<PageEvent>
             });
-            take!(self.finished, e => {
-                let id = e.request_id.inner().clone();
-                self.documents.remove(&id);
-                let (status, headers) = self.replies.ended(&id);
-                Some(PageEvent::RequestEnded { id, status, headers, error: None })
-            });
+            take!(self.data, e => self.came(e.request_id.inner()));
+            take!(self.finished, e => Some(self.finished(&e)));
             take!(self.failed, e => {
                 self.failure(&e);
+                None::<PageEvent>
+            });
+            take!(self.elsewhere_received, e => {
+                if self.asked.contains(e.request_id.inner()) {
+                    self.received(&e);
+                }
+                None::<PageEvent>
+            });
+            take!(self.elsewhere_data, e => if self.asked.contains(e.request_id.inner()) {
+                self.came(e.request_id.inner())
+            } else {
+                None
+            });
+            take!(self.elsewhere_finished, e => if self.asked.contains(e.request_id.inner()) {
+                Some(self.finished(&e))
+            } else {
+                None
+            });
+            take!(self.elsewhere_failed, e => {
+                if self.asked.contains(e.request_id.inner()) {
+                    self.failure(&e);
+                }
                 None::<PageEvent>
             });
             take!(self.parsed, _e => Some(PageEvent::DomContentLoaded));
@@ -442,8 +541,13 @@ pub(crate) async fn page_events(
         navigated: page.event_listener().await?,
         sent: page.event_listener().await?,
         received: page.event_listener().await?,
+        data: page.event_listener().await?,
         finished: page.event_listener().await?,
         failed: page.event_listener().await?,
+        elsewhere_received: browser.event_listener().await?,
+        elsewhere_data: browser.event_listener().await?,
+        elsewhere_finished: browser.event_listener().await?,
+        elsewhere_failed: browser.event_listener().await?,
         parsed: page.event_listener().await?,
         loaded: page.event_listener().await?,
         stopped: page.event_listener().await?,
@@ -454,6 +558,7 @@ pub(crate) async fn page_events(
         cross_site: HashMap::new(),
         replies: Replies::default(),
         documents: HashMap::new(),
+        asked: HashSet::new(),
         queued: VecDeque::new(),
     };
     let (tell, told) = mpsc::unbounded_channel();

@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 
 use super::ends::{self, Ends};
-use super::store::{Follower, TaskSnapshot};
+use super::snapshot::TaskSnapshot;
 use crate::model::{
-    Failure, FailureReason, NotMade, ParseRecord, ParseSpec, Step, StepRecord, TaskEnd, TaskId,
-    TaskResult, TaskSpec,
+    Failure, FailureReason, NotMade, ParseRecord, ParseSpec, Step, StepRecord, TaskEnd, TaskResult,
+    TaskSpec,
 };
 use crate::producer::Conversion;
 
@@ -162,8 +162,9 @@ pub fn ended(snapshot: &TaskSnapshot) -> Option<(Failure, TaskEnd)> {
 
 /// The failure a task past its deadline ends with when nothing is pending.
 pub fn deadline_after_last_route(snapshot: &TaskSnapshot) -> Option<Failure> {
-    let pending = !super::unreported(snapshot).is_empty()
-        || (snapshot.winner.is_some() && snapshot.parses.iter().any(|p| p.record.is_none()));
+    // A scrape's parses are set by its win, a parse task's as it was made.
+    let pending = !super::pending::unreported(snapshot).is_empty()
+        || snapshot.parses.iter().any(|p| p.record.is_none());
     if pending {
         return None;
     }
@@ -177,64 +178,39 @@ pub fn deadline_after_last_route(snapshot: &TaskSnapshot) -> Option<Failure> {
     })
 }
 
-/// The result `follower` ends with at `now_ms`, its leader having ended as Postgres holds it,
-/// `held`.
-pub fn follows(held: &TaskResult, follower: &Follower, now_ms: u64) -> TaskResult {
-    let total_ms = now_ms.saturating_sub(follower.created_at_ms);
-    match held {
-        TaskResult::Success {
-            artifacts,
-            scraper: kind,
-            not_made,
-            ..
-        } => TaskResult::Success {
-            task_id: follower.id,
-            total_ms,
-            artifacts: artifacts.clone(),
-            scraper: kind.clone(),
-            pages: Vec::new(),
-            not_made: not_made.clone(),
-        },
-        TaskResult::Failed { cause, ended, .. } => TaskResult::Failed {
-            task_id: follower.id,
-            total_ms,
-            cause: cause.clone(),
-            ended: ended.clone(),
-        },
-    }
-}
-
-/// The failure a follower ends with when a planner picks it, not set to end, and its leader
-/// `leader` is gone.
-pub fn leader_lost(leader: TaskId) -> Failure {
-    Failure::internal(format!("its leader {leader} was lost before it ended it"))
-}
-
 /// Where the task stands once a step won it: none without a winner.
 pub fn won(snapshot: &TaskSnapshot, now_ms: u64) -> Option<Won> {
     let winner = snapshot.winner?;
     let step = snapshot.attempts.iter().find(|a| a.step_id == winner)?;
+    Some(parses_end(snapshot, Some(step), now_ms))
+}
+
+/// Where a parse task stands ([`crate::model::TaskTypeSpec::Parse`]), its parses set as it was
+/// made: as a won scrape's ([`won`]), but that the formats are its parses' alone and no scraper made
+/// them.
+pub fn uploaded(snapshot: &TaskSnapshot, now_ms: u64) -> Won {
+    parses_end(snapshot, None, now_ms)
+}
+
+/// Where a task whose parses are set stands, the one rule of a won scrape and an uploaded file:
+/// waiting while a parse has no record; failed with the first parse that failed; else its formats
+/// in the order asked, made by `step` (the winning step's record, none for an uploaded file) or its
+/// parses, failed when none could be made and some were not.
+fn parses_end(snapshot: &TaskSnapshot, step: Option<&StepRecord>, now_ms: u64) -> Won {
     if snapshot.parses.iter().any(|p| p.record.is_none()) {
-        return Some(Won::Parsing);
+        return Won::Parsing;
     }
-    let parse_failed = snapshot.parses.iter().find_map(|p| {
-        let failure = p.record.as_ref()?.failure.as_ref()?;
-        Some(Failure {
-            message: format!("parser {}: {}", p.spec.parser, failure.message),
-            ..failure.clone()
-        })
-    });
-    if let Some(failure) = parse_failed {
-        return Some(Won::Done(Box::new(failed(
+    if let Some(failure) = parse_failure(snapshot) {
+        return Won::Done(Box::new(failed(
             &snapshot.spec,
             failure,
             TaskEnd::Parse,
             now_ms,
-        ))));
+        )));
     }
     let made: Vec<_> = step
-        .artifacts
-        .iter()
+        .into_iter()
+        .flat_map(|step| &step.artifacts)
         .chain(
             snapshot
                 .parses
@@ -243,17 +219,16 @@ pub fn won(snapshot: &TaskSnapshot, now_ms: u64) -> Option<Won> {
                 .flat_map(|r| &r.artifacts),
         )
         .collect();
-    let artifacts: Vec<_> = snapshot
-        .spec
-        .formats
+    let formats = &snapshot.spec.formats;
+    let artifacts: Vec<_> = formats
         .iter()
         .filter_map(|format| made.iter().copied().find(|a| a.format == *format))
         .cloned()
         .collect();
     let not_made: Vec<NotMade> = step
-        .not_made
-        .iter()
-        .filter(|n| snapshot.spec.formats.contains(&n.format))
+        .into_iter()
+        .flat_map(|step| &step.not_made)
+        .filter(|n| formats.contains(&n.format))
         .cloned()
         .collect();
     if artifacts.is_empty() && !not_made.is_empty() {
@@ -265,21 +240,34 @@ pub fn won(snapshot: &TaskSnapshot, now_ms: u64) -> Option<Won> {
             FailureReason::NotMade,
             format!("no format asked could be made: {}", whys.join("; ")),
         );
-        return Some(Won::Done(Box::new(failed(
+        return Won::Done(Box::new(failed(
             &snapshot.spec,
             failure,
             TaskEnd::Request,
             now_ms,
-        ))));
+        )));
     }
-    Some(Won::Done(Box::new(TaskResult::Success {
+    Won::Done(Box::new(TaskResult::Success {
         task_id: snapshot.spec.id,
         total_ms: now_ms.saturating_sub(snapshot.spec.created_at_ms),
         artifacts,
-        scraper: Some(step.scraper.clone()),
+        scraper: step.map(|step| step.scraper.clone()),
         pages: Vec::new(),
         not_made,
-    })))
+        results: Vec::new(),
+        served_from: step.and_then(|step| step.served_from),
+    }))
+}
+
+/// The failure of the first of the task's parses that failed, said as its parser's.
+fn parse_failure(snapshot: &TaskSnapshot) -> Option<Failure> {
+    snapshot.parses.iter().find_map(|p| {
+        let failure = p.record.as_ref()?.failure.as_ref()?;
+        Some(Failure {
+            message: format!("parser {}: {}", p.spec.parser, failure.message),
+            ..failure.clone()
+        })
+    })
 }
 
 /// The result of task `spec` failed with `failure` at `now_ms`, ended so for why `ended` says.
@@ -289,6 +277,7 @@ pub fn failed(spec: &TaskSpec, failure: Failure, ended: TaskEnd, now_ms: u64) ->
         total_ms: now_ms.saturating_sub(spec.created_at_ms),
         cause: failure,
         ended,
+        results: Vec::new(),
     }
 }
 

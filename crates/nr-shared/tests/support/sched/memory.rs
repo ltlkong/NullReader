@@ -3,8 +3,8 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use nr_shared::bus::{BusError, Hear, Heard};
 use nr_shared::sched::TimetableStore;
+use nr_shared::stores::{BusError, Hear, Heard};
 
 /// A timetable in process memory with the same semantics as the Valkey one.
 #[derive(Default)]
@@ -67,10 +67,31 @@ impl TimetableStore for MemoryTimetableStore {
         Ok(self.entries.lock().unwrap().first().map(|(_, at)| *at))
     }
 
-    async fn take_due(&self, now_ms: u64, limit: usize) -> Result<Vec<String>, BusError> {
+    async fn take_due(
+        &self,
+        now_ms: u64,
+        limit: usize,
+        held_until_ms: Option<u64>,
+    ) -> Result<Vec<String>, BusError> {
         let mut entries = self.entries.lock().unwrap();
         let due = entries.partition_point(|(_, at)| *at <= now_ms).min(limit);
-        Ok(entries.drain(..due).map(|(e, _)| e).collect())
+        let taken: Vec<String> = entries.drain(..due).map(|(e, _)| e).collect();
+        // Held, each is due again then; an entry due now was the earliest, so no one is told.
+        if let Some(until) = held_until_ms {
+            for entry in &taken {
+                let after = entries.partition_point(|(_, at)| *at <= until);
+                entries.insert(after, (entry.clone(), until));
+            }
+        }
+        Ok(taken)
+    }
+
+    async fn done(&self, entry: &str, held_until_ms: u64) -> Result<(), BusError> {
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|(e, at)| e != entry || *at != held_until_ms);
+        Ok(())
     }
 
     fn follow(&self, _shutdown: CancellationToken, mut hear: Hear<u64>) {

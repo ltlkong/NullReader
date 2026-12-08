@@ -1,14 +1,12 @@
 //! What a scrape step makes of what it fetched, per the producer contract
 //! ([`nr_shared::producer`]), with its share of formats from the plan (`Step::work`).
 
-pub(crate) mod whole;
-
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use nr_shared::model::{
     Artifact, Failure, FailureReason, Format, FormatSpec, NotMade, ScrapeJob, StoredDocument,
-    StoredSnapshot,
+    StoredSheet, StoredSnapshot,
 };
 use nr_shared::producer::{Assignment, Declaration, OutputStore};
 use nr_shared::tasks::StepStart;
@@ -16,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::actions::Snapshot;
 use crate::content::{CONTENT, Content, Kind};
-use crate::engine::OutputFile;
+use crate::engine::{OutputFile, Sheet};
 use crate::runtime::services::steps::draft::{Draft, millis};
 
 #[derive(Clone)]
@@ -51,6 +49,7 @@ fn storage_failure(what: &str, err: impl std::fmt::Display) -> Failure {
 
 type Job = BoxFuture<'static, Result<(Artifact, Instant), Failure>>;
 type SnapshotJob = BoxFuture<'static, Result<(StoredSnapshot, Instant), Failure>>;
+type SheetJob = BoxFuture<'static, Result<(StoredSheet, Instant), (String, String)>>;
 
 impl DocumentService {
     /// Who makes each format the step's task requested.
@@ -64,7 +63,12 @@ impl DocumentService {
         Ok(work)
     }
 
-    /// Stores the step's files per `work`, all at once.
+    /// Stores the step's files per `work`, all at once: the style sheets its page links to beside
+    /// the document stored for its parses, a sheet not stored left out and noted.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a step's files, each its own: no group of them travels together"
+    )]
     pub(crate) async fn deliver(
         &self,
         job: &ScrapeJob,
@@ -72,6 +76,7 @@ impl DocumentService {
         document: WholeDocument<'_>,
         files: Vec<OutputFile>,
         snapshots: Vec<Snapshot>,
+        sheets: Vec<Sheet>,
         draft: &mut Draft,
     ) -> Result<Delivered, Failure> {
         let WholeDocument {
@@ -142,9 +147,21 @@ impl DocumentService {
             Vec::new()
         };
 
-        let (results, snapshot_results) = futures::future::join(
+        // Read by the parses that read how the page looks, beside their document.
+        let sheet_jobs: Vec<SheetJob> = if parses {
+            sheets
+                .into_iter()
+                .enumerate()
+                .map(|(index, sheet)| self.store_sheet(job, index, sheet))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let (results, snapshot_results, sheet_results) = futures::future::join3(
             futures::future::join_all(jobs),
             futures::future::join_all(snapshot_jobs),
+            futures::future::join_all(sheet_jobs),
         )
         .await;
         let mut stored = Vec::with_capacity(results.len());
@@ -173,6 +190,19 @@ impl DocumentService {
                 }
             }
         }
+        // A sheet not stored is left out: the step never fails for one.
+        let mut stored_sheets = Vec::with_capacity(sheet_results.len());
+        for result in sheet_results {
+            match result {
+                Ok((sheet, at)) => {
+                    stored_by = stored_by.max(Some(at));
+                    stored_sheets.push(sheet);
+                }
+                Err((url, why)) => draft
+                    .notes
+                    .note(format!("style sheet {url} left out: not stored: {why}")),
+            }
+        }
         draft.timings.store_ms = stored_by.map(|at| millis(at.saturating_duration_since(started)));
         if let Some(failure) = first_failure {
             return Err(failure);
@@ -186,6 +216,7 @@ impl DocumentService {
                 charset: charset.map(str::to_string),
                 content: kind,
                 snapshots: stored_snapshots,
+                sheets: stored_sheets,
             });
         // The file stored for the parses alone is no artifact of the step's.
         stored.retain(|a| work.own.contains(&a.format));
@@ -207,6 +238,21 @@ impl DocumentService {
                 .await
                 .map(|stored| (stored, Instant::now()))
                 .map_err(|e| storage_failure(&format!("store the snapshot {:?}", snapshot.name), e))
+        }
+        .boxed()
+    }
+
+    /// Store the `index`th style sheet the step read of its page, the standard way, under a key of
+    /// the step's ([`OutputStore::store_sheet`]); one not stored is its address and why.
+    fn store_sheet(&self, job: &ScrapeJob, index: usize, sheet: Sheet) -> SheetJob {
+        let output = self.output.clone();
+        let (task, step) = (job.task_id, job.step_id);
+        async move {
+            output
+                .store_sheet(task, step, index, &sheet.url, sheet.body)
+                .await
+                .map(|stored| (stored, Instant::now()))
+                .map_err(|e| (sheet.url, nr_shared::error::chain(&e).to_string()))
         }
         .boxed()
     }

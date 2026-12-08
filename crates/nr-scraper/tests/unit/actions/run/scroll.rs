@@ -1,9 +1,10 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::{AtRest, Below, Sighting, Stand, Step, WALK_SCREENS, Walk};
-use crate::actions::fake::{FakePage, FakeSight};
+use crate::actions::fake::{CountedActs, FakePage, FakeSight};
 
 fn at(top: f64, height: f64) -> Stand {
     Stand {
@@ -308,6 +309,39 @@ async fn a_page_with_no_root_to_measure_fails_the_walk() {
     );
 }
 
+/// A request's own `scroll` begins an act at each screen the wheel turns down, a screen the page's
+/// script scrolls once the wheel did not move it none of its own; the default walk's screens are no
+/// acts.
+#[tokio::test(start_paused = true)]
+async fn each_screen_of_a_requests_scroll_is_an_act_and_the_default_walks_none() {
+    let counted = Arc::new(CountedActs::default());
+    let page = FakePage::high(10_000.0);
+    Walk::new(3)
+        .acting(counted.clone())
+        .down(&page, None)
+        .await
+        .unwrap();
+    assert_eq!((page.top(), counted.began()), (1_800.0, 3));
+
+    let locked = FakePage::high(10_000.0);
+    locked.window.lock().unwrap().wheel_locked = true;
+    Walk::new(2)
+        .acting(counted.clone())
+        .down(&locked, None)
+        .await
+        .unwrap();
+    assert_eq!((locked.top(), counted.began()), (1_200.0, 5));
+
+    // The default walk, down and at rest, tells none.
+    let page = FakePage::high(10_000.0);
+    let mut walk = Walk::new(WALK_SCREENS);
+    let mut sight = FakeSight::resting_at(Instant::now());
+    walk.down(&page, Some(&mut sight)).await.unwrap();
+    walk.at_rest(&page, &mut sight).await.unwrap();
+    assert!(walk.moved());
+    assert_eq!(counted.began(), 5);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_page_that_locked_its_scrolling_is_walked_by_its_script() {
     let page = FakePage::high(10_000.0);
@@ -442,40 +476,30 @@ async fn a_walk_is_taken_back_to_where_it_began() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_window_is_taken_to_the_top_the_way_back_goes() {
+async fn a_walk_is_taken_back_exactly_and_not_when_it_stands_there() {
+    // The page moved the window after the walk: the notches take it most of the way back, the
+    // page's script what they leave.
     let page = FakePage::high(10_000.0);
-    page.window.lock().unwrap().top = 1_200.0;
-    Walk::window_to(&page, 0.0).await.unwrap();
-    assert_eq!(page.top(), 0.0);
-    assert_eq!(
-        page.calls()[1..],
-        vec!["wheel by 0,-120"; 10],
-        "the pointer brought on, then the wheel, up"
-    );
-
-    // By the page's script when the wheel does not move it.
-    let page = FakePage::high(10_000.0);
-    {
-        let mut window = page.window.lock().unwrap();
-        window.top = 1_200.0;
-        window.wheel_locked = true;
-    }
-    Walk::window_to(&page, 0.0).await.unwrap();
-    assert_eq!(page.top(), 0.0);
-    assert_eq!(page.calls().last().unwrap(), "script scroll by -1200");
-
-    // A window at the top is left there.
-    let page = FakePage::high(10_000.0);
-    Walk::window_to(&page, 0.0).await.unwrap();
-    assert!(page.calls().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_window_is_taken_to_any_top_and_what_the_notches_leave_by_script() {
-    let page = FakePage::high(10_000.0);
-    Walk::window_to(&page, 1_250.0).await.unwrap();
-    assert_eq!(page.top(), 1_250.0);
+    page.window.lock().unwrap().top = 300.0;
+    let mut walk = Walk::new(2);
+    walk.down(&page, None).await.unwrap();
+    let walked = page.calls().len();
+    page.window.lock().unwrap().top = 1_550.0;
+    walk.back(&page).await.unwrap();
+    assert_eq!(page.top(), 300.0);
     let calls = page.calls();
-    assert_eq!(calls[1..11], vec!["wheel by 0,120"; 10], "{calls:?}");
-    assert_eq!(calls.last().unwrap(), "script scroll by 50", "{calls:?}");
+    assert_eq!(
+        calls[walked..walked + 10],
+        vec!["wheel by 0,-120"; 10],
+        "{calls:?}"
+    );
+    assert_eq!(calls.last().unwrap(), "script scroll by -50", "{calls:?}");
+
+    // The page took the window back to where the walk began itself: nothing is sent.
+    let mut walk = Walk::new(2);
+    walk.down(&page, None).await.unwrap();
+    let walked = page.calls().len();
+    page.window.lock().unwrap().top = 300.0;
+    walk.back(&page).await.unwrap();
+    assert_eq!(page.calls().len(), walked);
 }

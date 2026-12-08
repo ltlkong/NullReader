@@ -46,9 +46,9 @@ impl RenderTool for Lightpanda {
         "lightpanda"
     }
 
-    /// The address as configured.
+    /// The address as configured (its form checked as the config file loaded).
     async fn endpoint(&self) -> Result<String, ToolError> {
-        endpoint(&self.cdp_url)
+        Ok(self.cdp_url.clone())
     }
 
     fn most_tabs(&self) -> Option<usize> {
@@ -59,9 +59,16 @@ impl RenderTool for Lightpanda {
         &ACTS
     }
 
-    /// Lightpanda's boxes are its own approximation from the elements' own styles (it loads no
-    /// style sheet).
+    /// Lightpanda styles a page by its sheets, linked ones too (it runs with `--load-resources
+    /// stylesheet`), but says it lays nothing out: no element's place or size is read of it.
     fn lays_out(&self) -> bool {
+        false
+    }
+
+    /// Lightpanda gives the elements of a shadow tree the document's style rules and none of their
+    /// own tree's sheets (1.0.7 and the nightly of 2026-12-08). Drop this when it scopes a
+    /// document's rules to its own tree.
+    fn scopes_styles(&self) -> bool {
         false
     }
 
@@ -79,20 +86,6 @@ impl RenderTool for Lightpanda {
         .into()
     }
 }
-
-/// `cdp_url` if it is a DevTools address (`ws://`, `wss://`).
-fn endpoint(cdp_url: &str) -> Result<String, ToolError> {
-    if cdp_url.starts_with("ws://") || cdp_url.starts_with("wss://") {
-        return Ok(cdp_url.to_string());
-    }
-    Err(ToolError::new(format!(
-        "lightpanda.cdp_url {cdp_url:?} must be a ws:// or wss:// URL"
-    )))
-}
-
-#[cfg(test)]
-#[path = "../../../tests/unit/lightpanda/render/mod.rs"]
-mod tests;
 
 #[cfg(test)]
 #[path = "../../../tests/live/lightpanda/render/mod.rs"]

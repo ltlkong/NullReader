@@ -135,7 +135,12 @@ impl PauseHandler for Answers {
         let body: Option<ReadBody> = request.reply_body().map(|reply| -> ReadBody {
             Box::new(move || {
                 let reply = reply.clone();
-                Box::pin(async move { reply.read().await.map_err(|err| err.to_string()) })
+                Box::pin(async move {
+                    reply
+                        .read()
+                        .await
+                        .map_err(|err| nr_shared::error::chain(&err).to_string())
+                })
             })
         });
         let read_cookies = cookies(request.cookies(), request.url().to_string());
@@ -160,9 +165,17 @@ impl PauseHandler for Answers {
             context: &self.context,
         };
         let answered = match policy.decide(asked, body, Some(read_cookies)).await {
-            Decision::Hold => {
-                request.hold();
-                Ok(())
+            Decision::Hold(held) => {
+                // Waited for apart, holding up no other request and keeping neither the page's
+                // answers nor its policy, whose end holds it for good.
+                tokio::spawn(async move {
+                    if held.released().await {
+                        told(&url, request.proceed().await);
+                    } else {
+                        request.hold();
+                    }
+                });
+                return;
             }
             Decision::Refuse(_) => request.fail(FailReason::BlockedByClient).await,
             Decision::Serve(served) => {

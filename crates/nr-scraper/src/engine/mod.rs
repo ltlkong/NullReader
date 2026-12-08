@@ -7,13 +7,13 @@ mod drive;
 #[path = "../../tests/support/engine/equipped.rs"]
 pub mod equipped;
 pub mod heavy;
-mod hints;
 pub mod light;
 pub mod live;
 mod local_storage;
 mod page;
 mod ready;
 pub(crate) mod requests;
+pub(crate) mod sheets;
 
 use std::sync::Arc;
 
@@ -26,10 +26,11 @@ use nr_shared::model::WarmKey;
 use nr_shared::producer::Declaration;
 use nr_shared::registry::Changes;
 
-pub use page::{FetchedPage, OutputFile, Release};
+pub use page::{FetchedPage, OutputFile, Release, whole};
 #[cfg(test)]
 pub use requests::resources::MemoryBodies;
 pub use requests::resources::{BodyStorage, ResourceStore};
+pub use sheets::Sheet;
 
 /// What an engine judges, acts and keeps by, given with each step by the runtime
 /// ([`ScrapeEngine::fetch`]), the same for every step it runs.
@@ -42,7 +43,7 @@ pub struct Equipment {
     pub acting: Acting,
     /// The resource store (`requests::resources`) its pages are given scripts and styles from and
     /// keep them to.
-    pub store: Option<Arc<ResourceStore>>,
+    pub store: Arc<ResourceStore>,
 }
 
 /// One way of fetching a page.
@@ -60,8 +61,15 @@ pub trait ScrapeEngine: Send + Sync + 'static {
         Solvers::none()
     }
 
-    /// Called once at startup, in the background.
-    async fn warm_up(&self) {}
+    /// Its tool is there to serve: the connection to it up, or made once now. Asked at each of
+    /// the registry's beats; while it fails, the scraper is not registered and takes no steps. An
+    /// engine with nothing apart from its process to reach is always there.
+    ///
+    /// # Errors
+    /// Why its tool cannot be reached.
+    async fn reach(&self) -> Result<(), ScrapeError> {
+        Ok(())
+    }
 
     /// The warm states this instance holds, each an origin through an exit, in a fixed order.
     fn warm(&self) -> Vec<WarmKey> {

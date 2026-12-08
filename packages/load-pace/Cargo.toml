@@ -1,6 +1,6 @@
 [package]
 name = "load-pace"
-description = "A process's capacity for work moved by its measured load: how late its work runs, the memory free to it and its container's CPU"
+description = "A process's capacity for work moved by its measured load: how late its work runs, the memory free to it and the CPU its work runs on"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

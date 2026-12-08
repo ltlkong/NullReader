@@ -1,12 +1,21 @@
-//! Whether a route may be chosen now (hard conditions), and what the preferences read of its exit.
+//! Whether a route may be chosen now (hard conditions), and the preferences: filters applied in
+//! order, each skipped if it would leave no route ([`narrowed`]). Pure.
+//!
+//! The preferences, in order: exits not slowed, refused or held up; exits the task erred through or
+//! had its address denied through least; exit groups whose addresses the task had denied least (a
+//! refused visitor is its kind's, and counts on neither: owner, 2026-12-08); for the route added
+//! beside a late route, exits outside the late route's exit group; exits under their site allowance
+//! (`proxies.site_limit`); exits under their running-step limit (`proxies.seed_limit`, session
+//! routes exempt); exits in the task's country. Both limits count an exit's address
+//! (`nr_shared::proxy_pool::ExitAddress`, as the candidate's usage reads it).
 
 use nr_shared::learning::State;
 use nr_shared::model::{EngineClass, ScraperKind};
 use nr_shared::proxy_pool::choice::{Exits, ProxyCandidate};
 
+use super::Input;
 use super::course::Course;
-use super::routes::{self, Route, Through};
-use super::{Input, Kind};
+use super::routes::{Route, Through};
 
 /// Whether a hard condition holds for `route`: it is never chosen.
 pub(crate) fn excluded(route: &Route<'_>, input: &Input<'_>) -> bool {
@@ -31,10 +40,9 @@ pub(crate) fn too_long(route: &Route<'_>, given_ms: u64) -> Option<f64> {
     route.taken_ms.filter(|&ms| ms > given_ms as f64)
 }
 
-/// The routes of `input` the other hard conditions leave and [`too_long`] leaves out, by kind in
-/// its order, each kind once, with why.
-pub(crate) fn out_of_time(input: &Input<'_>) -> Vec<String> {
-    let all = routes::all(input.kinds, input.seeds, input.exits, input.learned);
+/// The routes of `all` the other hard conditions of `input` leave and [`too_long`] leaves out, by
+/// kind in its order, each kind once, with why.
+pub(crate) fn out_of_time(input: &Input<'_>, all: &[Route<'_>]) -> Vec<String> {
     let mut found: Vec<(&ScraperKind, usize, f64)> = Vec::new();
     for route in all.iter().filter(|r| !excluded(r, input)) {
         let Some(ms) = too_long(route, input.left.route_ms()) else {
@@ -80,23 +88,19 @@ pub(crate) fn marked(exit: Through<'_>, course: &Course) -> Option<String> {
     }
 }
 
-/// The exits the routes of `kinds` over `seeds` to a site of `exits` may not go out through by
-/// their marks, each once, with why ([`marked`]).
-pub(crate) fn marked_exits(
-    kinds: &[Kind],
-    seeds: &[ProxyCandidate],
-    exits: Exits,
-    course: &Course,
+/// The exits of the routes `all` that `why` says no such route may go out through, each once, with
+/// why: by their marks ([`marked`]), or unplaced for a heavy route ([`unplaced`]).
+pub(crate) fn exits_where(
+    all: &[Route<'_>],
+    why: impl Fn(&Route<'_>) -> Option<String>,
 ) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
-    for kind in kinds {
-        for (_, exit) in routes::ways(kind, seeds, exits) {
-            if let Some(exit) = exit
-                && let Some(why) = marked(exit, course)
-                && !found.iter().any(|(seen, _)| seen == exit.id())
-            {
-                found.push((exit.id().to_string(), why));
-            }
+    for route in all {
+        if let Some(exit) = route.exit
+            && !found.iter().any(|(seen, _)| seen == exit.id())
+            && let Some(why) = why(route)
+        {
+            found.push((exit.id().to_string(), why));
         }
     }
     found
@@ -118,29 +122,9 @@ pub(crate) fn unplaced(
 pub(crate) fn place_unknown(exit: Through<'_>) -> Option<String> {
     let shown = match exit {
         Through::Seed(c) | Through::Kept(_, Some(c)) => c.state.shown_place(true),
-        Through::Kept(b, None) => b.proxy.shown_place(true),
+        Through::Kept(b, None) => b.shown_place(true),
     };
     shown.err().map(|unknown| unknown.to_string())
-}
-
-/// The exits the routes of `kinds` over `seeds` to a site of `exits` may not go out through, each
-/// once, with why ([`unplaced`]).
-pub(crate) fn unplaced_exits(
-    kinds: &[Kind],
-    seeds: &[ProxyCandidate],
-    exits: Exits,
-) -> Vec<(String, String)> {
-    let mut found: Vec<(String, String)> = Vec::new();
-    for kind in kinds {
-        for (_, exit) in routes::ways(kind, seeds, exits) {
-            if let (Some(exit), Some(why)) = (exit, unplaced(kind.class, exit, exits))
-                && !found.iter().any(|(seen, _)| seen == exit.id())
-            {
-                found.push((exit.id().to_string(), why));
-            }
-        }
-    }
-    found
 }
 
 /// Whether `route`'s exit works on the site.
@@ -152,10 +136,32 @@ pub(crate) fn working(route: &Route<'_>, input: &Input<'_>) -> bool {
     !(behind || input.course.slowed.iter().any(|s| s == exit.id()))
 }
 
-/// How many times the task erred or was refused through `route`'s exit.
+/// How many times the task erred through `route`'s exit or had its address denied through it.
 pub(crate) fn avoided_times(route: &Route<'_>, input: &Input<'_>) -> usize {
     let exit = route.exit_id().map(str::to_string);
     input.course.avoided_exits.get(&exit).copied().unwrap_or(0)
+}
+
+/// How many times the site denied the task the address of a seed of `route`'s exit group (none for
+/// a route going out directly).
+pub(crate) fn group_refusals(route: &Route<'_>, input: &Input<'_>) -> usize {
+    route.exit.map_or(0, |exit| {
+        input
+            .course
+            .refused_groups
+            .get(&exit.group_key())
+            .copied()
+            .unwrap_or(0)
+    })
+}
+
+/// Whether `route`'s exit is outside the group of the late route's exit it is added beside (a route
+/// going out directly is).
+pub(crate) fn outside_late_group(route: &Route<'_>, input: &Input<'_>) -> bool {
+    match (input.beside_late, route.exit) {
+        (Some(late), Some(exit)) => exit.group_key() != *late,
+        _ => true,
+    }
 }
 
 /// Whether `route`'s exit is under its allowance on the site.
@@ -170,6 +176,37 @@ pub(crate) fn under_seed_limit(route: &Route<'_>, seed_limit: u64) -> bool {
         || route
             .seed()
             .is_none_or(|seed| !seed.at_seed_limit(seed_limit))
+}
+
+/// `routes` narrowed by the preferences in their order.
+pub(super) fn narrowed<'r, 'a>(
+    mut routes: Vec<&'r Route<'a>>,
+    input: &Input<'_>,
+) -> Vec<&'r Route<'a>> {
+    keep(&mut routes, |r| working(r, input));
+    fewest(&mut routes, |r| avoided_times(r, input));
+    fewest(&mut routes, |r| group_refusals(r, input));
+    keep(&mut routes, |r| outside_late_group(r, input));
+    keep(&mut routes, |r| under_allowance(r, input.limit));
+    keep(&mut routes, |r| under_seed_limit(r, input.seed_limit));
+    keep(&mut routes, |r| {
+        r.seed().and_then(ProxyCandidate::country) == Some(input.country)
+    });
+    routes
+}
+
+/// Keeps the routes `test` holds for, when it holds for any.
+fn keep(routes: &mut Vec<&Route<'_>>, test: impl Fn(&Route<'_>) -> bool) {
+    if routes.iter().any(|r| test(r)) {
+        routes.retain(|r| test(r));
+    }
+}
+
+/// Keeps the routes `times_of` counts the fewest times of.
+fn fewest(routes: &mut Vec<&Route<'_>>, times_of: impl Fn(&Route<'_>) -> usize) {
+    if let Some(least) = routes.iter().map(|r| times_of(r)).min() {
+        routes.retain(|r| times_of(r) == least);
+    }
 }
 
 #[cfg(test)]

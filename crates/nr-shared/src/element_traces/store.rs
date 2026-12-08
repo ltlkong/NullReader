@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 
 use super::{KeptElement, LearnedElement};
-use crate::bus::BusError;
+use crate::stores::BusError;
 
 /// Where each origin's element traces are kept.
 #[async_trait]

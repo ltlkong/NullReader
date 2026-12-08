@@ -7,7 +7,7 @@ use futures::stream::BoxStream;
 use http::HeaderMap;
 use tokio::time::Instant;
 
-use crate::judge::RequestKind;
+use crate::judge::{Listing, RequestKind};
 
 use crate::interfaces::ScrapeError;
 use crate::judge::Ended;
@@ -27,9 +27,9 @@ pub enum PageEvent {
         headers: HeaderMap,
         /// The address of the document that sent it, when the tool tells.
         document: Option<String>,
-        /// The interception names it (a rule, a list, a `media` item, an anti-bot vendor's,
-        /// [`crate::judge::Interception`]).
-        named: bool,
+        /// What the interception says of it ([`crate::judge::Interception`]): a rule, a list, a
+        /// `media` item or an anti-bot vendor names it, or nothing does.
+        listing: Listing,
     },
     /// A request of the page was redirected: answered `status` with `headers`.
     RequestRedirected {
@@ -40,6 +40,17 @@ pub enum PageEvent {
         /// The redirect's headers.
         headers: HeaderMap,
     },
+    /// A request's reply began to bring its body: its first bytes came, after its head. Told once
+    /// a request, before its end: what readiness tells a stream by
+    /// ([`crate::judge::Activity::began`]).
+    ReplyBegan {
+        /// The request, as it was told sent.
+        id: String,
+        /// Its reply's HTTP status, when the tool told one.
+        status: Option<u16>,
+        /// Its reply's headers.
+        headers: HeaderMap,
+    },
     /// A request of the page ended: answered or failed, with what the tool tells of its reply.
     RequestEnded {
         /// The request, as it was told sent.
@@ -47,9 +58,16 @@ pub enum PageEvent {
         /// How it ended, and what the tool tells of its reply.
         ended: Ended,
     },
-    /// The engine held a request of the page.
+    /// The engine held a request of the page (a list's next part).
     RequestHeld {
-        /// The request, as it was told sent.
+        /// The request, as it is told sent.
+        id: String,
+    },
+    /// An act of the request's own actions began on the page ([`crate::actions::Acts`]).
+    Acted,
+    /// The engine let a request it held go: it is sent.
+    RequestReleased {
+        /// The request, as it is told sent.
         id: String,
     },
     /// The engine refused a request of the page that an interception item says leaves this standing

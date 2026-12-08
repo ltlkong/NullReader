@@ -109,6 +109,7 @@ async fn the_lists_named_with_no_copy_are_set_due_at_once() {
         timetable: timetable.clone(),
         download: Arc::new(Https::new().unwrap()),
         failing: Arc::default(),
+        again: Arc::new(Mutex::new(AGAIN)),
         clock: Clock::simulated(7),
     };
     lists.failing().0.insert(GONE.to_string());

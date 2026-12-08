@@ -5,15 +5,15 @@ pub(crate) mod machine;
 use std::net::SocketAddr;
 
 use nr_shared::api::LONGEST_DEADLINE_MS;
-use nr_shared::config::{ConfigFile, InfraConfig, Section, instance_id};
-use nr_shared::machine::{Capacity, Machine};
-use nr_shared::model::{Format, ScraperKind, TaskType};
+use nr_shared::config::{ConfigFile, InfraConfig, ResultsSection, Section, instance_id};
+use nr_shared::machine::{Capacity, Machine, Share};
+use nr_shared::model::{Country, Format, ScraperKind, TaskType};
 use nr_shared::proxy_pool::choice::ChoiceConfig;
 use nr_shared::registry::Ladder;
 use serde::Deserialize;
 
 use self::machine::Holdings;
-use crate::helpers::validation::{Limits, country_code};
+use crate::helpers::validation::Limits;
 
 /// The least time a deployment may give a type of task (`planner.deadline_ms`).
 pub(crate) const DEADLINE_LEAST_MS: u64 = 1_000;
@@ -33,13 +33,14 @@ pub struct Config {
     /// SSRF guard: private/loopback targets are refused unless explicitly allowed.
     pub allow_private_hosts: bool,
     /// Bounds on what a request may ask, the time each type of task is given
-    /// (`planner.deadline_ms`) and the formats of a request that names none.
+    /// (`planner.deadline_ms`), the formats of a request that names none, and how old a stored page
+    /// a scrape takes (`results.keep_days`, `planner.default_max_age_ms`).
     pub limits: Limits,
     /// The country of a request that names none and whose URL shows no country whose market an exit
     /// serves.
-    pub default_country: String,
+    pub default_country: Country,
     /// The share of the memory it has that its holdings are given (`machine`).
-    pub memory_share: f64,
+    pub memory_share: Share,
     /// The bytes each of its holdings is given ([`Holdings::of`]).
     pub(crate) held: Holdings,
     /// Its Postgres pool's connections ([`machine::pg_connections`]).
@@ -82,6 +83,10 @@ pub struct Deadlines {
     pub map: u64,
     /// A search's (`search`).
     pub search: u64,
+    /// A batch scrape's (`batch`).
+    pub batch: u64,
+    /// An uploaded file's parse's (`parse`).
+    pub parse: u64,
 }
 
 impl Default for Deadlines {
@@ -91,6 +96,8 @@ impl Default for Deadlines {
             crawl: 1_800_000,
             map: 1_800_000,
             search: 120_000,
+            batch: 1_800_000,
+            parse: 120_000,
         }
     }
 }
@@ -103,6 +110,8 @@ impl Deadlines {
             TaskType::Crawl => self.crawl,
             TaskType::Map => self.map,
             TaskType::Search => self.search,
+            TaskType::Batch => self.batch,
+            TaskType::Parse => self.parse,
         }
     }
 
@@ -113,6 +122,8 @@ impl Deadlines {
             ("crawl", self.crawl),
             ("map", self.map),
             ("search", self.search),
+            ("batch", self.batch),
+            ("parse", self.parse),
         ]
         .into_iter()
         .find(|(_, ms)| !(DEADLINE_LEAST_MS..=LONGEST_DEADLINE_MS).contains(ms))
@@ -127,8 +138,9 @@ struct PlannerSection {
     allow_private_hosts: bool,
     deadline_ms: Deadlines,
     default_formats: Vec<Format>,
+    default_max_age_ms: u64,
     default_country: String,
-    memory_share: f64,
+    memory_share: Share,
     ladder: Ladder,
     formats: Option<FormatsConfig>,
     files_kind: Option<ScraperKind>,
@@ -142,6 +154,7 @@ impl Default for PlannerSection {
             allow_private_hosts: false,
             deadline_ms: limits.deadlines,
             default_formats: limits.default_formats,
+            default_max_age_ms: limits.default_max_age_ms,
             default_country: "US".to_string(),
             memory_share: machine::SHARE,
             ladder: Ladder::default(),
@@ -163,14 +176,6 @@ impl Config {
     /// missing, or the machine's memory cannot be read.
     pub fn load(file: &ConfigFile, infra: InfraConfig, machine: &Machine) -> anyhow::Result<Self> {
         let s: PlannerSection = file.section()?;
-        if !(s.memory_share > 0.0 && s.memory_share <= 1.0) {
-            return Err(file
-                .invalid(format!(
-                    "planner.memory_share must be more than 0 and at most 1 (got {})",
-                    s.memory_share
-                ))
-                .into());
-        }
         if let Some((key, ms)) = s.deadline_ms.out_of_bounds() {
             return Err(file
                 .invalid(format!(
@@ -179,7 +184,19 @@ impl Config {
                 ))
                 .into());
         }
-        let Some(default_country) = country_code(&s.default_country) else {
+        // The oldest stored page a scrape may take is bounded by how long its files are kept.
+        let results = ResultsSection::load(file)?;
+        if s.default_max_age_ms > results.keep_ms() {
+            return Err(file
+                .invalid(format!(
+                    "planner.default_max_age_ms must be from 0 to results.keep_days in ms, {} \
+                     (got {})",
+                    results.keep_ms(),
+                    s.default_max_age_ms
+                ))
+                .into());
+        }
+        let Ok(default_country) = Country::parse(&s.default_country) else {
             return Err(file
                 .invalid("planner.default_country must be an ISO 3166-1 alpha-2 code")
                 .into());
@@ -209,11 +226,12 @@ impl Config {
             limits: Limits {
                 deadlines: s.deadline_ms,
                 default_formats: s.default_formats,
-                ..Limits::default()
+                max_age_most_ms: results.keep_ms(),
+                default_max_age_ms: s.default_max_age_ms,
             },
             default_country,
             memory_share: s.memory_share,
-            held: Holdings::of(machine, s.memory_share),
+            held: Holdings::of(machine, s.memory_share.get()),
             pg_connections: machine::pg_connections(machine),
             tasks: machine::tasks(machine)?,
             proxies: file.section()?,

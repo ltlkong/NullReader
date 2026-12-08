@@ -3,11 +3,11 @@
 use std::fmt;
 
 use nr_shared::held::budget::SiteHoldings;
-use nr_shared::machine::{Bytes, Capacity, Machine, MachineError};
+use nr_shared::machine::{Bytes, Capacity, Machine, ReadError, Share};
 use nr_shared::records;
 
 /// The share of the memory the planner gives its holdings by default.
-pub(crate) const SHARE: f64 = 0.125;
+pub(crate) const SHARE: Share = Share::constant(0.125);
 
 /// Of the planner's holdings, the origins' templates' part.
 const TEMPLATES: f64 = 0.1;
@@ -56,8 +56,8 @@ pub(crate) fn pg_connections(machine: &Machine) -> u32 {
 /// How many tasks it plans or ends at once.
 ///
 /// # Errors
-/// [`MachineError`] when the memory of the machine cannot be read.
-pub(crate) fn tasks(machine: &Machine) -> Result<Capacity, MachineError> {
+/// [`ReadError`] when the memory of the machine cannot be read.
+pub(crate) fn tasks(machine: &Machine) -> Result<Capacity, ReadError> {
     Ok(machine.sampler()?.capacity())
 }
 

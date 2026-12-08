@@ -10,10 +10,8 @@ mod lightpanda;
 mod live;
 mod wreq;
 
-use nr_scraper::{LightConfig, LightEngine, LightRenderer, Renderer, RuntimeConfig};
+use nr_scraper::{LightConfig, LightEngine, LightRenderer, Renderer, RuntimeConfig, Scraper};
 use nr_shared::config::ConfigFile;
-use nr_shared::machine::Machine;
-use nr_shared::model::ScraperKind;
 
 use crate::lightpanda::Lightpanda;
 use crate::wreq::WreqClient;
@@ -28,25 +26,17 @@ const KIND: &str = "wreqlightpanda";
 /// When the config does not read, the machine cannot be read, the HTTP client cannot be built,
 /// Valkey cannot be reached, or the stored seed data is missing or invalid.
 pub async fn run(file: &ConfigFile) -> anyhow::Result<()> {
-    let infra = file.infra()?;
-    let machine = Machine::read()?;
-    let runtime = RuntimeConfig::load(
-        file,
-        infra,
-        ScraperKind::parse(KIND).map_err(anyhow::Error::msg)?,
-        &machine,
-        &machine.sampler()?,
-    )?;
-    let render_cfg = file.optional_section::<lightpanda::Config>()?;
+    let runtime = RuntimeConfig::load(file, KIND)?;
+    let render = file.optional_section::<lightpanda::Config>()?;
     let light = LightConfig::load(file)?;
-    file.checked()?;
-    nr_shared::telemetry::init("scraper-wreqlightpanda", runtime.infra.log_format);
-    let http = WreqClient::new()?;
-    let sizes = runtime.sizes.clone();
-    let renderer = render_cfg.map(|cfg| {
-        tracing::info!(cdp_url = %cfg.cdp_url, "lightpanda rendering enabled");
-        Box::new(LightRenderer::new(Lightpanda::new(cfg), &runtime.sampler)) as Box<dyn Renderer>
+    let scraper = Scraper::start(file, runtime)?;
+    let renderer = render.map(|cfg| {
+        Box::new(LightRenderer::new(
+            Lightpanda::new(cfg),
+            &scraper.runtime().sampler,
+        )) as Box<dyn Renderer>
     });
-    let engine = LightEngine::new(http, renderer, light, sizes.light)?;
-    nr_scraper::run(runtime, engine, nr_shared::lifecycle::shutdown_token()).await
+    let sizes = scraper.runtime().sizes.light.clone();
+    let engine = LightEngine::new(WreqClient::new()?, renderer, light, sizes)?;
+    scraper.serve(engine).await
 }

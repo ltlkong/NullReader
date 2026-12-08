@@ -9,9 +9,9 @@ use std::time::Duration;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio_util::sync::CancellationToken;
 
-use crate::bus::{self, BusError, Heard};
 use crate::error::chain;
 use crate::retry::{Backoff, unreached};
+use crate::stores::{self, BusError, Heard};
 use crate::time::Clock;
 
 pub use store::TimetableStore;
@@ -54,10 +54,24 @@ const BATCH: usize = 256;
 /// after it was not reached.
 const AGAIN: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
 
-/// Run `timetable` until `shutdown`.
+/// How a runner takes an entry due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taking {
+    /// Out of the timetable: a run cut short (its process stopped) is not run again.
+    Once,
+    /// Held, due again `lease_ms` later, until its run says done (it ran, or failed for its own
+    /// reason): a run cut short runs again then, in any runner.
+    Held {
+        /// How long a run holds its entry.
+        lease_ms: u64,
+    },
+}
+
+/// Run `timetable`, taking its entries as `taking` says, until `shutdown`.
 pub async fn run<T, F, Fut>(
     timetable: Arc<dyn TimetableStore>,
     clock: Clock,
+    taking: Taking,
     standing: Vec<T>,
     shutdown: CancellationToken,
     on_due: F,
@@ -66,11 +80,12 @@ pub async fn run<T, F, Fut>(
     F: Fn(T, u64) -> Fut,
     Fut: Future<Output = Result<(), Failed>>,
 {
-    let (hear, mut heard) = bus::changes();
+    let (hear, mut heard) = stores::changes();
     timetable.follow(shutdown.clone(), hear);
     let mut runner = Runner {
         timetable: timetable.as_ref(),
         clock,
+        taking,
         on_due,
         read_again: AGAIN,
         run_again: AGAIN,
@@ -115,45 +130,10 @@ pub async fn run<T, F, Fut>(
     }
 }
 
-/// Run `pass` until `shutdown`, each run when the run before says the next is due (unix ms, read by
-/// `clock`).
-pub async fn repeat<F, Fut, E>(
-    clock: Clock,
-    mut again: Backoff,
-    shutdown: CancellationToken,
-    what: &str,
-    mut pass: F,
-) where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<u64, E>>,
-    E: AsRef<dyn std::error::Error + Send + Sync + 'static>,
-{
-    loop {
-        let next = match pass().await {
-            Ok(next) => {
-                again.reset();
-                next
-            }
-            Err(err) => {
-                let err = err.as_ref();
-                if unreached(err) {
-                    tracing::warn!(error = %chain(err), "{what} did not reach a store; trying again");
-                } else {
-                    tracing::error!(error = %chain(err), "{what} failed; trying again");
-                }
-                clock.now_ms() + again.next_wait().as_millis() as u64
-            }
-        };
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            () = clock.sleep_until_ms(next) => {}
-        }
-    }
-}
-
 struct Runner<'a, F> {
     timetable: &'a dyn TimetableStore,
     clock: Clock,
+    taking: Taking,
     on_due: F,
     read_again: Backoff,
     run_again: Backoff,
@@ -204,34 +184,47 @@ impl<F> Runner<'_, F> {
     {
         loop {
             let now = self.clock.now_ms();
-            let taken = self.timetable.take_due(now, BATCH).await?;
+            let held_until = match self.taking {
+                Taking::Once => None,
+                Taking::Held { lease_ms } => Some(now.saturating_add(lease_ms)),
+            };
+            let taken = self.timetable.take_due(now, BATCH, held_until).await?;
             if taken.is_empty() {
                 return self.timetable.earliest().await;
             }
-            let on_due = &self.on_due;
-            let runs = taken
-                .into_iter()
-                .filter_map(|raw| match serde_json::from_str::<T>(&raw) {
-                    Ok(entry) => Some(async move { (on_due(entry, now).await, raw) }),
+            let (on_due, timetable) = (&self.on_due, self.timetable);
+            // Each run that says done (it ran, or failed for its own reason) is said so as it ends.
+            let runs = taken.into_iter().map(|raw| async move {
+                let ran = match serde_json::from_str::<T>(&raw) {
+                    Ok(entry) => on_due(entry, now).await,
                     Err(err) => {
                         tracing::error!(error = %chain(&err), entry = %raw, "a timetable entry that does not read is ended");
-                        None
+                        Ok(())
                     }
-                });
+                };
+                if let Err(Failed::Own(err)) = &ran {
+                    tracing::error!(error = %chain(&**err), entry = %raw, "a timetable entry failed for its own reason: it is ended");
+                }
+                if !matches!(ran, Err(Failed::Unreached(_))) {
+                    done(timetable, &raw, held_until).await;
+                }
+                (ran, raw)
+            });
             let mut failed = false;
             for (ran, raw) in futures::future::join_all(runs).await {
                 match ran {
-                    Ok(()) => {}
-                    Err(Failed::Own(err)) => {
-                        tracing::error!(error = %chain(&*err), entry = %raw, "a timetable entry failed for its own reason: it is ended");
-                    }
+                    Ok(()) | Err(Failed::Own(_)) => {}
                     Err(Failed::Unreached(err)) => {
                         failed = true;
                         let again =
                             self.clock.now_ms() + self.run_again.next_wait().as_millis() as u64;
                         tracing::warn!(error = %chain(&*err), entry = %raw, "a timetable entry did not reach what it needs; it runs again shortly");
                         if let Err(err) = self.timetable.add(&raw, again).await {
-                            tracing::error!(error = %chain(&err), entry = %raw, "a failed timetable entry was not put back: it is lost");
+                            if held_until.is_some() {
+                                tracing::warn!(error = %chain(&err), entry = %raw, "a failed timetable entry was not put back: it runs again when its hold ends");
+                            } else {
+                                tracing::error!(error = %chain(&err), entry = %raw, "a failed timetable entry was not put back: it is lost");
+                            }
                         }
                     }
                 }
@@ -240,6 +233,17 @@ impl<F> Runner<'_, F> {
                 self.run_again.reset();
             }
         }
+    }
+}
+
+/// The entry `raw` of `timetable`, held until `held_until` (none: taken out), is done. Not said
+/// done (the timetable not reached), it runs again when its hold ends.
+async fn done(timetable: &dyn TimetableStore, raw: &str, held_until: Option<u64>) {
+    let Some(until) = held_until else {
+        return;
+    };
+    if let Err(err) = timetable.done(raw, until).await {
+        tracing::warn!(error = %chain(&err), entry = %raw, "a timetable entry done was not said so: it runs again when its hold ends");
     }
 }
 

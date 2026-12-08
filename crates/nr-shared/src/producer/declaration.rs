@@ -106,6 +106,33 @@ impl Declaration {
         }
     }
 
+    /// Narrow it to what `other`, another live instance of the same scraper kind, can do too: the
+    /// features, verbs, kinds of file and outputs both declare (owner, 2026-12-06: during a rolling
+    /// deploy a step goes to whichever instance takes it). Its class stays: a kind's class is its
+    /// assembly's.
+    pub fn narrow_to(&mut self, other: &Declaration) {
+        if let (
+            Accepts::Step {
+                features,
+                acts,
+                kinds,
+                ..
+            },
+            Accepts::Step {
+                features: theirs,
+                acts: their_acts,
+                kinds: their_kinds,
+                ..
+            },
+        ) = (&mut self.accepts, &other.accepts)
+        {
+            features.retain(|f| theirs.contains(f));
+            acts.retain(|v| their_acts.contains(v));
+            kinds.retain(|k| their_kinds.contains(k));
+        }
+        self.outputs.retain(|o| other.outputs(&o.format));
+    }
+
     /// Whether it outputs `format`.
     pub fn outputs(&self, format: &Format) -> bool {
         self.output(format).is_some()

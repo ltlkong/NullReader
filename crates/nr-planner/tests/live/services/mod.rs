@@ -10,10 +10,10 @@
 //! first plan of a site. A second test covers what the session pool adds.
 
 use crate::services::sites::Sites;
+use nr_shared::model::Country;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nr_shared::bus::{BusError, Hear};
 use nr_shared::held::budget::SiteHoldings;
 use nr_shared::learning::HeldLearning;
 use nr_shared::model::{
@@ -25,7 +25,7 @@ use nr_shared::producer::Declaration;
 use nr_shared::proxy_pool::choice::{ChoiceConfig, ProxyPool};
 use nr_shared::proxy_pool::{Probe, ProxyState};
 use nr_shared::registry::{Directory, Ladder, Snapshot};
-use nr_shared::stores::Stores;
+use nr_shared::stores::{BusError, Hear, Stores};
 use nr_shared::tasks::{TaskStore, Tasks};
 use nr_shared::templates::{OriginTemplates, StoredTemplate, TemplateChange, TemplateStore};
 use nr_shared::time::Clock;
@@ -73,6 +73,7 @@ async fn seeds(kv: &Kv) {
     let probe = |ms| {
         Ok::<_, String>(Probe {
             latency_ms: ms,
+            download: Ok(1_000),
             exit_ip: None,
             place: Some(super::choice::sample::place()),
         })
@@ -162,11 +163,11 @@ impl TemplateStore for ReadsCounted {
 pub(crate) fn spec(id: Uuid) -> TaskSpec {
     TaskSpec {
         id,
-        url: format!("{ORIGIN}/p"),
-        original_url: format!("{ORIGIN}/p"),
-        origin: ORIGIN.into(),
+        url: Some(format!("{ORIGIN}/p")),
+        original_url: Some(format!("{ORIGIN}/p")),
+        origin: Some(ORIGIN.into()),
         formats: vec![DOC.format],
-        country: "US".into(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions: vec![],
         selectors: std::collections::BTreeMap::new(),
@@ -176,11 +177,13 @@ pub(crate) fn spec(id: Uuid) -> TaskSpec {
         type_spec: nr_shared::model::TaskTypeSpec::Scrape,
         parent: None,
         traffic_limit_bytes: nr_shared::tasks::TRAFFIC_LIMIT_BYTES,
+        max_age_ms: 0,
     }
 }
 
 pub(crate) fn won(job: &ScrapeJob) -> StepRecord {
     StepRecord {
+        notes: Vec::new(),
         task_id: job.task_id,
         step_id: job.step_id,
         scraper: light_a(),
@@ -192,7 +195,11 @@ pub(crate) fn won(job: &ScrapeJob) -> StepRecord {
             template: None,
         },
         proxy_id: job.proxy.as_ref().map(|p| p.id.clone()),
-        sticky_session: false,
+        site_token: job
+            .proxy
+            .as_ref()
+            .and_then(|p| p.token.as_ref())
+            .map(|t| t.token.clone()),
         state: nr_shared::model::RouteState::New,
         identity: None,
         http_status: Some(200),
@@ -203,6 +210,7 @@ pub(crate) fn won(job: &ScrapeJob) -> StepRecord {
             check: None,
         }),
         failure: None,
+        late: None,
         timings: Timings {
             total_ms: 5,
             ..Timings::default()
@@ -210,6 +218,8 @@ pub(crate) fn won(job: &ScrapeJob) -> StepRecord {
         bytes: 1_000,
         traffic_bytes: 0,
         page_opened: false,
+        passed_check: None,
+        stopped_on: None,
         artifacts: vec![Artifact {
             format: DOC.format,
             storage_key: format!("a/20260101/{}/{}/doc-a.html", job.task_id, job.step_id),
@@ -222,6 +232,8 @@ pub(crate) fn won(job: &ScrapeJob) -> StepRecord {
         answer: None,
         requests: None,
         not_made: Vec::new(),
+        loops: Vec::new(),
+        served_from: None,
     }
 }
 
@@ -333,6 +345,7 @@ async fn services(base: &Kv, shutdown: &CancellationToken, directory: Directory)
     };
     let planning = PlanningService::new(
         infra,
+        Arc::new(crate::records::memory::MemoryRecords::default()),
         HeldTemplates::new(
             Arc::new(ReadsCounted {
                 reads: ValkeyTemplateStore::new(kv.clone()),
@@ -370,8 +383,10 @@ async fn services(base: &Kv, shutdown: &CancellationToken, directory: Directory)
             tasks.clone(),
             Arc::new(planning),
             records.clone(),
+            Arc::new(crate::services::parent::files::sample::MemoryFiles::default()),
             crate::services::site_walk::sample::site_walk_service(Arc::default()),
             crate::services::search::sample::search_service(Arc::default()),
+            crate::services::batch::sample::batch_service(),
         ),
         traffic,
         tasks,
@@ -416,7 +431,7 @@ async fn one_task(s: &Services) -> Meter {
 
     // Planner: its row (in memory), then the live hash, the offer to the task pool and the
     // deadline, in one script.
-    let id = Uuid::now_v7();
+    let id = Clock::Wall.new_id();
     let spec = spec(id);
     create(s, &spec).await;
     meter.mark("planner create");
@@ -477,7 +492,7 @@ async fn browser_task(s: &Services, captures: Option<&str>) -> ((usize, usize), 
         intake,
         ..
     } = s;
-    let id = Uuid::now_v7();
+    let id = Clock::Wall.new_id();
     create(s, &spec(id)).await;
     let picked = backend.claim_tasks(4, Clock::Wall.now_ms()).await.unwrap();
     let before = traffic.counts();
@@ -537,14 +552,14 @@ async fn a_task_that_leaves_a_session_and_the_tasks_that_carry_it() {
     );
     assert!(!job.capture_session);
     assert_eq!(rounds, (2, 2), "the first task that carries it");
-    // The next: the session goes first again (kept states always do), and the site's sessions are
-    // held as their writes publish them.
+    // The next: the session goes first again, and the site's sessions are held as their writes
+    // publish them.
     let (rounds, job) = browser_task(&services, None).await;
     let session = job
         .route
         .session()
         .cloned()
-        .expect("kept states first: the session is carried");
+        .expect("the session is carried");
     assert!(session.proven, "heard, not read");
     assert_eq!(rounds, (2, 2), "and the next");
     shutdown.cancel();

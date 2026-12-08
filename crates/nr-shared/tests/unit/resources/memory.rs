@@ -44,7 +44,7 @@ async fn another_digest_counts_from_its_context() {
         .unwrap();
     let head = heads.head(ENTRY).await.unwrap().unwrap();
     assert_eq!(
-        (head.digest.as_str(), head.brought_by),
+        (head.kept.digest.as_str(), head.brought_by),
         ("d2", vec!["c2".to_string()])
     );
 }

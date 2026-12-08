@@ -18,7 +18,7 @@ pub fn read_dirs(dirs: &[&Path]) -> Result<Set, String> {
         .map(|dir| {
             Ok(NamedSet {
                 name: dir.display().to_string(),
-                docs: read_dir(dir)?,
+                files: read_dir(dir)?,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;

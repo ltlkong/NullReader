@@ -1,6 +1,6 @@
 //! The page side asked of pages the package parsed.
 
-use html_markdown::{Options, convert};
+use doc_markdown::{Options, convert};
 use url::Url;
 
 use super::Pages;
@@ -9,18 +9,10 @@ use crate::page::pages::{pages, pages_with_list, parsed};
 /// The Markdown of `html` at `url` as the page side leaves it out.
 fn markdown_at(pages: &Pages, url: &str, html: &str) -> String {
     let url = Url::parse(url).unwrap();
-    let leaving = pages.leaving_out(&url);
-    let selectors = leaving.selectors();
+    let leaving = pages.leaving_out(Some(&url));
     let page = parsed(html, &url);
-    convert(
-        &page,
-        &Options {
-            leave_out: Some(&selectors),
-            ..Options::default()
-        },
-        &mut leaving.caller(&page),
-    )
-    .expect("a conversion that runs to its end")
+    convert(&page, &Options::default(), &mut leaving.page(&page))
+        .expect("a conversion that runs to its end")
 }
 
 fn markdown(html: &str) -> String {
@@ -59,6 +51,19 @@ fn a_navigation_keeps_the_main_content_it_holds() {
     let html = "<nav><ul><li><a href=\"/a\">Menu</a></li></ul>\
                 <div><main><p>Body.</p></main></div><p>Aside words</p></nav>";
     assert_eq!(markdown(html), "Body.");
+}
+
+#[test]
+fn directional_pagination_is_kept_outside_the_page_menu() {
+    let out = markdown(
+        r#"<nav><a href="/about">About</a></nav><p>Article.</p>
+        <div role="navigation"><b><a href="?page=2" rel="next">Next page</a></b></div>"#,
+    );
+    assert!(
+        out.contains("[Next page](https://site.example/page?page=2)"),
+        "{out}"
+    );
+    assert!(!out.contains("About"), "{out}");
 }
 
 #[test]

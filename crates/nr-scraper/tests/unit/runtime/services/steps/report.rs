@@ -13,6 +13,7 @@ async fn background_steps_finish_through_task_management() {
     let clock = Clock::simulated(1_700_000_000_000);
     let reporter = Reporter::new(Tasks::new(store.clone(), clock));
     let record = StepRecord {
+        notes: Vec::new(),
         task_id: nr_shared::model::TaskId::nil(),
         step_id: 0,
         scraper: light_a(),
@@ -24,7 +25,7 @@ async fn background_steps_finish_through_task_management() {
             template: None,
         },
         proxy_id: Some("local".into()),
-        sticky_session: false,
+        site_token: None,
         state: nr_shared::model::RouteState::Session,
         identity: None,
         http_status: Some(200),
@@ -34,6 +35,8 @@ async fn background_steps_finish_through_task_management() {
         bytes: 10,
         traffic_bytes: 0,
         page_opened: false,
+        passed_check: None,
+        stopped_on: None,
         artifacts: Vec::new(),
         document: None,
         session_captured: None,
@@ -41,6 +44,9 @@ async fn background_steps_finish_through_task_management() {
         answer: None,
         requests: None,
         not_made: Vec::new(),
+        loops: Vec::new(),
+        late: None,
+        served_from: None,
     };
     let background = StepStart {
         background: true,

@@ -6,13 +6,12 @@
 //! Use a scratch server: it deletes every `nr:*` key, and publishes on
 //! channels shared by all databases.
 
+use nr_shared::model::Country;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use nr_shared::bus::{self, Heard};
 use nr_shared::held::budget::SiteHoldings;
 use nr_shared::learning::HeldLearning;
-use nr_shared::model::ExitBinding;
 use nr_shared::model::{
     ExitPlace, FailureReason, Plan, ProxyKind, ProxyRef, ProxySeed, ScraperKind, SessionRef,
 };
@@ -20,7 +19,7 @@ use nr_shared::proxy_pool::choice::{ChoiceConfig, ProxyPool};
 use nr_shared::proxy_pool::{Probe, ProxyState};
 use nr_shared::registry::Directory;
 use nr_shared::sessions::{HeldSessions, KnownLifetime, PooledSession};
-use nr_shared::stores::Stores;
+use nr_shared::stores::{self, Heard, Stores};
 use nr_shared::tasks::{self as live, PickedTask, TaskStore};
 use nr_shared::templates::{self, TemplateChange, TemplateStore};
 use nr_shared::time::Clock;
@@ -62,6 +61,7 @@ async fn valkey() -> Kv {
 fn probe(latency_ms: u64, country: Option<&str>) -> Result<Probe, String> {
     Ok(Probe {
         latency_ms,
+        download: Ok(1_000),
         exit_ip: None,
         place: Some(placed(country)),
     })
@@ -71,7 +71,7 @@ fn probe(latency_ms: u64, country: Option<&str>) -> Result<Probe, String> {
 fn placed(country: Option<&str>) -> ExitPlace {
     let mut at = place();
     if let Some(country) = country {
-        at.country = Some(country.to_string());
+        at.country = Some(Country::parse(country).unwrap());
     }
     at
 }
@@ -94,7 +94,7 @@ async fn isp_seed(kv: &Kv, id: &str, latency_ms: u64, market: Option<&str>) {
         id: id.into(),
         kind: ProxyKind::Isp,
         url: Some(format!("http://{id}.invalid:1")),
-        market: market.map(str::to_string),
+        market: market.map(|m| Country::parse(m).unwrap()),
         sticky_ms: None,
         group: None,
     };
@@ -109,46 +109,44 @@ async fn isp_seed(kv: &Kv, id: &str, latency_ms: u64, market: Option<&str>) {
 async fn check(kv: &Kv, id: &str, latency_ms: Option<u64>, at_ms: u64) {
     let store = Stores::on(kv.clone(), Clock::Wall).proxies();
     let seed = store.get(id).await.unwrap().unwrap();
-    let market = seed.seed.market.clone();
+    let market = seed.seed.market;
     let probe = match latency_ms {
-        Some(ms) => probe(ms, market.as_deref()),
+        Some(ms) => probe(ms, market.as_ref().map(Country::as_str)),
         None => Err("no answer".into()),
     };
     store.put(&seed.checked(probe, at_ms)).await.unwrap();
 }
 
-fn local() -> ExitBinding {
+fn local() -> ProxyRef {
     exit("local", ProxyKind::Local, None)
 }
 
 /// The exit of isp seed `id`, in `market`.
-fn isp(id: &str, market: Option<&str>) -> ExitBinding {
+fn isp(id: &str, market: Option<&str>) -> ProxyRef {
     let mut exit = exit(id, ProxyKind::Isp, Some(&format!("http://{id}.invalid:1")));
-    exit.proxy.market = market.map(str::to_string);
-    exit.proxy.place = Some(placed(market));
+    exit.market = market.map(|m| Country::parse(m).unwrap());
+    exit.place = Some(placed(market));
     exit
 }
 
-/// The exit of seed `id`, bound now, where its check placed it.
-fn exit(id: &str, kind: ProxyKind, url: Option<&str>) -> ExitBinding {
-    ExitBinding {
-        proxy: ProxyRef {
-            id: id.into(),
-            kind,
-            sticky_ms: None,
-            url: url.map(str::to_string),
-            market: None,
-            place: Some(placed(None)),
-            group: None,
-            exit_ip: None,
-        },
-        bound_at_ms: Clock::Wall.now_ms(),
+/// The exit of seed `id`, where its check placed it.
+fn exit(id: &str, kind: ProxyKind, url: Option<&str>) -> ProxyRef {
+    ProxyRef {
+        id: id.into(),
+        kind,
+        sticky_ms: None,
+        url: url.map(str::to_string),
+        market: None,
+        place: Some(placed(None)),
+        group: None,
+        exit_ip: None,
+        token: None,
     }
 }
 
 /// A session `key` of the public site that `kind` captured just now through `exit`, in the pool as
 /// a kept success leaves it.
-async fn session(kv: &Kv, key: &str, kind: ScraperKind, exit: ExitBinding) {
+async fn session(kv: &Kv, key: &str, kind: ScraperKind, exit: ProxyRef) {
     let session = SessionRef {
         storage_key: key.into(),
         scraper: kind,
@@ -156,14 +154,11 @@ async fn session(kv: &Kv, key: &str, kind: ScraperKind, exit: ExitBinding) {
         expires_at_ms: Clock::Wall.now_ms() + 600_000,
         proven: false,
     };
-    HeldSessions::new(
-        Stores::on(kv.clone(), Clock::Wall).sessions(),
-        Clock::Wall,
-        &HELD,
-    )
-    .add(PUBLIC, &PooledSession::new(session, exit), None)
-    .await
-    .unwrap();
+    Stores::on(kv.clone(), Clock::Wall)
+        .sessions()
+        .add(PUBLIC, &PooledSession::new(session, exit), None)
+        .await
+        .unwrap();
 }
 
 /// The storage keys of the public site's sessions in the pool.
@@ -198,6 +193,7 @@ fn planner_over(kv: &Kv, directory: Directory, use_local: bool) -> PlanningServi
     };
     PlanningService::new(
         infra,
+        Arc::new(crate::records::memory::MemoryRecords::default()),
         HeldTemplates::new(
             Stores::on(kv.clone(), Clock::Wall).templates(),
             Clock::Wall,
@@ -239,11 +235,11 @@ async fn plan_for(planner: &PlanningService, origin: &str) -> Planned {
 }
 
 async fn plan_in(planner: &PlanningService, origin: &str, country: &str) -> Planned {
-    let mut spec = spec(Uuid::now_v7());
-    spec.url = format!("{origin}/p");
+    let mut spec = spec(Clock::Wall.new_id());
+    spec.url = Some(format!("{origin}/p"));
     spec.original_url = spec.url.clone();
-    spec.origin = origin.into();
-    spec.country = country.to_string();
+    spec.origin = Some(origin.into());
+    spec.country = Country::parse(country).unwrap();
     planner.plan(&spec, None).await.unwrap()
 }
 
@@ -382,14 +378,11 @@ async fn a_session_whose_exit_seed_was_deleted_leaves_the_pool_not_by_the_planne
     assert_eq!(first(&plan), (Some("local".into()), false));
     assert_eq!(pooled(&kv).await, [KEY], "planning deletes nothing");
     // The pool drops the sessions of a deleted seed (the worker runs it when it hears the delete).
-    let gone = HeldSessions::new(
-        Stores::on(kv.clone(), Clock::Wall).sessions(),
-        Clock::Wall,
-        &HELD,
-    )
-    .exit_gone("isp-0")
-    .await
-    .unwrap();
+    let gone = Stores::on(kv.clone(), Clock::Wall)
+        .sessions()
+        .exit_gone("isp-0")
+        .await
+        .unwrap();
     assert_eq!(gone, 1);
     assert!(pooled(&kv).await.is_empty());
     let plan = planned(plan_for(&planner, PUBLIC).await);
@@ -454,7 +447,7 @@ async fn with_no_session_usable_now_the_plan_goes_without_and_says_why() {
     .await
     .unwrap();
     assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].exit.proxy.id, "isp-0", "still with its exit");
+    assert_eq!(kept[0].exit.id, "isp-0", "still with its exit");
     scratch(&kv).await;
 }
 
@@ -483,7 +476,7 @@ async fn a_session_left_out_with_no_other_proxy_fails_like_any_task_without_one(
     let Planned::Fail(failure, _) = plan_for(&planner(&kv, false), PUBLIC).await else {
         panic!("planned without a usable proxy seed");
     };
-    assert_eq!(failure.reason, FailureReason::ProxyUnavailable);
+    assert_eq!(failure.reason, FailureReason::Unavailable);
     assert!(
         failure.message.contains("no proxy seed is usable"),
         "{}",
@@ -507,11 +500,7 @@ async fn a_session_past_the_sites_measured_lifetime_is_not_lent() {
         expires_at_ms: captured + 3_600_000,
         proven: false,
     };
-    let pool = HeldSessions::new(
-        Stores::on(kv.clone(), Clock::Wall).sessions(),
-        Clock::Wall,
-        &HELD,
-    );
+    let pool = Stores::on(kv.clone(), Clock::Wall).sessions();
     pool.add(PUBLIC, &PooledSession::new(old, local()), None)
         .await
         .unwrap();
@@ -523,7 +512,7 @@ async fn a_session_past_the_sites_measured_lifetime_is_not_lent() {
         ms,
         forgotten_at_ms: Clock::Wall.now_ms() + 3_600_000,
     };
-    pool.set_lifetime(PUBLIC, "US", Some(known(600_000)))
+    pool.set_lifetime(PUBLIC, Country::from_static("US"), Some(known(600_000)))
         .await
         .unwrap();
     let plan = planned(plan_for(&planner, PUBLIC).await);
@@ -531,7 +520,7 @@ async fn a_session_past_the_sites_measured_lifetime_is_not_lent() {
     assert!(plan.steps[0].capture_session, "a fresh one is left");
     assert!(left_out(&plan).is_empty(), "{:?}", plan.notes);
     // A longer lifetime measured: lent again.
-    pool.set_lifetime(PUBLIC, "US", Some(known(1_800_000)))
+    pool.set_lifetime(PUBLIC, Country::from_static("US"), Some(known(1_800_000)))
         .await
         .unwrap();
     let plan = planned(plan_for(&planner, PUBLIC).await);
@@ -594,7 +583,7 @@ async fn without_local_and_without_a_proxy_seed_a_public_site_is_unservable() {
     let Planned::Fail(failure, _) = plan_for(&planner(&kv, false), PUBLIC).await else {
         panic!("planned without a proxy seed");
     };
-    assert_eq!(failure.reason, FailureReason::ProxyUnavailable);
+    assert_eq!(failure.reason, FailureReason::Unavailable);
     assert!(
         failure.message.contains("proxies.use_local is false"),
         "{}",
@@ -648,8 +637,10 @@ impl Tasks {
                 live.clone(),
                 Arc::new(planning),
                 records.clone(),
+                Arc::new(crate::services::parent::files::sample::MemoryFiles::default()),
                 crate::services::site_walk::sample::site_walk_service(Arc::default()),
                 crate::services::search::sample::search_service(Arc::default()),
+                crate::services::batch::sample::batch_service(),
             ),
             live,
             backend,
@@ -659,9 +650,9 @@ impl Tasks {
 
     /// Create a task for `path` of the test origin and plan it.
     async fn planned(&self, path: &str) -> (Uuid, Plan) {
-        let id = Uuid::now_v7();
+        let id = Clock::Wall.new_id();
         let mut spec = spec(id);
-        spec.url = format!("{}{path}", spec.origin);
+        spec.url = Some(format!("{}{path}", spec.origin.as_deref().unwrap()));
         spec.original_url = spec.url.clone();
         self.records.insert(&spec).await.unwrap();
         self.live.create(&spec, Clock::Wall.now_ms()).await.unwrap();
@@ -685,7 +676,7 @@ async fn a_template_filed_is_planned_under_and_a_restarted_planner_reads_it() {
     let planning = both(&kv);
     planning.templates.follow(shutdown.clone()).await;
     // The filings, to await, heard from before the pages are filed.
-    let (hear, mut heard) = bus::changes::<TemplateChange>();
+    let (hear, mut heard) = stores::changes::<TemplateChange>();
     let store = ValkeyTemplateStore::new(kv.clone());
     store.follow(shutdown.clone(), hear);
     assert!(matches!(heard.recv().await, Some(Heard::Subscribed)));

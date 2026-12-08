@@ -3,10 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use nr_scraper::engine::light::built_in_identity;
 use nr_scraper::interfaces::bundle::{
     BrowserIdentity, Cookie, SessionBundle, SessionCapture, SessionState,
 };
+use nr_testing::light::IDENTITY;
 
 use crate::wreq::fetch::transport::{self, Transports};
 use crate::wreq::fetch::wire::{Seen, answering_ok, client, ctx, light_request, url};
@@ -20,7 +20,7 @@ const COOKIE: &str = include_str!("../../../../fixtures/wreq/drift/chrome-158-li
 
 #[test]
 fn the_built_in_identity_is_the_browsers() {
-    let identity = built_in_identity();
+    let identity = IDENTITY.clone();
     let fresh: Vec<Seen> = FRESH.iter().map(|f| Seen::of_fixture(f)).collect();
     // Two fresh browsers showed the same: it is not one connection's luck.
     assert_eq!(fresh[0], fresh[1]);
@@ -67,7 +67,7 @@ async fn cookies_go_where_the_browser_puts_them() {
         ..SessionState::default()
     };
     let capture = SessionCapture {
-        identity: (*built_in_identity()).clone(),
+        identity: (**IDENTITY).clone(),
         asked_hints: BTreeMap::default(),
         state,
     };
@@ -80,7 +80,7 @@ async fn cookies_go_where_the_browser_puts_them() {
 /// A session captured by a browser whose recorded headers differ from the built-in identity's.
 #[tokio::test]
 async fn a_session_is_presented_with_its_browsers_own_headers() {
-    let mut captured: BrowserIdentity = (*built_in_identity()).clone();
+    let mut captured: BrowserIdentity = (**IDENTITY).clone();
     for (name, value) in &mut captured.headers {
         match name.as_str() {
             "user-agent" => *value = value.replace("Chrome/158.0.0.0", "Chrome/158.0.0.1"),
@@ -119,15 +119,15 @@ async fn a_session_is_presented_with_its_browsers_own_headers() {
 
 #[tokio::test]
 async fn every_listed_transport_is_what_the_wire_shows() {
-    let identity = built_in_identity();
+    let identity = IDENTITY.clone();
     for (profile, tls, wire) in Transports::get().entries() {
         let mut endpoint = answering_ok().await;
         let mut emulation =
             transport::emulation(profile, identity.transport.http2.headers_priority);
         emulation.headers.clear();
-        let client = client();
+        // A visitor's client, as the adaptor builds it.
+        let client = (client().build)().build().unwrap();
         let request = client
-            .client
             .get(url(&endpoint))
             .emulation(emulation)
             .send();

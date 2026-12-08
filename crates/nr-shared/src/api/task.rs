@@ -1,11 +1,11 @@
-//! A task as `POST /v1/scrape`, `POST /v1/crawl`, `POST /v1/map` and `GET /v1/tasks/{id}` answer
-//! it.
+//! A task as `POST /v1/scrape`, `POST /v1/crawl`, `POST /v1/map`, `POST /v1/search`,
+//! `POST /v1/batch/scrape` and `GET /v1/tasks/{id}` answer it.
 
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Artifact, Blame, CheckId, CrawlPage, Failure, FailureReason, Format, NotMade, ScraperKind,
-    TaskEnd, TaskId, TaskResult, TaskStatus, TaskType, WaitedOn,
+    Artifact, BatchPage, Blame, CheckId, CrawlPage, Failure, FailureReason, Format, NotMade,
+    ScraperKind, ServedFrom, TaskEnd, TaskId, TaskResult, TaskStatus, TaskType, WaitedOn,
 };
 
 /// A task as the caller sees it: its status, and once it is finished its artifacts or why it
@@ -24,9 +24,6 @@ pub struct TaskView {
     /// From the task's creation until it finished (its result was stored), for a finished task.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_ms: Option<u64>,
-    /// Wall time this sync request spent in the planner that held it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elapsed_ms: Option<u64>,
     /// The task's results, one per requested format, as storage keys (a map's, its one list,
     /// `map`).
     pub artifacts: Vec<ArtifactView>,
@@ -36,12 +33,22 @@ pub struct TaskView {
     /// The formats asked for that the page could not be made into, each with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_made: Vec<NotMade>,
+    /// When its page came from the cache: the earlier task and step whose stored page it took, and
+    /// when that step fetched it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_from: Option<ServedFrom>,
     /// Why the task failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<FailureView>,
     /// How the task came to end failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<TaskEnd>,
+    /// A finished batch's pages, one per address of its request, in its order, each as
+    /// `GET /v1/tasks/{id}` answers its own task (a page still open when the batch ended, as it
+    /// stood then: `running`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "openapi", schema(no_recursion))]
+    pub results: Vec<TaskView>,
 }
 
 impl TaskView {
@@ -52,12 +59,13 @@ impl TaskView {
             status,
             scraper: None,
             total_ms: None,
-            elapsed_ms: None,
             artifacts: Vec::new(),
             pages: Vec::new(),
             not_made: Vec::new(),
+            served_from: None,
             error: None,
             ended: None,
+            results: Vec::new(),
         }
     }
 
@@ -71,12 +79,16 @@ impl TaskView {
                 scraper: kind,
                 pages,
                 not_made,
+                results,
+                served_from,
             } => Self {
                 scraper: kind,
                 total_ms: Some(total_ms),
                 artifacts: artifacts.into_iter().map(ArtifactView::from).collect(),
                 pages: pages.into_iter().map(PageView::from).collect(),
                 not_made,
+                served_from,
+                results: results.into_iter().map(Self::of_page).collect(),
                 ..Self::pending(task_id, TaskStatus::Success)
             },
             TaskResult::Failed {
@@ -84,12 +96,22 @@ impl TaskView {
                 total_ms,
                 cause,
                 ended,
+                results,
             } => Self {
                 total_ms: Some(total_ms),
                 error: Some(FailureView::from(cause)),
                 ended: Some(ended),
+                results: results.into_iter().map(Self::of_page).collect(),
                 ..Self::pending(task_id, TaskStatus::Failed)
             },
+        }
+    }
+
+    /// A batch's page: its task as finished, or one still open when the batch ended.
+    fn of_page(page: BatchPage) -> Self {
+        match page.result {
+            Some(result) => Self::finished(result),
+            None => Self::pending(page.task_id, TaskStatus::Running),
         }
     }
 
@@ -106,12 +128,12 @@ pub struct TaskSummary {
     /// Id of the task; use it with `GET /v1/tasks/{id}`.
     #[cfg_attr(feature = "openapi", schema(value_type = uuid::Uuid))]
     pub task_id: TaskId,
-    /// What the task is: `scrape`, `crawl` or `map`.
+    /// What the task is: `scrape`, `crawl`, `map`, `search`, `batch` or `parse`.
     #[serde(rename = "type")]
     pub task_type: TaskType,
-    /// The URL as the request sent it.
-    pub url: String,
-    /// The crawl or the map the task is a page of.
+    /// The URL as the request sent it; null for a parse, which has none.
+    pub url: Option<String>,
+    /// The crawl, the map, the search or the batch the task is a page of.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<uuid::Uuid>))]
     pub parent_id: Option<TaskId>,

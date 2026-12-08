@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, reason = "a test: a failed unwrap fails it")]
 
+use nr_shared::model::Country;
 use std::any::Any;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -11,7 +12,7 @@ use std::sync::atomic::AtomicU64;
 use nr_shared::held::Weigh;
 use nr_shared::held::weigh::{ALLOCATION, cache, weight};
 use nr_shared::learning::{Counter, Level, Of, Row as Learned, State};
-use nr_shared::model::{ExitBinding, ExitPlace, ProxyKind, ProxyRef, ScraperKind, SessionRef};
+use nr_shared::model::{ExitPlace, ProxyKind, ProxyRef, ScraperKind, SessionRef};
 use nr_shared::sessions::{KnownLifetime, PooledSession, SiteSessions};
 use nr_shared::templates::{OriginTemplates, StoredTemplate};
 use nr_testing::alloc::{Counting, resident};
@@ -66,14 +67,15 @@ fn proxy(i: usize) -> ProxyRef {
             "http://user-{i}:secret@isp-{}.invalid:8080",
             i % 50
         )),
-        market: Some("de".to_string()),
+        market: Some(Country::from_static("DE")),
         place: Some(ExitPlace {
-            country: Some("DE".to_string()),
+            country: Some(Country::from_static("DE")),
             timezone: Some("Europe/Berlin".to_string()),
             location: None,
         }),
         group: Some("isp-de".to_string()),
         exit_ip: Some(format!("192.0.2.{}", i % 250)),
+        token: None,
     }
 }
 
@@ -86,10 +88,7 @@ fn session(i: usize, n: usize) -> PooledSession {
             expires_at_ms: 1_764_439_200_000,
             proven: false,
         },
-        ExitBinding {
-            proxy: proxy(i),
-            bound_at_ms: 1_764_417_600_000,
-        },
+        proxy(i),
     )
 }
 
@@ -123,7 +122,7 @@ fn an_entry_weighs_what_it_holds() {
                 let site = SiteSessions {
                     sessions,
                     lifetimes: std::collections::BTreeMap::from([(
-                        "DE".to_string(),
+                        Country::from_static("DE"),
                         KnownLifetime {
                             ms: 540_000,
                             forgotten_at_ms: 1_764_439_200_000,
@@ -193,10 +192,7 @@ fn an_entry_weighs_what_it_holds() {
         print(
             "exit",
             measure(kept, |i| {
-                let binding = ExitBinding {
-                    proxy: proxy(i),
-                    bound_at_ms: 1_764_417_600_000,
-                };
+                let binding = proxy(i);
                 (
                     format!("nr:proxy:exit:site:heavy-a:{}", origin(i)),
                     Some(Arc::new((binding, 1_764_419_400_000u64))),

@@ -1,0 +1,31 @@
+--- a/src/handler/target.rs
++++ b/src/handler/target.rs
+@@ -29,6 +29,7 @@
+ use chromey_cdp::cdp::browser_protocol::{
+     browser::BrowserContextId,
+     log as cdplog,
++    network::EnableParams,
+     page::{FrameId, GetFrameTreeParams},
+     target::{AttachToTargetParams, SessionId, SetAutoAttachParams, TargetId, TargetInfo},
+ };
+@@ -487,6 +488,20 @@
+             }
+             // `Target` events
+             CdpEvent::TargetAttachedToTarget(ev) => {
++                // Chrome loads a dedicated worker's script for it and tells
++                // the script's reply and end on the worker's own session
++                // alone (its sending, on the page's): its `Network` domain
++                // is enabled while the worker still waits, or they are
++                // never told. They come as events of a session this handler
++                // does not know, which go to the browser's listeners.
++                if ev.waiting_for_debugger && ev.target_info.r#type == "worker" {
++                    let enable_network = EnableParams::default();
++                    self.queued_events.push_back(TargetEvent::Request(Request {
++                        method: enable_network.identifier(),
++                        session_id: Some(ev.session_id.clone().into()),
++                        params: serde_json::to_value(enable_network).unwrap_or_default(),
++                    }));
++                }
+                 if ev.waiting_for_debugger {
+                     let runtime_cmd = ATTACH_TARGET.clone();
+ 

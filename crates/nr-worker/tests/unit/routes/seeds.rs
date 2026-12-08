@@ -23,7 +23,10 @@ const OTHER_BODIES: usize = 2 * 1024 * 1024;
 async fn started() -> MemorySeedStore {
     let store = MemorySeedStore::new();
     let dir = |name: &str, files: &[(&str, &str)]| {
-        let dir = std::env::temp_dir().join(format!("nr-seed-route-{}", uuid::Uuid::now_v7()));
+        let dir = std::env::temp_dir().join(format!(
+            "nr-seed-route-{}",
+            nr_shared::time::Clock::Wall.new_id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         for (file, text) in files {
             std::fs::write(dir.join(file), text).unwrap();
@@ -124,16 +127,18 @@ async fn an_upload_of_a_set_with_no_place_says_why_and_changes_nothing() {
         "no rules seed set is named \"other\" here; the sets are, in their order: base, more"
     );
 
-    // A kind with no sets stored: a fetched one, or none at all.
-    for kind in ["block-lists", "notice-lists", "nothing"] {
+    // A kind with no sets stored.
+    let (status, body) = put_set(&app, "nothing", "base", rules(RULE)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body["error"]["message"],
+        "no nothing seed set is named \"base\" here; the sets are, in their order: none"
+    );
+    // A fetched kind is downloaded, never uploaded as a set.
+    for kind in ["block-lists", "notice-lists"] {
         let (status, body) = put_set(&app, kind, "base", rules(RULE)).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{kind}");
-        assert_eq!(
-            body["error"]["message"],
-            format!(
-                "no {kind} seed set is named \"base\" here; the sets are, in their order: none"
-            )
-        );
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}");
+        assert_eq!(body["error"]["code"], "fetched_seed_kind", "{kind}");
     }
     assert_eq!(store.stored("rules"), before);
 }
@@ -211,7 +216,7 @@ async fn a_kind_is_listed_as_stored() {
     let (status, body) = get(&app, "rules?limit=0").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["code"], "invalid_limit");
-    // A fetched kind's sets have no order: it is not listed.
+    // A fetched kind is downloaded, never listed as sets.
     let texts = [(
         "https://lists.example/a.txt".to_string(),
         "||a^".to_string(),
@@ -224,8 +229,9 @@ async fn a_kind_is_listed_as_stored() {
         version: "f1",
     };
     assert!(store.swap("block-lists", &fetched).await.unwrap());
-    let (status, _) = get(&app, "block-lists").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = get(&app, "block-lists").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "fetched_seed_kind");
     let (status, body) = get(&app, "Rules").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["code"], "invalid_seed_set_name");

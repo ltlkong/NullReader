@@ -1,5 +1,5 @@
-//! One step's session: every request with the same browser transport, proxy and cookie jar, bounded
-//! by the step deadline.
+//! One step's session on its visitor's connections: every request with the same browser transport,
+//! proxy and cookie jar, bounded by the step deadline.
 
 use std::sync::Arc;
 
@@ -9,19 +9,26 @@ use http::{HeaderMap, Uri, Version};
 use nr_scraper::interfaces::ScrapeError;
 use nr_scraper::interfaces::bundle::SessionState;
 use nr_scraper::interfaces::tool::{ClientHeaders, HttpRequest, HttpResponse, HttpSession};
+use nr_shared::time::Clock;
 use wreq::cookie::{CookieStore, Cookies};
 use wreq::header::OrigHeaderMap;
 
-use super::cookies::{SessionJar, WithRequesterCookies, requester_pairs};
+use super::connections::Guard;
+use super::cookies::{SessionJar, WithRequesterCookies, now_secs, requester_pairs};
 use super::errors;
 
 pub(super) struct WreqSession {
+    /// The visitor's client, its connections.
     client: wreq::Client,
+    /// What its connector is told.
+    guard: Arc<Guard>,
     /// What the session's requests are sent as: the browser's transport.
     emulation: wreq::Emulation,
     jar: Arc<SessionJar>,
     proxy: Option<wreq::Proxy>,
     deadline: tokio::time::Instant,
+    /// The step's clock, the one its cookies expire by.
+    clock: Clock,
 }
 
 /// The headers the client writes and the order of every header.
@@ -39,17 +46,21 @@ fn ordered(client: &ClientHeaders) -> (HeaderMap, OrigHeaderMap) {
 impl WreqSession {
     pub(super) fn new(
         client: wreq::Client,
+        guard: Arc<Guard>,
         emulation: wreq::Emulation,
         jar: Arc<SessionJar>,
         proxy: Option<wreq::Proxy>,
         deadline: tokio::time::Instant,
+        clock: Clock,
     ) -> Self {
         Self {
             client,
+            guard,
             emulation,
             jar,
             proxy,
             deadline,
+            clock,
         }
     }
 
@@ -101,7 +112,10 @@ impl HttpSession for WreqSession {
             request = request.proxy(proxy.clone());
         }
 
+        // A request kept to the connections open makes none, its redirects' neither.
+        let kept_only = req.kept_only.then(|| self.guard.kept_only());
         let resp = request.send().await.map_err(errors::to_scrape_error)?;
+        drop(kept_only);
         let headers_at = tokio::time::Instant::now();
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
@@ -122,7 +136,7 @@ impl HttpSession for WreqSession {
     fn state(&self) -> Result<SessionState, ScrapeError> {
         let cookies = self
             .jar
-            .snapshot()
+            .snapshot(now_secs(&self.clock))
             .map_err(|why| ScrapeError::engine("the session's cookies", why))?;
         Ok(SessionState {
             cookies,

@@ -11,7 +11,7 @@ mod shot;
 pub(crate) mod storage;
 mod traffic;
 
-pub(crate) use self::context::ContextGuard;
+pub(crate) use self::context::{ContextGuard, Room};
 pub(crate) use self::intercept::Interceptor;
 pub(crate) use self::page::{CdpPage, Side};
 pub(crate) use self::traffic::Meter;

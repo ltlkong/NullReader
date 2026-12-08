@@ -8,8 +8,9 @@ fn state(id: &str, speed: Option<u64>) -> ProxyState {
         ..ProxySeed::local()
     };
     let probe = speed
-        .map(|latency_ms| Probe {
-            latency_ms,
+        .map(|download_ms| Probe {
+            latency_ms: 10,
+            download: Ok(download_ms),
             exit_ip: None,
             place: None,
         })

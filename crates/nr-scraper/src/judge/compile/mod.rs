@@ -1,7 +1,6 @@
 //! A seed set checked and compiled: what scrapers judge by.
 
 mod lists;
-mod own;
 mod rules;
 mod streamed;
 
@@ -12,9 +11,9 @@ pub(crate) use self::lists::{DECLARED_LOADERS, DRAWN_CONTENT, HIDING_MARKUP, Lis
 pub(crate) use self::rules::{Checks, Op, PATTERN_SIZE_LIMIT, Ready, RuleSet, Test};
 pub use self::rules::{RuleError, check_rule};
 pub(crate) use self::streamed::{Found, Streamed};
-use crate::judge::page::{Conditions, PageSet};
+use crate::judge::page::{Conditions, PageSet, condition_text};
 use crate::judge::requests::{InterceptSeed, Vendors};
-use crate::judge::seed::{ActivityRules, ProbeParams, ReadyRules, Seeds};
+use crate::judge::seed::{ActivityRules, Pattern, ProbeParams, ReadyRules, Seeds};
 use crate::judge::tree::{Packages, packages};
 
 /// Why a seed set does not compile.
@@ -122,26 +121,10 @@ impl Compiled {
             vendors: vendors.into_iter().map(|v| v.id).collect(),
         };
         let lists = Lists::compile(&lists).map_err(SeedError)?;
-        let intercept = InterceptSeed::compile(&interception.block, packages.css.as_ref())
-            .map_err(SeedError)?;
+        let intercept =
+            InterceptSeed::compile(&interception, packages.css.as_ref()).map_err(SeedError)?;
         let activity = activity.ok_or_else(|| SeedError("no activity.yaml".into()))?;
         check_activity(&activity).map_err(|p| SeedError(format!("activity.yaml: {p}")))?;
-        let probe = probe.ok_or_else(|| SeedError("no probe.yaml".into()))?;
-        let mut pages = PageSet::new(
-            packages,
-            lists
-                .selector_lists()
-                .map(|(id, css)| (id, css.to_string()))
-                .collect(),
-            &probe,
-        )
-        .map_err(SeedError)?;
-        // The probe reads the page's frame and its loaders as the lists write them.
-        let probe = Probe {
-            params: probe,
-            frame: lists.page_frame_css.clone(),
-            declared_loaders: lists.declared_loaders.clone(),
-        };
         let mut named = Conditions::new();
         for condition in conditions {
             let id = condition.id;
@@ -156,6 +139,30 @@ impl Compiled {
             }
             named.insert(id, condition.xpath);
         }
+        let mut probe = probe.ok_or_else(|| SeedError("no probe.yaml".into()))?;
+        probe.loaders.named = loader_names(&probe.loaders.named, &named)
+            .map_err(|p| SeedError(format!("probe.yaml: loaders.named: {p}")))?;
+        let mut pages = PageSet::new(
+            packages,
+            lists
+                .selector_lists()
+                .map(|(id, css)| (id.to_string(), css.to_string()))
+                .collect(),
+            &probe,
+        )
+        .map_err(SeedError)?;
+        // The rules' selector lists are selectors, whether a rule reads them or not.
+        for (id, css) in &lists.rules_lists {
+            pages
+                .selector(css)
+                .map_err(|p| SeedError(format!("list `{id}`: {p}")))?;
+        }
+        // The probe reads the page's frame and its loaders as the lists write them.
+        let probe = Probe {
+            params: probe,
+            frame: lists.page_frame_css.clone(),
+            declared_loaders: lists.declared_loaders.clone(),
+        };
         for (id, xpath) in &named {
             pages
                 .expression(xpath, &named)
@@ -194,11 +201,6 @@ impl Compiled {
         &self.pages
     }
 
-    /// Whether a rule reads the parsed document.
-    pub fn reads_tree(&self) -> bool {
-        self.rules.reads_tree()
-    }
-
     /// How many rules it has.
     pub fn len(&self) -> usize {
         self.rules.len()
@@ -217,14 +219,6 @@ impl Compiled {
     /// Whether the set declares the vendor `id` (`vendors.yaml`).
     pub fn declares_vendor(&self, id: &str) -> bool {
         self.declared.vendors.contains(id)
-    }
-
-    /// What the markup hides (`lists.yaml`), as written.
-    pub fn hiding_markup(&self) -> (&str, &str) {
-        (
-            &self.lists.hiding_markup_css,
-            &self.lists.unshown_content_css,
-        )
     }
 
     /// What the in-page probe is called with (`probe.yaml`, and the page's frame from
@@ -251,6 +245,26 @@ impl Compiled {
     }
 }
 
+/// A loader's names as the probe and `loaders()` read them, in any case: a JavaScript pattern as
+/// written, or the pattern of conditions.yaml it names (`$<id>`), which a rule's `named` sign reads
+/// too, its leading `(?i)` the any case they read it in.
+fn loader_names(named: &str, conditions: &Conditions) -> Result<String, String> {
+    let id = match Pattern::from(named.to_string()) {
+        Pattern::Written(written) => return Ok(written),
+        Pattern::Condition(id) => id,
+    };
+    let text = match conditions.get(&id) {
+        Some(source) => condition_text(source)?,
+        None => None,
+    }
+    .ok_or_else(|| {
+        format!("${id}: no condition of conditions.yaml written as one string (a pattern)")
+    })?;
+    text.strip_prefix("(?i)")
+        .map(str::to_string)
+        .ok_or_else(|| format!("${id}: read in any case, its pattern begins with (?i)"))
+}
+
 fn check_activity(a: &ActivityRules) -> Result<(), String> {
     if a.list_cursor_characters == 0 {
         return Err("a list's cursor is at least 1 character".into());
@@ -275,8 +289,24 @@ fn check_activity(a: &ActivityRules) -> Result<(), String> {
     {
         return Err("prefetch: a word a header says is in lower case, and not empty".into());
     }
+    for (key, types) in [("streams", &a.streams), ("media", &a.media)] {
+        for written in types {
+            let essence =
+                crate::content::mime_of(written).map(|mime| mime.essence_str().to_string());
+            if essence.as_deref() != Some(written.as_str()) {
+                return Err(format!(
+                    "{key}: {written:?} is no type and subtype (or `*`) in lower case"
+                ));
+            }
+        }
+    }
     let r = &a.ready;
-    if r.quiet_ms == 0 || r.after_work_ms == 0 || r.content_characters == 0 || r.most_ms == 0 {
+    if r.quiet_ms == 0
+        || r.after_work_ms == 0
+        || r.content_characters == 0
+        || r.most_ms == 0
+        || r.check_ms == 0
+    {
         return Err("ready: each bound is at least 1".into());
     }
     if r.request_given_most_ms < r.quiet_ms {

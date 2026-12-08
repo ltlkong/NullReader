@@ -11,7 +11,7 @@ mod tests;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use crate::interfaces::{EngineNotes, Traffic};
+use crate::interfaces::{EngineNotes, Noted, Signal, Traffic};
 use async_trait::async_trait;
 use futures::FutureExt;
 use nr_shared::cancel::CancelRegistry;
@@ -21,8 +21,8 @@ use nr_shared::tasks::{PickedStep, StepStart};
 use nr_shared::time::Clock;
 use tokio::time::Instant;
 
-use self::draft::Draft;
 pub(crate) use self::draft::Runner;
+use self::draft::{Draft, stood};
 pub(crate) use self::report::Reporter;
 pub(crate) use self::work::Fetch;
 
@@ -50,8 +50,9 @@ pub(crate) trait Report: Send + Sync + 'static {
         deadline_at_ms: u64,
     ) -> Handled;
 
-    /// Step `step` of task `task` is late: its document has not come in its time
-    /// (`Step::late_after_ms`).
+    /// Step `step` of task `task` is late ([`StepRunner::late`]): its document not whole and parsed
+    /// in its time (`Step::late_after_ms`), or its way through its exit not open in its time
+    /// (`Step::exit_late_after_ms`).
     async fn late(&self, task: TaskId, step: StepId);
 }
 
@@ -66,10 +67,12 @@ pub(crate) struct StepRunner {
 }
 
 enum Stop {
-    Canceled,
+    /// Cancelled, the step standing as noted then.
+    Canceled(Box<Noted>),
     /// The step's traffic is spent.
     Spent(u64),
-    Deadline,
+    /// Its deadline came, the step standing as noted then.
+    Deadline(Box<Noted>),
     Done(Result<Result<(), Failure>, Box<dyn std::any::Any + Send>>),
 }
 
@@ -153,12 +156,12 @@ impl StepRunner {
             ..Draft::default()
         };
         // When the step is late, by its plan (none: never).
-        let late_after_ms = start
-            .plan
-            .as_ref()
-            .and_then(|plan| plan.step(job.step_id))
-            .and_then(|step| step.late_after_ms);
-        let late = self.late(job, claimed_at_ms, late_after_ms, draft.notes.clone());
+        let step = start.plan.as_ref().and_then(|plan| plan.step(job.step_id));
+        let bounds = Bounds {
+            document_ms: step.and_then(|step| step.late_after_ms),
+            exit_ms: step.and_then(|step| step.exit_late_after_ms),
+        };
+        let late = self.late(job, claimed_at_ms, bounds, draft.notes.clone());
 
         let failure = 'step: {
             // Nothing left: not begun, so nothing is sent.
@@ -174,6 +177,9 @@ impl StepRunner {
             }
             let deadline = Instant::now() + remaining;
             let token = guard.token().clone();
+            // Where the step stands is read as it is stopped, before its work is dropped (a way
+            // through its exit being opened is no longer one once dropped).
+            let notes = draft.notes.clone();
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the step's deadline: an upper bound"
@@ -195,17 +201,23 @@ impl StepRunner {
                 // Each stop drops the work where it stands.
                 tokio::select! {
                     biased;
-                    () = token.cancelled() => Stop::Canceled,
+                    noted = async {
+                        token.cancelled().await;
+                        notes.noted()
+                    } => Stop::Canceled(Box::new(noted)),
                     // Its own stop, as a cancel's: the work is dropped.
                     left = traffic.spent() => Stop::Spent(left),
-                    () = tokio::time::sleep_until(deadline) => Stop::Deadline,
+                    noted = async {
+                        tokio::time::sleep_until(deadline).await;
+                        notes.noted()
+                    } => Stop::Deadline(Box::new(noted)),
                     res = work => Stop::Done(res),
                 }
             };
             match stop {
-                Stop::Canceled => Some(canceled()),
+                Stop::Canceled(noted) => Some(canceled().waiting_on(stood(&noted, &self.runner))),
                 Stop::Spent(left) => Some(spent(&traffic, left)),
-                Stop::Deadline => Some(draft.deadline_failure(job, &self.runner)),
+                Stop::Deadline(noted) => Some(draft.deadline_failure(job, &self.runner, &noted)),
                 Stop::Done(Ok(Ok(()))) => None,
                 Stop::Done(Ok(Err(failure))) => Some(failure),
                 Stop::Done(Err(panic)) => {
@@ -219,28 +231,97 @@ impl StepRunner {
         if let Some(release) = draft.release.take() {
             release.finish(failure.is_none());
         }
-        draft.into_record(job, &self.runner, claimed_at_ms, failure, started.elapsed())
+        draft.into_record(job, &self.runner, claimed_at_ms, failure, started)
     }
 
-    /// Tell the step late when its document has not come `after_ms` after its scraper took it
-    /// (`claimed_at_ms`).
-    async fn late(
-        &self,
-        job: &ScrapeJob,
-        claimed_at_ms: u64,
-        after_ms: Option<u64>,
-        notes: EngineNotes,
-    ) {
-        let Some(after_ms) = after_ms else {
-            return;
-        };
-        tokio::select! {
+    /// Tell the step late by the first of its stages ([`Bounds::stages`]) whose bound passes with
+    /// the step still standing in it, noting where it stood then (`StepRecord::late`). The one
+    /// watcher of lateness (owner, 2026-12-08): its engine only tells the signals its step reached
+    /// ([`EngineNotes`]), and it decides from them, the clock and the bounds its plan gave. Woken
+    /// by those signals and the clock alone; past its document parsed, never late.
+    async fn late(&self, job: &ScrapeJob, claimed_at_ms: u64, bounds: Bounds, notes: EngineNotes) {
+        let stages = bounds
+            .stages()
+            .map(|stage| Box::pin(self.stage(stage, claimed_at_ms, &notes)));
+        let why = tokio::select! {
             biased;
-            () = notes.document() => {}
-            () = self.clock.sleep_until_ms(claimed_at_ms + after_ms) => {
-                tracing::info!(task_id = %job.task_id, step_id = job.step_id, after_ms, "step late: no document yet");
-                self.report.late(job.task_id, job.step_id).await;
+            () = notes.reached(Signal::DocumentParsed) => return,
+            (why, _, _) = futures::future::select_all(stages) => why,
+        };
+        // Where it stands now, its work going on: its exit, the site or its own scraper.
+        let at = stood(&notes.noted(), &self.runner);
+        tracing::info!(task_id = %job.task_id, step_id = job.step_id, ?bounds, stood = ?at, "step late: {why}");
+        notes.went_late(at);
+        self.report.late(job.task_id, job.step_id).await;
+    }
+
+    /// Why the step is late in `stage`, once its bound from its start passed with the step still
+    /// standing in it; never otherwise.
+    async fn stage(&self, stage: Stage, claimed_at_ms: u64, notes: &EngineNotes) -> &'static str {
+        let Some(bound_ms) = stage.bound_ms else {
+            return std::future::pending().await;
+        };
+        let from_ms = match stage.from {
+            None => claimed_at_ms,
+            Some(signal) => {
+                notes.reached(signal).await;
+                self.clock.now_ms()
             }
+        };
+        self.clock.sleep_until_ms(from_ms + bound_ms).await;
+        if !(stage.standing)(&notes.noted()) {
+            return std::future::pending().await;
         }
+        stage.why
+    }
+}
+
+/// When a step is late, by its plan ([`StepRunner::late`]); none: never by that bound.
+#[derive(Debug, Clone, Copy)]
+struct Bounds {
+    /// Its document not whole and parsed this long after its scraper took it
+    /// (`Step::late_after_ms`).
+    document_ms: Option<u64>,
+    /// Its way through its exit not open this long after it was first asked
+    /// (`Step::exit_late_after_ms`).
+    exit_ms: Option<u64>,
+}
+
+/// A stage of a step, watched for lateness ([`StepRunner::late`]): it starts at a signal its engine
+/// tells, or when its scraper took the step, and the step is late in it once its bound from then
+/// passed with the step still standing in it.
+struct Stage {
+    /// The signal it starts at; none: when its scraper took the step.
+    from: Option<Signal>,
+    /// The step still stands in it, by what was noted.
+    standing: fn(&Noted) -> bool,
+    /// Its bound from its start; none: never late in it.
+    bound_ms: Option<u64>,
+    /// Why a step is late in it.
+    why: &'static str,
+}
+
+impl Bounds {
+    /// The stages a step is late in, each with its bound (owner, 2026-12-08), in the order a step
+    /// goes through them.
+    fn stages(self) -> [Stage; 2] {
+        [
+            // Its exit: from its way through it first asked, while that way is still being opened
+            // and none opened. A way open in time leaves the document's bound alone.
+            Stage {
+                from: Some(Signal::WayAsked),
+                standing: |noted| noted.at_exit() && !noted.way_opened,
+                bound_ms: self.exit_ms,
+                why: "its way through its exit not open in its time",
+            },
+            // Its document: from its scraper taking it, until its document came whole and was
+            // parsed.
+            Stage {
+                from: None,
+                standing: |noted| noted.document_parsed.is_none(),
+                bound_ms: self.document_ms,
+                why: "its document not whole and parsed in its time",
+            },
+        ]
     }
 }

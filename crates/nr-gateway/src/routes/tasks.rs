@@ -12,6 +12,7 @@ use crate::app::AppState;
 #[utoipa::path(
     get,
     path = paths::TASKS,
+    operation_id = "list_tasks",
     tag = "Tasks",
     summary = "List tasks",
     description = "Lists every task, a crawl's or a map's pages among them, newest first, a page at a time: \
@@ -37,6 +38,7 @@ pub(super) async fn list(State(state): State<AppState>, req: Request) -> Respons
 #[utoipa::path(
     get,
     path = paths::TASK,
+    operation_id = "get_task",
     tag = "Tasks",
     summary = "Get a task",
     description = "Returns the status of a task. A finished task lists its artifacts as storage keys, \
@@ -61,6 +63,7 @@ pub(super) async fn get(State(state): State<AppState>, req: Request) -> Response
 #[utoipa::path(
     get,
     path = paths::TASK_DETAIL,
+    operation_id = "get_task_detail",
     tag = "Tasks",
     summary = "Get a task's detail",
     description = "Returns what happened in a task: the request as accepted, the plan (the routes set in \

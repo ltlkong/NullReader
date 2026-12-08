@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
-use nr_shared::storage_key;
+use nr_shared::storage;
 use object_store::buffered::BufWriter;
 use object_store::path::Path;
 use object_store::{Attribute, AttributeValue, Attributes, ObjectStoreExt};
@@ -46,7 +46,7 @@ impl StorageService {
 
     /// The local store an object is staged on, from its key.
     pub(crate) fn placed(&self, storage_key: &str) -> &str {
-        match storage_key::task_of(storage_key) {
+        match storage::key::task_of(storage_key) {
             Some(task_id) => self.placed_task(task_id),
             None => self.storages.pick_local(storage_key.as_bytes()),
         }
@@ -104,26 +104,12 @@ impl StorageService {
         Ok(size)
     }
 
-    /// Open an object for streaming read from wherever it is now.
+    /// Open an object for streaming read: from the local store its key places it on
+    /// ([`Self::placed`]), or from the remote store once it has been moved there. No other store is
+    /// asked: the local stores changing is a move of what they hold, not a way of reading.
     pub(crate) async fn open(&self, storage_key: &str) -> anyhow::Result<Option<OpenBlob>> {
         let placed = self.placed(storage_key);
-        let others = self.storages.local_ids().iter().map(String::as_str);
-        for staged in std::iter::once(placed).chain(others.filter(|id| *id != placed)) {
-            if let Some(blob) = self.open_staged(storage_key, staged).await? {
-                return Ok(Some(blob));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Open an object staged on `staged`: from there, or from the remote store once it has been
-    /// moved.
-    pub(super) async fn open_staged(
-        &self,
-        storage_key: &str,
-        staged: &str,
-    ) -> anyhow::Result<Option<OpenBlob>> {
-        for storage_id in std::iter::once(staged).chain(self.storages.remote_id()) {
+        for storage_id in std::iter::once(placed).chain(self.storages.remote_id()) {
             let Some(store) = self.storages.get(storage_id) else {
                 continue;
             };
@@ -152,6 +138,24 @@ impl StorageService {
             }
         }
         Ok(None)
+    }
+
+    /// Whether an object is stored under `storage_key`, by its metadata on the stores [`Self::open`]
+    /// reads it from, in the same order.
+    pub(crate) async fn present(&self, storage_key: &str) -> anyhow::Result<bool> {
+        let placed = self.placed(storage_key);
+        for storage_id in std::iter::once(placed).chain(self.storages.remote_id()) {
+            let Some(store) = self.storages.get(storage_id) else {
+                continue;
+            };
+            match store.head(&Path::from(storage_key)).await {
+                Ok(_) => return Ok(true),
+                // Not on this store: the next one.
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(false)
     }
 
     /// Copy an object between stores as a stream, with the attributes stored with it.

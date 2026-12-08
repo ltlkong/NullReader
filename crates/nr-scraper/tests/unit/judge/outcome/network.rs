@@ -28,6 +28,17 @@ fn a_connection_that_could_not_be_made_or_broke_is_the_exits() {
     assert_eq!(f.blame(), Blame::Exit);
 }
 
+/// A tunnel its proxy gave up with its own server error is the site not reached, the step having
+/// waited on its exit (2026-12-07).
+#[test]
+fn a_tunnel_given_up_by_its_proxy_waited_on_the_exit() {
+    let f = network(NetError::TunnelGaveUp, "500", at(true));
+    assert_eq!(
+        (f.reason, f.blame(), f.waited_on.as_deref()),
+        (FailureReason::Connect, Blame::Exit, Some(&WaitedOn::Exit))
+    );
+}
+
 #[test]
 fn a_name_that_does_not_resolve_is_the_requests_directly_and_the_exits_through_a_proxy() {
     let f = network(NetError::Dns, "nxdomain", at(false));
@@ -80,4 +91,17 @@ fn a_failure_the_tool_tells_nothing_of_is_the_engines_saying_what_it_said() {
         (f.reason, f.blame(), f.message.as_str()),
         (FailureReason::Engine, Blame::Service, "something odd")
     );
+}
+
+/// A warm route whose kept connection the proxy or the site closed had no warm state: the planner's,
+/// which leaves the warm route out and learns nothing.
+#[test]
+fn a_kept_connection_gone_is_no_warm_state_the_planners() {
+    for proxy in [false, true] {
+        let f = network(NetError::NotKept, "no connection is kept", at(proxy));
+        assert_eq!(
+            (f.reason, f.blame()),
+            (FailureReason::NoParkedPage, Blame::Planner)
+        );
+    }
 }

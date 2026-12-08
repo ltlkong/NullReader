@@ -1,3 +1,4 @@
+use crate::model::Country;
 use uuid::Uuid;
 
 use super::*;
@@ -9,11 +10,11 @@ pub(crate) fn spec(deadline_at_ms: u64) -> TaskSpec {
         id: Uuid::from_u128(7),
         type_spec: crate::model::TaskTypeSpec::Scrape,
         parent: None,
-        url: "https://a.example/p".into(),
-        original_url: "https://a.example/p".into(),
-        origin: "https://a.example".into(),
+        url: Some("https://a.example/p".into()),
+        original_url: Some("https://a.example/p".into()),
+        origin: Some("https://a.example".into()),
         formats: vec![crate::model::made_up_formats::TEXT_A.format],
-        country: "US".into(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions: vec![],
         selectors: std::collections::BTreeMap::new(),
@@ -21,6 +22,7 @@ pub(crate) fn spec(deadline_at_ms: u64) -> TaskSpec {
         traffic_limit_bytes: crate::tasks::TRAFFIC_LIMIT_BYTES,
         created_at_ms: 0,
         reply_to: None,
+        max_age_ms: 0,
     }
 }
 
@@ -34,6 +36,7 @@ pub(crate) fn step(id: u16, kind: ScraperKind, timeout_ms: u64) -> Step {
         proven: false,
     };
     Step {
+        sheets: false,
         id,
         capture_session: false,
         class: if kind == heavy_a() {
@@ -42,6 +45,7 @@ pub(crate) fn step(id: u16, kind: ScraperKind, timeout_ms: u64) -> Step {
             crate::model::EngineClass::Light
         },
         late_after_ms: None,
+        exit_late_after_ms: None,
         scraper: kind,
         proxy: None,
         route: crate::model::Route::Session(session),

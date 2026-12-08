@@ -1,0 +1,181 @@
+--- a/src/handler/page.rs
++++ b/src/handler/page.rs
+@@ -163,6 +163,22 @@
+             cmd,
+             self.sender.clone(),
+             Some(self.session_id.clone()),
++            self.request_timeout,
++        )
++        .await
++    }
++
++    /// Execute a PDL command on `session`, a session of a target attached to
++    /// this page, and return its response
++    pub(crate) async fn execute_on<T: Command>(
++        &self,
++        session: SessionId,
++        cmd: T,
++    ) -> Result<CommandResponse<T::Response>> {
++        execute(
++            cmd,
++            self.sender.clone(),
++            Some(session),
+             self.request_timeout,
+         )
+         .await
+--- a/src/handler/target.rs
++++ b/src/handler/target.rs
+@@ -31,7 +31,10 @@
+     log as cdplog,
+     network::EnableParams,
+     page::{FrameId, GetFrameTreeParams},
+-    target::{AttachToTargetParams, SessionId, SetAutoAttachParams, TargetId, TargetInfo},
++    target::{
++        AttachToTargetParams, EventAttachedToTarget, SessionId, SetAutoAttachParams, TargetId,
++        TargetInfo,
++    },
+ };
+ use chromey_cdp::cdp::events::CdpEvent;
+ use chromey_cdp::cdp::js_protocol::runtime::{
+@@ -181,6 +184,9 @@
+     wait_for_network_almost_idle: Vec<Sender<ArcHttpRequest>>,
+     /// The sender who requested the page.
+     initiator: Option<Sender<Result<Page>>>,
++    /// Where the page's cross-site frames are handed over, when its caller
++    /// runs them (`Page::take_cross_site_frames`).
++    cross_site_frames: Option<tokio::sync::mpsc::UnboundedSender<EventAttachedToTarget>>,
+ }
+ 
+ impl Target {
+@@ -271,6 +277,7 @@
+             queued_events: Default::default(),
+             event_listeners: Default::default(),
+             initiator: None,
++            cross_site_frames: None,
+             browser_context,
+         }
+     }
+@@ -502,7 +509,14 @@
+                         params: serde_json::to_value(enable_network).unwrap_or_default(),
+                     }));
+                 }
+-                if ev.waiting_for_debugger {
++                // A cross-site frame is handed to the page's caller when it
++                // runs them: it waits until the caller sent it what it must
++                // have before its first script (a page's emulation, such as
++                // its time zone, is not a frame's of another process) and
++                // runs it. Every other target is run here at once.
++                let handed_over =
++                    ev.target_info.r#type == "iframe" && self.hand_over_cross_site_frame(ev);
++                if ev.waiting_for_debugger && !handed_over {
+                     let runtime_cmd = ATTACH_TARGET.clone();
+ 
+                     self.queued_events.push_back(TargetEvent::Request(Request {
+@@ -550,6 +564,19 @@
+            |ev| self.event_listeners.start_send(ev),
+            |json| { let _ = self.event_listeners.try_send_custom(&method, json);}
+         });
++    }
++
++    /// `frame` handed to the page's caller; false when it does not run the
++    /// page's cross-site frames (any more: the receiver went).
++    fn hand_over_cross_site_frame(&mut self, frame: &EventAttachedToTarget) -> bool {
++        let Some(frames) = &self.cross_site_frames else {
++            return false;
++        };
++        if frames.send(frame.clone()).is_ok() {
++            return true;
++        }
++        self.cross_site_frames = None;
++        false
+     }
+ 
+     /// Called when a init command timed out
+@@ -926,6 +953,9 @@
+                             // if interception is enabled disable the user facing handling.
+                             self.network_manager.user_request_interception_enabled = !enabled;
+                         }
++                        TargetMessage::CrossSiteFrames(frames) => {
++                            self.cross_site_frames = Some(frames);
++                        }
+                     }
+                 }
+             }
+@@ -1143,6 +1173,9 @@
+             TargetMessage::EnableInterception(enabled) => {
+                 self.network_manager.user_request_interception_enabled = !enabled;
+             }
++            TargetMessage::CrossSiteFrames(frames) => {
++                self.cross_site_frames = Some(frames);
++            }
+         }
+     }
+ 
+@@ -1718,6 +1751,9 @@
+     BlockNetwork(bool),
+     /// Enable/Disable internal request paused interception
+     EnableInterception(bool),
++    /// Hand the page's cross-site frames over to its caller from now on,
++    /// each as it attaches, and leave them waiting for it to run them
++    CrossSiteFrames(tokio::sync::mpsc::UnboundedSender<EventAttachedToTarget>),
+ }
+ 
+ #[cfg(test)]
+--- a/src/page.rs
++++ b/src/page.rs
+@@ -20,7 +20,7 @@
+ use chromey_cdp::cdp::browser_protocol::page::*;
+ use chromey_cdp::cdp::browser_protocol::performance::{GetMetricsParams, Metric};
+ use chromey_cdp::cdp::browser_protocol::storage::ClearCookiesParams;
+-use chromey_cdp::cdp::browser_protocol::target::{SessionId, TargetId};
++use chromey_cdp::cdp::browser_protocol::target::{EventAttachedToTarget, SessionId, TargetId};
+ use chromey_cdp::cdp::browser_protocol::{dom::*, emulation};
+ use chromey_cdp::cdp::js_protocol;
+ use chromey_cdp::cdp::js_protocol::debugger::GetScriptSourceParams;
+@@ -455,6 +455,17 @@
+         self.command_future(cmd)?.await
+     }
+ 
++    /// Execute a command on `session`, the session of a target attached to
++    /// this page (a cross-site frame [`Page::take_cross_site_frames`] hands
++    /// over), and return the `Command::Response`
++    pub async fn execute_on<T: Command>(
++        &self,
++        session: SessionId,
++        cmd: T,
++    ) -> Result<CommandResponse<T::Response>> {
++        self.inner.execute_on(session, cmd).await
++    }
++
+     /// Execute a command without waiting for a response.
+     pub async fn send_command<T: Command>(&self, cmd: T) -> Result<&Self> {
+         let _ = self.inner.send_command(cmd).await;
+@@ -1304,6 +1315,28 @@
+         Ok(())
+     }
+ 
++    /// Run the page's cross-site frames yourself from now on.
++    ///
++    /// Each cross-site frame (an `iframe` target) attached to the page is
++    /// handed to the returned receiver, as its `Target.attachedToTarget`
++    /// event, and one attached waiting for the debugger is left waiting: send
++    /// it what it must have before its first script on its session
++    /// ([`Page::execute_on`]; a page's emulation, such as its time zone, is not
++    /// a frame's of another process), then run it there
++    /// (`Runtime.runIfWaitingForDebugger`). Once the receiver is closed or
++    /// dropped, the handler runs the frames that attach after it itself, as
++    /// it runs every other target. Asked again, the earlier receiver ends.
++    pub async fn take_cross_site_frames(
++        &self,
++    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<EventAttachedToTarget>> {
++        let (tx, rx) = unbounded_channel();
++        self.inner
++            .send_msg(TargetMessage::CrossSiteFrames(tx))
++            .await?;
++
++        Ok(rx)
++    }
++
+     /// Returns the current url of the page
+     pub async fn url(&self) -> Result<Option<String>> {
+         let (tx, rx) = oneshot_channel();

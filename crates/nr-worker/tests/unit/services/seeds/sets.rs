@@ -4,9 +4,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use nr_shared::bus::Hear;
 use nr_shared::seed::{SeedSets, SetDir, Stored, Swap};
+use nr_shared::stores::Hear;
 use nr_testing::seed::MemorySeedStore;
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 
@@ -30,14 +31,6 @@ impl SeedStore for Counted {
 
     async fn names(&self, kind: &str) -> Result<(Option<String>, Vec<String>), BusError> {
         self.store.names(kind).await
-    }
-
-    async fn sets(
-        &self,
-        kind: &str,
-        names: &[String],
-    ) -> Result<(Option<String>, Vec<Option<String>>), BusError> {
-        self.store.sets(kind, names).await
     }
 
     async fn swap(&self, kind: &str, swap: &Swap<'_>) -> Result<bool, BusError> {
@@ -77,13 +70,18 @@ async fn listed(seeds: &SeedService, kind: &str) -> String {
     page.items[0].files["a.yaml"].clone()
 }
 
+/// The listings taken afresh, as at a kind's change heard or the subscription made.
+async fn take(seeds: &SeedService) {
+    seeds.clone().take().await;
+}
+
 #[tokio::test]
-async fn a_kind_is_read_once_then_listed_from_memory_until_its_change_is_heard() {
+async fn a_kind_is_read_once_then_listed_from_memory_until_a_change_is_heard() {
     let (store, seeds) = world();
     put(&store, "rules", "a").await;
     put(&store, "programs", "1").await;
     let reads = || store.reads.load(Ordering::SeqCst);
-    seeds.read().await.unwrap();
+    take(&seeds).await;
     assert_eq!(listed(&seeds, "rules").await, "a");
     for _ in 0..3 {
         listed(&seeds, "rules").await;
@@ -92,19 +90,36 @@ async fn a_kind_is_read_once_then_listed_from_memory_until_its_change_is_heard()
     assert_eq!(listed(&seeds, "programs").await, "1");
     assert_eq!(reads(), 2);
 
-    // The set changes; nothing is read until its stamp is heard, and then once, when next asked.
+    // The set changes; nothing is read until its stamp is heard, and then each kind once, when
+    // next asked.
     put(&store, "rules", "c").await;
     assert_eq!(listed(&seeds, "rules").await, "a");
-    seeds.apply("rules".into());
+    assert!(seeds.takes("rules"));
+    take(&seeds).await;
     assert_eq!(reads(), 2, "hearing reads nothing");
     assert_eq!(listed(&seeds, "rules").await, "c");
     listed(&seeds, "rules").await;
     listed(&seeds, "programs").await;
-    assert_eq!(reads(), 3);
+    assert_eq!(reads(), 4);
 }
 
 #[tokio::test]
-async fn nothing_is_held_before_changes_are_heard_and_a_loss_serves_what_is_held() {
+async fn a_fetched_kind_is_neither_listed_nor_followed() {
+    let (store, seeds) = world();
+    for kind in nr_shared::seed::fetched::KINDS {
+        assert!(!seeds.takes(kind));
+        assert!(matches!(
+            seeds.list(kind, None, 100).await,
+            Err(ListError::Fetched)
+        ));
+        let refused = seeds.replace(kind, "base", files("a.yaml", "x")).await;
+        assert!(refused.is_err());
+    }
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn nothing_is_held_before_changes_are_heard_and_all_is_read_afresh_once_subscribed_again() {
     let (store, seeds) = world();
     put(&store, "rules", "a").await;
     let reads = || store.reads.load(Ordering::SeqCst);
@@ -112,16 +127,12 @@ async fn nothing_is_held_before_changes_are_heard_and_a_loss_serves_what_is_held
     listed(&seeds, "rules").await;
     listed(&seeds, "rules").await;
     assert_eq!(reads(), 2);
-    seeds.read().await.unwrap();
+    take(&seeds).await;
     listed(&seeds, "rules").await;
     listed(&seeds, "rules").await;
     assert_eq!(reads(), 3, "held from the subscription on");
-    // Lost: what is held is served as last read, until the subscription is made again and it is
-    // read afresh.
-    seeds.lost();
-    listed(&seeds, "rules").await;
-    assert_eq!(reads(), 3);
-    seeds.read().await.unwrap();
+    // The subscription made again: what is held is read afresh.
+    take(&seeds).await;
     listed(&seeds, "rules").await;
     assert_eq!(reads(), 4);
 }
@@ -129,7 +140,7 @@ async fn nothing_is_held_before_changes_are_heard_and_a_loss_serves_what_is_held
 #[tokio::test]
 async fn a_kind_not_stored_or_a_failed_read_is_not_held() {
     let (store, seeds) = world();
-    seeds.read().await.unwrap();
+    take(&seeds).await;
     assert!(matches!(
         seeds.list("nothing", None, 100).await,
         Err(ListError::NotStored)
@@ -149,7 +160,8 @@ async fn a_kind_not_stored_or_a_failed_read_is_not_held() {
 async fn started() -> (MemorySeedStore, SeedService) {
     let store = MemorySeedStore::new();
     let dir = |name: &str, file: &str| {
-        let dir = std::env::temp_dir().join(format!("nr-seed-{}", uuid::Uuid::now_v7()));
+        let dir =
+            std::env::temp_dir().join(format!("nr-seed-{}", nr_shared::time::Clock::Wall.new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(file), "x").unwrap();
         SetDir {

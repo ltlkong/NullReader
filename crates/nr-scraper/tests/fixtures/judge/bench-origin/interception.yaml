@@ -1,7 +1,7 @@
 # The judge's seed set of the development stack alone: what the interception keeps the bench
 # origin's pages from sending. Only the development configs list it (`worker.seeds.judge`, after
 # the product's sets); a set may hold one file of the judge's seed (see
-# seed/scraper/judge/interception.yaml for what `block` holds).
+# seed/scraper/judge/interception.yaml for what `block` and `shared_hosting` hold).
 block:
   # The bench origin's second site (nr-bench-frame, a host only the development network has): its
   # listed script, which /nr-shell/listed.html on nr-bench-origin loads beside the same script from
@@ -17,3 +17,10 @@ block:
     media: '||nr-bench-origin/nr-shell/media/videoplayback$xhr,media'
     why: "The bench origin's video segment, fetched as data: the evidence that a media item fails it and that its page is not held by what it leaves."
     leaves: '#player'
+
+# A made-up shared hosting domain only the development network has: earn.html asks its host
+# assets.nr-bench-hosting for a style sheet, a script, an XHR and a frame, which a step that
+# loads the least sends as nr-bench-origin's own.
+shared_hosting:
+  - domain: nr-bench-hosting
+    why: "The bench origin's made-up shared hosting (assets.nr-bench-hosting): the evidence that an earn sends what a site serves from shared hosting."

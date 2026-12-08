@@ -3,7 +3,6 @@ use super::*;
 #[test]
 fn selectors_are_script_literals() {
     assert!(appears(r#"a[href="x"]"#).contains(r#"const s = "a[href=\"x\"]";"#));
-    assert!(middle("#b'</script>").contains(r##"document.querySelector("#b'</script>")"##));
     let chosen = choose("#c", r#"a"b"#);
     assert!(
         chosen.contains(r##"document.querySelector("#c")"##),
@@ -38,7 +37,7 @@ fn a_key_that_types_goes_down_with_its_text_and_one_that_does_not_raw() {
 }
 
 #[test]
-fn a_click_is_a_move_then_a_press_and_release_of_the_left_button() {
+fn a_move_has_no_button_and_a_press_is_the_left_buttons_one_click() {
     let moved = mouse(DispatchMouseEventType::MouseMoved, 1.0, 2.0);
     assert!(moved.button.is_none() && moved.click_count.is_none());
     let pressed = mouse(DispatchMouseEventType::MousePressed, 1.0, 2.0);

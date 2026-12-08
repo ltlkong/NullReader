@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 nr-shared.workspace = true
-html-markdown.workspace = true
+doc-markdown.workspace = true
 # The shared reading of a page: its elements, addresses, lists and tables.
 page-reading.workspace = true
 # An address's shape: where what a page teaches of its selectors is kept
@@ -21,7 +21,7 @@ url-templates.workspace = true
 # in `src/page/notices/adapt.rs`, which gives it the sites by
 # `nr_shared::site`.
 adblock.workspace = true
-# The parsers' seed (`src/page/seed`) and its patterns.
+# The parsers' seed (`src/page/seed.rs`) and its patterns.
 serde-saphyr.workspace = true
 arc-swap.workspace = true
 regex.workspace = true
@@ -38,9 +38,7 @@ async-trait.workspace = true
 url.workspace = true
 # The parsers' readings of a page (`src/parsers/`).
 mime.workspace = true
-lol_html.workspace = true
 html-encoding.workspace = true
-htmlize.workspace = true
 scraper.workspace = true
 slug.workspace = true
 parsec-xpath.workspace = true

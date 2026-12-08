@@ -29,18 +29,23 @@ fn page() -> String {
     info(
         title = "nullreader gateway",
         description = "Scrape web pages, crawl and map sites, search the web, and fetch the results.\n\n\
-            `POST /v1/scrape` creates a task for a page and the formats you want; `POST /v1/crawl` \
-            one that collects a page and the pages of its site found from it, each a scrape task of \
-            its own; `POST /v1/map` one that lists a site's addresses; `POST /v1/search` one that \
-            lists a search engine's results for a query. Responses never contain page content: they \
+            `POST /v1/scrape` creates a task for a page and the formats you want; \
+            `POST /v1/batch/scrape` one that scrapes each page of a list, each a scrape task of its \
+            own; `POST /v1/crawl` one that collects a page and the pages of its site found from it, \
+            each a scrape task of its own; `POST /v1/map` one that lists a site's addresses; \
+            `POST /v1/search` one that lists a search engine's results for a query; \
+            `POST /v1/parse` one that parses a file you upload into the formats you want. Responses \
+            never contain page content: they \
             contain a storage key for each requested format (a map's or a search's, its list), and \
             you fetch the content with `GET /v1/blobs/{storage_key}`.",
     ),
     tags(
         (name = "Scrape", description = "Create scrape tasks."),
+        (name = "Batch", description = "Scrape a list of pages: a scrape task of each."),
         (name = "Crawl", description = "Crawl a site from a page: a scrape task of each page collected."),
         (name = "Map", description = "List a site's addresses."),
         (name = "Search", description = "List a search engine's results for a query."),
+        (name = "Parse", description = "Parse an uploaded file into formats."),
         (name = "Tasks", description = "Look up a task, its storage keys and what happened in it."),
         (name = "Blobs", description = "Download content by storage key."),
         (name = "Capabilities", description = "What can be requested right now."),

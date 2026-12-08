@@ -1,6 +1,5 @@
 //! When a live page is ready: the engine measures, the judge decides.
 
-mod probe;
 mod sight;
 
 #[cfg(test)]
@@ -10,6 +9,7 @@ mod tests;
 use std::time::Duration;
 
 use crate::judge::outcome::Before;
+use crate::judge::seed::ReadyRules;
 use crate::judge::{
     Activity, Compiled, Frames, Judgement, KEPT_NAVIGATING, Loaders, Loading, MOST_REDIRECTS,
     Measurements, OwnRequest, Probed, Runs, Sent,
@@ -23,7 +23,6 @@ use tokio::time::Instant;
 use crate::engine::live::{DocumentFailure, LivePage, PageEvent, PageEvents};
 use crate::interfaces::{PageTimes, ScrapeError};
 
-pub(super) use self::probe::probe_script;
 pub(super) use self::sight::Sight;
 
 /// How long a page past its time still has to answer the read of its document before its main
@@ -33,6 +32,27 @@ pub(super) const READ_TIME: Duration = Duration::from_secs(1);
 /// Until when to watch a page for a step that ends at `deadline`.
 pub(super) fn watch_until(deadline: Instant) -> Instant {
     deadline.checked_sub(READ_TIME).unwrap_or(deadline)
+}
+
+/// The in-page probe (`probe.js`), which measures what a live page's main thread does and what it
+/// shows.
+const PROBE: &str = include_str!("probe.js");
+
+/// The probe called with the judge's parameters `params`, for a page the tool that `runs` it runs
+/// (whether the page is a renderer's), with what the Markdown reads an image's address from
+/// (`doc_markdown`'s own lists): a reading's new content is what the page's Markdown writes; and
+/// which gives the elements of a shadow tree that tree's style rules alone where `scoped` (else the
+/// probe reads what it hides as a browser draws it).
+pub(super) fn probe_script(params: &crate::judge::Probe, runs: Runs, scoped: bool) -> String {
+    let params = serde_json::to_string(params).expect("the probe's parameters are JSON");
+    let rendered = runs == Runs::Renderer;
+    let images: Vec<&str> = doc_markdown::address::IMAGE_SOURCES
+        .into_iter()
+        .chain(doc_markdown::address::IMAGE_SOURCE_SETS)
+        .collect();
+    let written = serde_json::json!({ "image_addresses": images });
+    let unscoped = !scoped;
+    format!("{}({params}, {rendered}, {written}, {unscoped});\n", PROBE.trim_end())
 }
 
 /// What the probe reads of the page (`probe.js` `read`).
@@ -66,6 +86,17 @@ enum Told {
     Added,
     /// A script element ran its script: fired `load`, or `error`.
     Ran,
+}
+
+/// A check the page was found showing ([`Watch::judged`]).
+struct Checking {
+    /// When it was first found.
+    found: Instant,
+    /// The document the page shows was found showing it: a document it went on to is not, until a
+    /// look finds it one.
+    shown: bool,
+    /// What gives it its time ([`ReadyRules::check_over_at`]).
+    ready: ReadyRules,
 }
 
 /// What the caller waits for.
@@ -111,8 +142,6 @@ pub(super) struct Watch {
     cap: Duration,
     /// Documents the main frame committed.
     documents: u32,
-    /// The document is the tool's own page for one that failed.
-    error_page: bool,
     /// The latest document the main frame asked for that failed.
     document_failure: Option<DocumentFailure>,
     /// When the page's time to become ready began.
@@ -144,11 +173,14 @@ pub(super) struct Watch {
     failed: Option<ScrapeError>,
     /// The probe was not there yet: it is asked again once the document is parsed.
     probe_early: bool,
-    /// A request of the page's activity ended since the last reading.
-    ended_since_reading: bool,
+    /// The page worked since the last reading: a request of its activity ended, or an act of the
+    /// request's own began on it (what the act's handlers ask may be told only after the act).
+    worked_since_reading: bool,
     /// The walk brought loaders back since the last reading, or an action's target is waited for
     /// ([`Sight`]).
     read_anew: bool,
+    /// When the document the page shows was first found ready (at rest, or its time up): what is
+    /// done on the page after it (actions, the walk) is not its time to become ready.
     ready: Option<Instant>,
     ready_held_by: Option<String>,
     /// The tool lays the page out: what is in view is measured.
@@ -161,6 +193,8 @@ pub(super) struct Watch {
     left_behind: Vec<String>,
     /// What the page was judged by its last look, whatever document it was of.
     judged: Option<Before>,
+    /// The check the page was found showing, since no look found it showing none.
+    checking: Option<Checking>,
     /// The frames of the document the page shows, each by its tool's id with where its document
     /// stands, in the order they came ([`PageEvent::FrameAt`]).
     frames: Vec<(String, String)>,
@@ -267,7 +301,6 @@ impl Watch {
             activity,
             cap,
             documents: 0,
-            error_page: false,
             document_failure: None,
             document_at: now,
             bound: None,
@@ -285,7 +318,7 @@ impl Watch {
             probe_live: false,
             failed: None,
             probe_early: false,
-            ended_since_reading: false,
+            worked_since_reading: false,
             read_anew: false,
             ready: None,
             ready_held_by: None,
@@ -294,6 +327,7 @@ impl Watch {
             moved: false,
             left_behind: Vec::new(),
             judged: None,
+            checking: None,
             frames: Vec::new(),
             measured_frames: Frames::default(),
             frames_went: 0,
@@ -313,6 +347,15 @@ impl Watch {
         self.moved = true;
         self.document_at = now;
         self.bound = None;
+        self.went_on();
+    }
+
+    /// The page went on to another document, not judged yet: what it shows is no check until a look
+    /// finds it one.
+    fn went_on(&mut self) {
+        if let Some(checking) = &mut self.checking {
+            checking.shown = false;
+        }
     }
 
     /// The document the page shows has until `at` to become ready, in place of its cap.
@@ -346,23 +389,41 @@ impl Watch {
         self.committed
     }
 
-    /// The document the page is on is the tool's own page for one that failed: the site sent none
-    /// to show.
-    pub(super) fn error_page(&self) -> bool {
-        self.error_page
-    }
-
     /// The document the tool's own error page stands for, as the tool told it.
     pub(super) fn document_failure(&self) -> Option<DocumentFailure> {
         self.document_failure.clone()
     }
 
-    /// The page was judged `judgement` (none: whole) by its reply with `status`.
-    pub(super) fn judged(&mut self, status: u16, judgement: Option<&Judgement>) {
+    /// The page was judged `judgement` (none: whole) by its reply with `status`. A check it shows
+    /// is given its time by `ready` ([`ReadyRules::check_over_at`]) from when it was first found,
+    /// on the documents the page goes to while each is found showing one.
+    pub(super) fn judged(&mut self, status: u16, judgement: Option<&Judgement>, ready: &ReadyRules) {
         self.judged = judgement.map(|judgement| Before {
             status,
             judgement: judgement.clone(),
         });
+        self.checking = judgement
+            .filter(|judgement| judgement.is_challenge())
+            .map(|_| Checking {
+                found: self
+                    .checking
+                    .as_ref()
+                    .map_or_else(Instant::now, |checking| checking.found),
+                shown: true,
+                ready: ready.clone(),
+            });
+    }
+
+    /// When the check the page shows is past its bound: none while it shows none.
+    pub(super) fn check_over_at(&self) -> Option<Instant> {
+        self.checking
+            .as_ref()
+            .filter(|checking| checking.shown)
+            .map(|checking| {
+                checking
+                    .ready
+                    .check_over_at(checking.found, self.activity.vendor_working())
+            })
     }
 
     /// What the page was judged by its last look (none: whole, or not judged yet).
@@ -377,12 +438,17 @@ impl Watch {
             dom_content_loaded: since(self.dom_content_loaded),
             ready: since(self.ready),
             ready_held_by: self.ready_held_by.clone(),
+            open: open_named(&self.activity.open_addresses()),
         }
     }
 
-    /// When the page's time to become ready is up.
+    /// When the page's time to become ready is up: its document's, or sooner the check it shows
+    /// is past its bound; unless a bound was set in their place ([`Watch::bound_until`]).
     pub(super) fn time_up_at(&self) -> Instant {
-        self.bound.unwrap_or(self.document_at + self.cap)
+        self.bound.unwrap_or_else(|| {
+            let cap = self.document_at + self.cap;
+            self.check_over_at().map_or(cap, |over| over.min(cap))
+        })
     }
 
     /// The failure of a page whose main frame kept navigating.
@@ -461,7 +527,10 @@ impl Watch {
                 } else {
                     Loaders::Shown(r.loaders_shown)
                 },
-                dom_growing: self.rendered.then_some(r.dom > self.dom_before),
+                // Its DOM changed, and still grows: not animation.
+                dom_growing: self
+                    .rendered
+                    .then_some(r.dom > self.dom_before && self.activity.dom_grows()),
             }
         });
         Measurements {
@@ -472,18 +541,17 @@ impl Watch {
                 || self.reading.as_ref().is_some_and(|(r, _)| r.loaded),
             navigating: self.navigating,
             requests_open: counted.requests_open,
-            own_scripts_open: counted.own_scripts_open,
             own_data_open: counted.own_data_open,
             newest_request_ms: counted.newest_request_ms,
             own_data_refused: counted.own_data_refused,
             parts_held: counted.parts_held,
             since_activity_ended_ms: counted.since_ended_ms,
             // While the probe answers on the document, it reads the page again after each end of a
-            // request of its activity, after the walk brought loaders back, and when an action's
-            // target is waited for.
+            // request of its activity, after each act of the request's own, after the walk brought
+            // loaders back, and when an action's target is waited for.
             unread: self
                 .probe_live
-                .then_some(self.reading.is_none() || self.ended_since_reading || self.read_anew),
+                .then_some(self.reading.is_none() || self.worked_since_reading || self.read_anew),
             reading,
             frames: self.measured_frames.clone(),
         }
@@ -509,12 +577,14 @@ impl Watch {
         Ok(self.activity.own_requests())
     }
 
-    /// Take in the events the tool has told by now, waiting for none.
+    /// Take in the events the tool has told by now, waiting for none: every one, however many. Out
+    /// of the runtime's budget a task has for one go, a stream with events in it answers as if none
+    /// were told, so the events are taken outside it.
     fn drain(&mut self, events: &mut PageEvents) {
         if self.pending.contains(&Moment::Gone) {
             return;
         }
-        while let Some(event) = events.next().now_or_never() {
+        while let Some(event) = tokio::task::coop::unconstrained(events.next()).now_or_never() {
             if let Some(event) = event {
                 self.event(event, Instant::now());
             } else {
@@ -531,7 +601,7 @@ impl Watch {
                 url,
                 kind,
                 document,
-                named,
+                listing,
                 ..
             } => self.activity.sent(
                 id,
@@ -539,11 +609,18 @@ impl Watch {
                     url: &url,
                     kind,
                     document: document.as_deref(),
-                    named,
+                    listing,
                 },
                 now,
             ),
             PageEvent::RequestHeld { id } => self.activity.held(&id),
+            PageEvent::RequestReleased { id } => self.activity.released(&id, now),
+            // What was read before the act says nothing of the page after it: it is read again at
+            // its next idle moment before it can be at rest.
+            PageEvent::Acted => {
+                self.activity.acted();
+                self.worked_since_reading = true;
+            }
             PageEvent::LeftBehind { selector } => {
                 if !self.left_behind.contains(&selector) {
                     self.left_behind.push(selector);
@@ -559,9 +636,18 @@ impl Watch {
                     self.activity.redirected(&id, status, &headers);
                 }
             }
+            PageEvent::ReplyBegan {
+                id,
+                status,
+                headers,
+            } => {
+                if self.activity.began(&id, status, &headers, now) {
+                    self.worked_since_reading = true;
+                }
+            }
             PageEvent::RequestEnded { id, ended } => {
                 if self.activity.ended(&id, ended, now) {
-                    self.ended_since_reading = true;
+                    self.worked_since_reading = true;
                 }
             }
             PageEvent::DocumentFailed(failure) => self.document_failure = Some(failure),
@@ -580,7 +666,6 @@ impl Watch {
                 // A document the page was found on before its commit was told has its time from
                 // then (`Watch::moved`).
                 let moved = std::mem::take(&mut self.moved);
-                self.error_page = error_page;
                 if !error_page {
                     self.document_failure = None;
                 }
@@ -601,6 +686,7 @@ impl Watch {
                 self.bound = None;
                 self.committed = Some(now);
                 self.dom_content_loaded = None;
+                self.ready = None;
                 self.navigating = false;
                 self.reading = None;
                 self.pieces_before = 0;
@@ -608,11 +694,12 @@ impl Watch {
                 self.told_taken = 0;
                 self.probe_live = !error_page;
                 self.probe_early = false;
-                self.ended_since_reading = false;
+                self.worked_since_reading = false;
                 self.read_anew = false;
                 // The document's frames are its own.
                 self.frames.clear();
                 self.frames_changed();
+                self.went_on();
                 self.activity.document(&url);
                 self.pending.push(Moment::Committed { error_page });
             }
@@ -732,10 +819,11 @@ impl Watch {
                             Told::Ran => ran |= self.activity.script_ran(&url, now),
                         }
                     }
-                    // Each reading strikes or forgives the places whose data requests ended since,
-                    // whatever else is on its way, by its new content.
-                    self.activity.reading(new);
-                    self.ended_since_reading = ran;
+                    // Each reading strikes or forgives the places whose requests of the activity's
+                    // kinds ended since (a script an element ran among them), whatever else is on
+                    // its way, and the DOM when it changed, by its new content.
+                    self.activity.reading(new, reading.dom > dom_before);
+                    self.worked_since_reading = ran;
                     self.read_anew = false;
                     self.pieces_before = before;
                     self.dom_before = dom_before;
@@ -805,7 +893,7 @@ impl Watch {
                 left = self.left_behind.len();
                 probe = None;
             }
-            if self.ended_since_reading && asked == Asked::Next {
+            if self.worked_since_reading && asked == Asked::Next {
                 // Asked again, for a reading once the main thread is idle.
                 probe = None;
             }
@@ -826,13 +914,13 @@ impl Watch {
                 self.ready_held_by = Some(loading.rule());
             }
             if want.rest && readiness.loading.is_none() && !self.moved {
-                self.ready = Some(now);
+                self.ready.get_or_insert(now);
                 tracing::debug!(?measured, probe = self.probe_live, "page at rest");
                 self.log_open_data("at rest", now);
                 return Moment::Rest;
             }
             if self.documents > 0 && now >= self.time_up_at() {
-                self.ready = Some(now);
+                self.ready.get_or_insert(now);
                 tracing::debug!(?measured, loading = ?readiness.loading, "page's time up");
                 self.log_open_data("its time up", now);
                 return Moment::TimeUp;
@@ -859,9 +947,10 @@ impl Watch {
                     Some((r, _)) if !self.read_anew => r.version,
                     _ => AS_IT_IS,
                 };
-                // After a request of its activity ended, or a reading with new content or a changed
-                // DOM, the page is read again at its next idle moment.
-                let idle = self.ended_since_reading
+                // After a request of its activity ended, an act of the request's own, or a reading
+                // with new content or a DOM still growing, the page is read again at its next idle
+                // moment.
+                let idle = self.worked_since_reading
                     || measured
                         .reading
                         .as_ref()

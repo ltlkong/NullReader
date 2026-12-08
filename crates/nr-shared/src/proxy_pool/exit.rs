@@ -1,24 +1,25 @@
-//! Exits kept from earlier ([`ExitBinding`]).
+//! Exits kept from earlier (a [`ProxyRef`] kept with a session, a warm page or a kind's recent
+//! success on a site).
 
 use super::choice::ProxyCandidate;
 use crate::held::Weigh;
-use crate::model::{ExitBinding, ProxyRef};
+use crate::model::{ProxyRef, SiteToken};
 
-/// Whether an exit kept from earlier can be used now ([`ExitBinding::standing`]).
+/// Whether an exit kept from earlier can be used now ([`ProxyRef::standing`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
     /// It can be used.
     Usable,
-    /// It stopped existing: a rotating token's sticky window is over.
+    /// It stopped existing: its site token's window is over.
     Ended,
     /// It exists, and cannot be used now, for this reason; it may later.
     Unusable(&'static str),
 }
 
-impl ExitBinding {
-    /// Whether the exit can be used through `seeds` (the healthy seeds the site may go out through,
-    /// with their marks on it, [`super::choice::ProxyPool::on_site`]) from now until
-    /// `use_ends_at_ms`.
+impl ProxyRef {
+    /// Whether the exit, kept from earlier, can be used through `seeds` (the healthy seeds the site
+    /// may go out through, with their marks on it, [`super::choice::ProxyPool::on_site`]) from now
+    /// until `use_ends_at_ms`.
     pub fn standing(&self, seeds: &[ProxyCandidate], use_ends_at_ms: u64) -> Standing {
         if self
             .expires_at_ms()
@@ -26,19 +27,12 @@ impl ExitBinding {
         {
             return Standing::Ended;
         }
-        match seeds.iter().find(|c| c.id() == self.proxy.id) {
+        match seeds.iter().find(|c| c.id() == self.id) {
             None => Standing::Unusable("its seed is not healthy, or not one the site may use"),
             Some(c) if c.marks.down => Standing::Unusable("its seed is down"),
             Some(c) if c.marks.left_out => Standing::Unusable("its group is left out on the site"),
             Some(_) => Standing::Usable,
         }
-    }
-}
-
-/// What a binding weighs as held: its exit's strings.
-impl Weigh for ExitBinding {
-    fn heap(&self) -> usize {
-        self.proxy.heap()
     }
 }
 
@@ -49,6 +43,7 @@ impl Weigh for crate::model::WarmKey {
     }
 }
 
+/// What an exit weighs as held: its strings.
 impl Weigh for ProxyRef {
     fn heap(&self) -> usize {
         let place = self
@@ -61,6 +56,13 @@ impl Weigh for ProxyRef {
             + place
             + self.group.heap()
             + self.exit_ip.heap()
+            + self.token.heap()
+    }
+}
+
+impl Weigh for SiteToken {
+    fn heap(&self) -> usize {
+        self.token.heap()
     }
 }
 

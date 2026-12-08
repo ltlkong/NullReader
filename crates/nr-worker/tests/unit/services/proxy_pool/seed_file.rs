@@ -1,4 +1,5 @@
 use super::*;
+use nr_shared::model::Country;
 
 fn parse_text(text: &str) -> anyhow::Result<Option<Vec<ProxySeed>>> {
     parse(Path::new("seed/proxies.yaml"), text)
@@ -23,7 +24,7 @@ fn reads_the_fields_of_the_proxy_api() {
     .unwrap()
     .unwrap();
     assert_eq!(seeds[0].sticky_ms, Some(600_000));
-    assert_eq!(seeds[0].market.as_deref(), Some("US"));
+    assert_eq!(seeds[0].market.as_ref().map(Country::as_str), Some("US"));
     assert_eq!(seeds[1].market, None);
     assert_eq!(seeds[1].group, None);
 }

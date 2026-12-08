@@ -12,8 +12,8 @@ use serde_json::json;
 use super::conn::Kv;
 use super::keys;
 use super::lua;
-use crate::bus::BusError;
 use crate::resources::{BODY_PUT_AGAIN_AFTER_MS, Head, Kept, ResourceHeadStore, head_kept_ms};
+use crate::stores::BusError;
 
 static KEEP: LazyLock<Script> =
     LazyLock::new(|| lua::script(&[include_str!("scripts/resource_keep.lua")]));
@@ -49,10 +49,7 @@ fn head_of(key: &str, raw: &str) -> Result<Head, BusError> {
     let kept: Kept = serde_json::from_str(&stored.kept)
         .map_err(|err| unread("what was brought: not as written", err))?;
     Ok(Head {
-        policy: kept.policy,
-        every_visitor_alike: kept.every_visitor_alike,
-        digest: kept.digest,
-        body: kept.body,
+        kept,
         brought_by: stored.brought_by,
     })
 }
@@ -91,7 +88,6 @@ impl ResourceHeadStore for ValkeyResourceHeadStore {
         ];
         let cfg = json!({
             "kept": serde_json::to_string(kept)?,
-            "digest": kept.digest,
             "context": context,
             "most": most.max(1),
             "head_ms": head_kept_ms(ttl).to_string(),

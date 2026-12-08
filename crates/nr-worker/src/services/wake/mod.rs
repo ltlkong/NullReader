@@ -11,6 +11,7 @@ pub(crate) fn spawn(stores: &Stores, tasks: Tasks, shutdown: CancellationToken) 
     tokio::spawn(sched::run(
         stores.timetable(tasks::TIMETABLE),
         stores.clock(),
+        sched::Taking::Once,
         Vec::new(),
         shutdown,
         move |entry: TaskDue, now_ms| {
@@ -29,5 +30,5 @@ pub(crate) async fn wake(tasks: &Tasks, due: &TaskDue, now_ms: u64) -> Result<()
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/services/wake.rs"]
+#[path = "../../../tests/unit/services/wake/mod.rs"]
 mod tests;

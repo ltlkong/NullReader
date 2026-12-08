@@ -32,16 +32,10 @@ impl ProxyService {
     ) -> Result<Page<ProxyStatus>, ApiError> {
         let mut states = self.store.list().await?;
         states.retain(|state| after.is_none_or(|after| state.seed.id.as_str() > after));
-        // One more than the page holds tells whether a page follows.
-        let more = states.len() > size as usize;
-        states.truncate(size as usize);
-        let next = states
-            .last()
-            .filter(|_| more)
-            .map(|state| state.seed.id.clone());
+        let page = Page::cut(states, size, |last| last.seed.id.clone());
         Ok(Page {
-            items: self.statuses(states).await?,
-            next,
+            items: self.statuses(page.items).await?,
+            next: page.next,
         })
     }
 

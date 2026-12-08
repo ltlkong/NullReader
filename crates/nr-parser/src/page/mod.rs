@@ -1,12 +1,10 @@
 //! The page side of a parser.
 
-mod caller;
 mod element;
 mod notices;
+mod one;
 mod parts;
-mod reading;
 mod seed;
-mod side;
 
 /// The page side for this crate's tests, as nr-testing gives it to others.
 #[cfg(test)]
@@ -16,24 +14,23 @@ pub(crate) mod pages;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use html_markdown::{Chosen, ParsedPage};
-use nr_shared::seed::{self as seeds, HeldSet, SeedStore};
+use doc_markdown::{Chosen, ParsedPage};
+use nr_shared::seed::{self as seeds, Held, SeedStore};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::services::notice_lists;
-
-pub use self::caller::PageCaller;
-pub use self::notices::{NoticeLists, PageNotices, Refused};
-pub use self::parts::{FramePart, PageLink, PageParts, Paging};
-pub use self::reading::PageReading;
+pub use self::notices::NoticeLists;
+pub(crate) use self::notices::PageNotices;
+pub use self::one::OnePage;
+pub use self::parts::PageParts;
+pub(crate) use self::parts::{FramePart, PageLink, Paging};
 pub use self::seed::ParserSeed;
-pub use self::side::ListSide;
+pub(crate) use self::seed::{BrandingSeed, RecordsSeed, RecordsTablesSeed};
 
 /// What a parser holds of pages.
 #[derive(Debug, Clone)]
 pub struct Pages {
-    parts: Arc<ArcSwap<PageParts>>,
+    parts: Held<ParserSeed>,
     notices: Arc<ArcSwap<NoticeLists>>,
 }
 
@@ -41,7 +38,7 @@ impl Pages {
     /// The pages of the page parts `parts`, with the notice lists `notices`.
     pub fn new(parts: PageParts, notices: NoticeLists) -> Self {
         Self {
-            parts: Arc::new(ArcSwap::from_pointee(parts)),
+            parts: Held::new(parts),
             notices: Arc::new(ArcSwap::from_pointee(notices)),
         }
     }
@@ -52,44 +49,23 @@ impl Pages {
         store: Arc<dyn SeedStore>,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Self> {
-        let (parts, version) = seeds::load::<ParserSeed>(&store).await?;
-        tracing::info!(version = ?version, "parser seed set loaded for the page parts");
-        let pages = Self::new(parts, NoticeLists::none());
-        let notices = notice_lists::hold(store.clone(), pages.clone()).await;
-        let into = pages.clone();
-        seeds::follow(
-            store.as_ref(),
-            vec![
-                Box::new(HeldSet::<ParserSeed, _>::new(
-                    store.clone(),
-                    version,
-                    move |parts| into.replace_parts(parts),
-                )),
-                Box::new(notices),
-            ],
-            shutdown,
-        )
-        .await;
+        let (parts, taker) = Held::<ParserSeed>::hold(store.clone()).await?;
+        let pages = Self {
+            parts,
+            notices: Arc::new(ArcSwap::from_pointee(NoticeLists::none())),
+        };
+        let notices = notices::hold(store.clone(), pages.clone()).await;
+        seeds::follow(store.as_ref(), vec![taker, Box::new(notices)], shutdown).await;
         Ok(pages)
     }
 
-    /// What is left out of the page at `url` (its address as fetched).
-    pub fn leaving_out(&self, url: &Url) -> LeavingOut {
-        let parts = self.parts.load_full();
+    /// What is left out of the page at `url` (its address as fetched); with none (a file uploaded),
+    /// only what the notice lists' generic rules hide among the notices. Its page side of the page
+    /// parsed is [`LeavingOut::page`].
+    pub fn leaving_out(&self, url: Option<&Url>) -> LeavingOut {
+        let parts = self.parts.now();
         let notices = self.notices.load().page(url);
         LeavingOut { parts, notices }
-    }
-
-    /// What the page parts say of `page`, asked of its elements.
-    pub fn reading<'p>(&self, page: &'p ParsedPage) -> PageReading<'p> {
-        let parts = self.parts.load_full();
-        PageReading::new(parts, page)
-    }
-
-    /// The page parts of a new set, which checked when it was taken ([`nr_shared::seed::HeldSet`]:
-    /// a set that does not is not taken, and the parts in use are kept).
-    fn replace_parts(&self, parts: PageParts) {
-        self.parts.store(Arc::new(parts));
     }
 
     pub(crate) fn replace_notices(&self, notices: NoticeLists) {
@@ -101,7 +77,8 @@ impl Pages {
 #[path = "../../tests/unit/page/mod.rs"]
 mod tests;
 
-/// What is left out of one page: what its converter is given.
+/// What is left out of one page: the page parts in force and the notices the lists name for its
+/// address, which its page side ([`OnePage`]) answers by.
 #[derive(Debug)]
 pub struct LeavingOut {
     parts: Arc<PageParts>,
@@ -109,27 +86,15 @@ pub struct LeavingOut {
 }
 
 impl LeavingOut {
+    /// The page side of `page`, the page it leaves out of: the one value every reading of the page
+    /// asks what it is apart from its content.
+    pub fn page<'a>(&'a self, page: &'a ParsedPage) -> OnePage<'a> {
+        OnePage::new(self, page)
+    }
+
     /// The selectors of the page's notices the lists name for every page and for its host, chosen
-    /// of those compiled once with the lists ([`html_markdown::Options::leave_out`]).
-    pub fn selectors(&self) -> Chosen<'_> {
+    /// of those compiled once with the lists.
+    pub(crate) fn selectors(&self) -> Chosen<'_> {
         self.notices.selectors()
-    }
-
-    /// What the page side tells the shared reading of the lists of `page`, the page it leaves out
-    /// of.
-    pub fn side<'a>(&'a self, page: &'a ParsedPage) -> ListSide<'a> {
-        ListSide::new(self, page)
-    }
-
-    /// The caller that answers for each element of `page`, the page it leaves out of
-    /// ([`html_markdown::LeaveOut`]).
-    pub fn caller<'a>(&'a self, page: &'a ParsedPage) -> PageCaller<'a> {
-        PageCaller::new(self, page)
-    }
-
-    /// The page a link's label alone names beside the page it is on: what a pager's item is told
-    /// by.
-    pub fn paging_of_label(&self, label: &str) -> Option<Paging> {
-        self.parts.paging_of_label(label)
     }
 }

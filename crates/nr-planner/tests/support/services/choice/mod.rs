@@ -1,8 +1,11 @@
-use nr_shared::learning::{self, Counter, Counts, Learned, Of, Row, State};
+pub(crate) mod sessions;
+
+use nr_shared::learning::{self, Counter, Counts, Learned, Of, Row, Rows, State};
+use nr_shared::model::Country;
 use nr_shared::model::{
-    CountryChoice, EngineClass, ExitBinding, ExitPlace, Failure, FailureReason, GeoPoint,
-    GivenUpStep, Means, Plan, ProxyKind, ProxyRef, ProxySeed, ScraperKind, SiteKeys, Step, StepId,
-    StepRecord, TaskSpec, Timings, Verdict, WarmKey,
+    CountryChoice, EngineClass, ExitPlace, Failure, FailureReason, GeoPoint, GivenUpStep, Means,
+    Plan, ProxyKind, ProxyRef, ProxySeed, ScraperKind, SiteKeys, Step, StepId, StepRecord,
+    TaskSpec, Timings, Verdict, WarmKey,
 };
 use nr_shared::producer::Assignment;
 use nr_shared::proxy_pool::choice::ProxyCandidate;
@@ -29,7 +32,7 @@ pub(crate) fn kind(kind: ScraperKind, class: EngineClass) -> Kind {
 
 /// The warm state an instance of `kind` advertised on the test site, through `exit`, with room for
 /// work.
-pub(crate) fn warm(kind: &ScraperKind, exit: ExitBinding) -> WarmPage {
+pub(crate) fn warm(kind: &ScraperKind, exit: ProxyRef) -> WarmPage {
     WarmPage {
         scraper: kind.clone(),
         key: WarmKey {
@@ -57,7 +60,7 @@ pub(crate) fn ladder<const N: usize>(mut kinds: [Kind; N]) -> [Kind; N] {
 /// A place as the worker's check records it: country, time zone, position.
 pub(crate) fn place() -> ExitPlace {
     ExitPlace {
-        country: Some("CA".into()),
+        country: Some(Country::from_static("CA")),
         timezone: Some("America/Vancouver".into()),
         location: Some(GeoPoint {
             latitude: 49.28,
@@ -89,6 +92,7 @@ pub(crate) fn seed(id: &str, kind: ProxyKind) -> ProxyCandidate {
         },
         usage: SeedUsage::default(),
         marks: SiteMarks::default(),
+        pace: 1.0,
     }
 }
 
@@ -126,6 +130,7 @@ pub(crate) fn not_whole_once(mut counts: Counts) -> Counts {
 /// whole.
 pub(crate) fn not_whole_step(kind: ScraperKind) -> StepRecord {
     StepRecord {
+        notes: Vec::new(),
         task_id: uuid::Uuid::nil(),
         step_id: 0,
         scraper: kind,
@@ -137,7 +142,7 @@ pub(crate) fn not_whole_step(kind: ScraperKind) -> StepRecord {
             template: None,
         },
         proxy_id: None,
-        sticky_session: false,
+        site_token: None,
         state: nr_shared::model::RouteState::New,
         identity: None,
         http_status: Some(200),
@@ -148,13 +153,17 @@ pub(crate) fn not_whole_step(kind: ScraperKind) -> StepRecord {
             check: None,
         }),
         page_opened: true,
+        passed_check: None,
+        stopped_on: None,
         failure: Some(Failure::new(
             FailureReason::NotWhole,
             "page still incomplete when its time to become ready ran out",
         )),
+        late: None,
         timings: Timings {
             ttfb_ms: Some(300),
             commit_ms: Some(350),
+            document_ms: Some(350),
             ready_ms: Some(20_000),
             total_ms: 20_100,
             ..Timings::default()
@@ -168,6 +177,8 @@ pub(crate) fn not_whole_step(kind: ScraperKind) -> StepRecord {
         answer: None,
         requests: None,
         not_made: Vec::new(),
+        loops: Vec::new(),
+        served_from: None,
     }
 }
 
@@ -187,6 +198,7 @@ pub(crate) fn rendered_not_whole_step(kind: ScraperKind) -> StepRecord {
         timings: Timings {
             ttfb_ms: Some(300),
             commit_ms: Some(350),
+            document_ms: Some(350),
             ready_ms: Some(4_000),
             render_ms: Some(3_700),
             total_ms: 4_100,
@@ -196,23 +208,30 @@ pub(crate) fn rendered_not_whole_step(kind: ScraperKind) -> StepRecord {
     }
 }
 
-/// `learned` with what `record`, of a kind of `class`, adds, at each level the store counts it at
-/// ([`learning::levels`]), counted today.
-pub(crate) fn count(learned: &mut Learned, record: &StepRecord, class: EngineClass) {
-    let counted = learning::counted(record, Some(class), Some("US"), None).expect("it adds");
+/// `learned` with what `record` adds, at each level the store counts it at
+/// ([`learning::levels`]), and at the vendor its page named ([`learning::at_vendor`]; no vendor an
+/// earlier page named is kept here), counted today.
+pub(crate) fn count(learned: &mut Learned, record: &StepRecord) {
+    let counted =
+        learning::counted(record, true, Some(Country::from_static("US")), None).expect("it adds");
+    let add = |level: &mut Rows, rows: &[&(Row, Counts)]| {
+        for (row, counts) in rows {
+            level.entry(row.clone()).or_default().add_all(counts, 1.0);
+        }
+    };
     for (of, rows) in learning::levels(&counted) {
         let level = match of {
             Of::Site { key, .. } if counted.site.template.as_ref() == Some(&key) => {
                 &mut learned.template
             }
             Of::Site { .. } => &mut learned.site,
-            Of::Vendor(_) => &mut learned.vendor,
             Of::Everywhere { .. } => &mut learned.everywhere,
-            Of::VendorOf(_) => continue,
+            Of::Vendor(_) | Of::VendorOf(_) => unreachable!("a level is a site's or everywhere"),
         };
-        for (row, counts) in rows {
-            level.entry(row.clone()).or_default().add_all(counts, 1.0);
-        }
+        add(level, &rows);
+    }
+    if counted.vendor.is_some() {
+        add(&mut learned.vendor, &learning::at_vendor(&counted));
     }
 }
 
@@ -236,10 +255,12 @@ pub(crate) fn exit_row(kind: ScraperKind, kept: bool, seed: &str) -> Row {
 /// The step `id` of `kind`, through the seed `exit` (none: directly).
 pub(crate) fn step(id: StepId, kind: ScraperKind, exit: Option<&str>) -> Step {
     Step {
+        sheets: false,
         id,
         scraper: kind,
         class: EngineClass::Light,
         late_after_ms: None,
+        exit_late_after_ms: None,
         proxy: exit.map(|id| ProxyRef {
             id: id.into(),
             kind: ProxyKind::Isp,
@@ -249,6 +270,7 @@ pub(crate) fn step(id: StepId, kind: ScraperKind, exit: Option<&str>) -> Step {
             place: None,
             group: None,
             exit_ip: None,
+            token: None,
         }),
         route: nr_shared::model::Route::New,
         capture_session: false,
@@ -262,11 +284,11 @@ pub(crate) fn step(id: StepId, kind: ScraperKind, exit: Option<&str>) -> Step {
 pub(crate) fn spec() -> TaskSpec {
     TaskSpec {
         id: uuid::Uuid::nil(),
-        url: "https://a.example/p".into(),
-        original_url: "https://a.example/p".into(),
-        origin: "https://a.example".into(),
+        url: Some("https://a.example/p".into()),
+        original_url: Some("https://a.example/p".into()),
+        origin: Some("https://a.example".into()),
         formats: Vec::new(),
-        country: "US".into(),
+        country: Country::from_static("US"),
         country_chosen: CountryChoice::Default,
         actions: Vec::new(),
         selectors: std::collections::BTreeMap::new(),
@@ -276,15 +298,13 @@ pub(crate) fn spec() -> TaskSpec {
         type_spec: nr_shared::model::TaskTypeSpec::Scrape,
         parent: None,
         traffic_limit_bytes: nr_shared::tasks::TRAFFIC_LIMIT_BYTES,
+        max_age_ms: 0,
     }
 }
 
 /// The task as read whole: its plan `steps`, the steps of `ended` given up with their failures.
 pub(crate) fn read(steps: Vec<Step>, ended: &[(StepId, Failure)]) -> TaskSnapshot {
     TaskSnapshot {
-        leader: None,
-        replied: None,
-        followers: Vec::new(),
         spec: spec(),
         status: None,
         plan: Some(Plan {

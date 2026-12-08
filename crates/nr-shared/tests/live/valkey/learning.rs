@@ -6,11 +6,11 @@ use std::sync::Arc;
 use redis::AsyncCommands;
 
 use super::*;
-use crate::bus::{self, Heard};
 use crate::held::Follow;
 use crate::learning::{Counter, Counts, HeldLearning, Row, State};
 use crate::model::SiteKeys;
 use crate::model::made_up_kinds::light_a;
+use crate::stores::{self, Heard};
 use crate::time::Clock;
 
 async fn fresh_valkey() -> Kv {
@@ -35,7 +35,7 @@ async fn fresh_valkey() -> Kv {
 async fn a_count_is_published_as_written() {
     let kv = fresh_valkey().await;
     let shutdown = tokio_util::sync::CancellationToken::new();
-    let (hear, mut said) = bus::changes();
+    let (hear, mut said) = stores::changes();
     ValkeyLearningStore::new(kv.clone()).follow(shutdown.clone(), hear);
     assert!(matches!(said.recv().await, Some(Heard::Subscribed)));
     let (counted, traffic) = kv.counted();
@@ -65,7 +65,7 @@ async fn a_count_is_published_as_written() {
         vendor: Some("vendor-a".into()),
         rows: vec![(row.clone(), passed)],
     };
-    let _: i64 = count_call(&count)
+    let _: i64 = count_call(&count, Clock::Wall.now_ms())
         .invoke_async(&mut kv.conn())
         .await
         .unwrap();
@@ -102,5 +102,26 @@ async fn a_count_is_published_as_written() {
         ttl[0] > 6 * 86_400 && ttl[0] <= 7 * 86_400,
         "kept a week from its day: {ttl:?}"
     );
+
+    // A step on the site whose page names no vendor is counted at the one its origin last had.
+    assert_eq!(learned.vendor[&row].passed, 1.0);
+    let unnamed = crate::learning::Counted {
+        vendor: None,
+        ..count
+    };
+    let _: i64 = count_call(&unnamed, Clock::Wall.now_ms())
+        .invoke_async(&mut kv.conn())
+        .await
+        .unwrap();
+    // Two counters on each of the four levels, the vendor's among them; the vendor itself unsaid.
+    for _ in 0..8 {
+        let Some(Heard::Change(changed)) = said.recv().await else {
+            panic!("no count heard");
+        };
+        view.apply(changed);
+    }
+    let learned = view.learned(None, &site).await.unwrap();
+    assert_eq!(learned.vendor[&row].passed, 2.0);
+    assert_eq!(learned.site[&row].passed, 2.0);
     shutdown.cancel();
 }

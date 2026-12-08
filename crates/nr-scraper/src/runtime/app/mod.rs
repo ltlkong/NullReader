@@ -1,58 +1,44 @@
+mod reach;
+mod seeds;
+mod start;
+
 use std::sync::Arc;
 
-use crate::actions::seed::ActionSeed;
-use crate::actions::{Acting, Programs, Set, Solvers};
-use crate::judge::seed::JudgeSeed;
-use crate::judge::{Compiled, Judge, Limits};
+use crate::actions::{Acting, Programs};
+use crate::judge::seed::{JudgeSeed, block_lists};
+use crate::judge::{Judge, Limits};
 use nr_shared::cancel::CancelRegistry;
-use nr_shared::clients::{WorkerClient, internal_http};
+use nr_shared::http::internal_client;
 use nr_shared::machine::Capacity;
 use nr_shared::model::ScraperStatus;
 use nr_shared::pool::Picked;
 use nr_shared::producer::{Declaration, OutputStore};
 use nr_shared::registry::{Changes, Registration, spawn_heartbeat};
-use nr_shared::seed::{self, HeldSet, SeedKind};
+use nr_shared::seed;
 use nr_shared::site::HeldCleaner;
+use nr_shared::storage::WorkerClient;
 use nr_shared::stores::Stores;
 use nr_shared::tasks::PickedStep;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Equipment, ResourceStore, ScrapeEngine};
 use crate::runtime::config::RuntimeConfig;
-use crate::runtime::services::block_lists;
 use crate::runtime::services::bundles::BundleCache;
 use crate::runtime::services::document::DocumentService;
 use crate::runtime::services::steps::{Fetch, Reporter, Runner, StepRunner};
 use crate::runtime::services::templates::TemplateFiler;
 
-/// Whether the action `programs` and the engine's solver units name only kinds of check and vendors
-/// the judge's `set` declares ([`crate::actions::check_names`]).
-fn names(set: &Compiled, programs: &Set, solvers: &Solvers) -> Result<(), String> {
-    crate::actions::check_names(
-        programs,
-        solvers,
-        |c| set.declares_check(c),
-        |v| set.declares_vendor(v),
-    )
-}
+use self::reach::{Reached, pick_while_reached};
+use self::seeds::{JudgeAndPrograms, names};
 
-/// A new set of `kind` that would leave a program or a unit on what the judge's set does not
-/// declare.
-fn refused(kind: &str, why: &str) {
-    tracing::error!(
-        kind,
-        %why,
-        "seed set changed but names what the judge's set does not declare; keeping the one in use"
-    );
-}
+pub use self::start::Scraper;
 
-/// Run a scraper service of the kind `cfg.scraper` until `shutdown` is cancelled
-/// ([`nr_shared::lifecycle::shutdown_token`]: at SIGINT/SIGTERM, or whenever else the assembly
-/// stops serving).
+/// Run a scraper service of the kind `cfg.scraper` until `shutdown` is cancelled (at SIGINT/SIGTERM,
+/// or whenever else the assembly stops serving): [`Scraper::serve`].
 ///
 /// # Errors
 /// When it cannot start: Valkey cannot be reached.
-pub async fn run(
+async fn run(
     cfg: RuntimeConfig,
     engine: impl ScrapeEngine,
     shutdown: CancellationToken,
@@ -64,7 +50,7 @@ pub async fn run(
     let held = cfg.sizes.held;
     tracing::info!(
         machine = %cfg.machine,
-        share = cfg.memory_share,
+        share = cfg.memory_share.get(),
         sizes = %cfg.sizes,
         "sized from the machine"
     );
@@ -73,78 +59,62 @@ pub async fn run(
 
     let seeds = stores.seeds();
     let (cleaner, url_rules) = HeldCleaner::hold(seeds.clone()).await?;
-    let (set, judge_version) = seed::load::<JudgeSeed>(&seeds).await?;
-    tracing::info!(rules = set.len(), version = ?judge_version, "judge seed set loaded");
+    let (set, judge_version) = seed::Held::<JudgeSeed>::load(&seeds).await?;
     let judge = Judge::new(set, Limits::default(), Arc::new(cleaner), stores.clock());
     let lists = block_lists::hold(seeds.clone(), judge.clone()).await;
-    let (set, programs_version) = seed::load::<ActionSeed>(&seeds).await?;
-    tracing::info!(programs = set.len(), version = ?programs_version, "action programs loaded");
+    let (programs, programs_version) = Programs::load(&seeds).await?;
     let solvers = engine.solvers();
-    names(&judge.set(), &set, &solvers).map_err(anyhow::Error::msg)?;
-    let programs = Programs::new(set);
+    names(&judge.set(), &programs.now(), &solvers).map_err(anyhow::Error::msg)?;
     // The engine acts with the programs as they are kept, and its own solver units.
     let acting = Acting::new(programs.clone(), solvers.clone());
     // A new set of either kind is taken only while the programs and the units name what the judge's
     // set declares.
-    let (into_judge, judge_programs) = (judge.clone(), programs.clone());
-    let (into_programs, programs_judge) = (programs, judge.clone());
-    let judge_solvers = solvers.clone();
     seed::follow(
         seeds.as_ref(),
         vec![
-            Box::new(HeldSet::<JudgeSeed, _>::new(
+            Box::new(JudgeAndPrograms::new(
                 seeds.clone(),
-                judge_version,
-                move |set| match names(&set, &judge_programs.set(), &judge_solvers) {
-                    Ok(()) => into_judge.replace(set),
-                    Err(why) => refused(JudgeSeed::NAME, &why),
-                },
+                (judge.clone(), judge_version),
+                (programs, programs_version),
+                solvers,
             )),
             Box::new(lists),
-            Box::new(HeldSet::<ActionSeed, _>::new(
-                seeds.clone(),
-                programs_version,
-                move |set| match names(&programs_judge.set(), &set, &solvers) {
-                    Ok(()) => into_programs.replace(set),
-                    Err(why) => refused(ActionSeed::NAME, &why),
-                },
-            )),
             url_rules,
         ],
         shutdown.clone(),
     )
     .await;
 
-    // Its warm origins and its steps are what it registers as its status.
+    // Its warm origins and its steps are what it registers as its status, while its engine's tool
+    // is reached.
     let changes = engine.warm_changes();
     let cancels = CancelRegistry::telling(changes.clone(), steps.clone());
     tasks.follow_cancels(cancels.clone(), shutdown.clone());
     tell_moves(&steps, changes.clone(), shutdown.clone());
+    let (reached, reach) = Reached::new(engine.clone());
     spawn_heartbeat(
         stores.registry(),
         registration(&cfg, &steps, &declaration, &engine, &cancels),
+        reached,
         changes,
         shutdown.clone(),
     );
     tracing::info!(
         kind = kind.as_str(), accepts = ?declaration.accepts, outputs = %nr_shared::model::Format::join(&declaration.output_names()),
-        steps = steps.current(), instance = %cfg.instance, "scraper registered"
+        steps = steps.current(), instance = %cfg.instance, "scraper started"
     );
 
-    let warm = engine.clone();
-    tokio::spawn(async move { warm.warm_up().await });
-
-    let worker = WorkerClient::new(internal_http(), &cfg.infra.worker_url);
+    let worker = WorkerClient::new(internal_client()?, &cfg.infra.worker_url);
     // What the engine judges, acts and keeps by, given with every step.
     let equipment = Equipment {
         judge: judge.clone(),
         acting,
-        store: Some(Arc::new(ResourceStore::new(
+        store: Arc::new(ResourceStore::new(
             stores.resources(),
             Arc::new(worker.clone()),
             held.resources,
             stores.clock(),
-        ))),
+        )),
     };
     let templates = TemplateFiler::new(
         stores.templates(),
@@ -179,20 +149,32 @@ pub async fn run(
     );
 
     // The warm routes' steps set for this instance alone (tagged with its id) are taken first, then
-    // the untagged.
+    // the untagged; none while its engine's tool is not reached.
     let own = vec![cfg.instance.clone()];
-    tasks
-        .pick_steps(
-            &kind,
-            steps,
-            move || own.clone(),
-            shutdown.clone(),
-            move |picked: Picked<PickedStep>| {
-                let runner = runner.clone();
-                async move { runner.handle(picked.work, picked.claimed_at_ms).await }
-            },
-        )
-        .await;
+    pick_while_reached(reach, shutdown.clone(), |picking| {
+        let (tasks, kind, steps, own, runner) = (
+            tasks.clone(),
+            kind.clone(),
+            steps.clone(),
+            own.clone(),
+            runner.clone(),
+        );
+        async move {
+            tasks
+                .pick_steps(
+                    &kind,
+                    steps,
+                    move || own.clone(),
+                    picking,
+                    move |picked: Picked<PickedStep>| {
+                        let runner = runner.clone();
+                        async move { runner.handle(picked.work, picked.claimed_at_ms).await }
+                    },
+                )
+                .await;
+        }
+    })
+    .await;
 
     engine.shutdown().await;
     Ok(())

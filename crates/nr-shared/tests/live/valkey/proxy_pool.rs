@@ -1,5 +1,6 @@
 //! Marks and usage against a real Valkey.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, MutexGuard};
@@ -7,10 +8,21 @@ use tokio::sync::{Mutex, MutexGuard};
 use super::*;
 use crate::model::{GroupKey, ProxyKind};
 use crate::proxy_pool::held::{HeldMarks, HeldSeeds};
-use crate::proxy_pool::{HeldExits, Probe, SiteMarks};
+use crate::proxy_pool::{HeldExits, Probe, SiteMarks, TokenDrop};
 use crate::time::Clock;
 
 const SITE: &str = "https://a.example";
+
+/// The proxy pool's limits, as by default.
+const LIMITS: Limits = Limits {
+    site: 2,
+    running: 8,
+};
+
+/// The own address of `seed`, an `isp` or `local` seed.
+fn own(seed: &ProxySeed) -> ExitAddress {
+    ExitAddress::own(seed).expect("a seed's own address")
+}
 
 /// The tests share the scratch database's keys: one at a time.
 static SCRATCH: Mutex<()> = Mutex::const_new(());
@@ -20,17 +32,19 @@ async fn fresh_valkey() -> (Kv, MutexGuard<'static, ()>) {
     let url = std::env::var("NR_PROXY_SMOKE_VALKEY").expect("NR_PROXY_SMOKE_VALKEY");
     let kv = Kv::connect(&url).await.unwrap();
     let mut conn = kv.conn();
-    let stale: Vec<String> = redis::cmd("KEYS")
-        .arg("nr:proxy:*")
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    if !stale.is_empty() {
-        let _: () = redis::cmd("DEL")
-            .arg(&stale)
+    for pattern in ["nr:proxy:*", "nr:site-tokens:*"] {
+        let stale: Vec<String> = redis::cmd("KEYS")
+            .arg(pattern)
             .query_async(&mut conn)
             .await
             .unwrap();
+        if !stale.is_empty() {
+            let _: () = redis::cmd("DEL")
+                .arg(&stale)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
     }
     (kv, guard)
 }
@@ -307,9 +321,12 @@ async fn a_refusal_mark_doubles_from_a_minute_to_a_day_and_a_success_forgets_it(
     );
 }
 
+/// A rotating seed shows each site one address, its site token, which a refusal or a rate limit
+/// drops: the seed itself is never marked refused nor slowed (routes.md, **A site's token on a
+/// rotating seed**).
 #[tokio::test]
 #[ignore = "needs Valkey: set NR_PROXY_SMOKE_VALKEY"]
-async fn a_rotating_seed_is_never_marked_refused_and_is_slowed_as_any() {
+async fn a_rotating_seed_is_never_marked_refused_nor_slowed() {
     let (kv, _one_at_a_time) = fresh_valkey().await;
     let store = on_valkey(&kv);
     let rotating = ProxySeed {
@@ -322,31 +339,174 @@ async fn a_rotating_seed_is_never_marked_refused_and_is_slowed_as_any() {
     };
     store.put(&ProxyState::new(rotating)).await.unwrap();
     let now = 1_000_000;
-    // A new exit each time: a refusal says nothing of the next.
     assert_eq!(store.refuse("rot", SITE, now).await.unwrap(), 0);
     assert!(!holds(&kv, &keys::proxy_origin_refused(SITE), "rot").await);
     assert!(
         !holds(&kv, &keys::proxy_origin_refused_wait(SITE), "rot").await,
         "no length kept to double"
     );
-    // A rate limit slows it as any seed.
-    assert_eq!(
-        store.slow("rot", SITE, None, now).await.unwrap(),
-        FIRST_SLOW_MS
-    );
+    assert_eq!(store.slow("rot", SITE, Some(7_000), now).await.unwrap(), 0);
     assert_eq!(
         on_origin(&kv, &[("rot", "s:rot")], SITE, now)
             .await
             .unwrap()[0],
-        SiteMarks {
-            slowed: true,
-            ..SiteMarks::default()
-        }
+        SiteMarks::default(),
+        "neither refused nor slowed"
     );
     // A seed of another kind is marked.
     assert_eq!(
         store.refuse("isp", SITE, now).await.unwrap(),
         FIRST_REFUSED_MS
+    );
+    assert_eq!(
+        store.slow("isp", SITE, None, now).await.unwrap(),
+        FIRST_SLOW_MS
+    );
+}
+
+/// Seed `seed`'s take of a token on `origin`, its window 10 min, for a use needed until `needs`,
+/// avoiding `avoid`.
+fn take<'a>(origin: &'a str, seed: &'a str, needs: u64, avoid: &'a [ExitAddress]) -> TokenTake<'a> {
+    TokenTake {
+        origin,
+        seed,
+        window_ms: 600_000,
+        needs_until_ms: needs,
+        limits: LIMITS,
+        avoid,
+    }
+}
+
+/// A site's tokens of a rotating seed (routes.md, **A site's token on a rotating seed**): a use
+/// takes the one given first that lasts it, is under both limits and is none it avoids, each site
+/// and seed its own; the site is given one more when none is; a token is dropped alone; its field
+/// ends with its window.
+#[tokio::test]
+#[ignore = "needs Valkey: set NR_PROXY_SMOKE_VALKEY"]
+async fn a_sites_tokens_are_taken_under_their_limits_and_dropped_alone() {
+    let (kv, _one_at_a_time) = fresh_valkey().await;
+    let store = on_valkey(&kv);
+    let field = |address: &ExitAddress| address.to_string();
+    let hash = keys::site_tokens(SITE);
+    let t0 = Clock::Wall.now_ms();
+    let first = store
+        .take_token(&take(SITE, "rot", t0 + 30_000, &[]), t0)
+        .await
+        .unwrap();
+    assert_eq!(first.given_at_ms, t0);
+    assert!(
+        first.token.chars().all(|c| c.is_ascii_alphanumeric()),
+        "{}",
+        first.token
+    );
+    let first_at = ExitAddress::through("rot", &first.token);
+    let again = store
+        .take_token(&take(SITE, "rot", t0 + 90_000, &[]), t0 + 60_000)
+        .await
+        .unwrap();
+    assert_eq!(again, first, "a use within its window and limits takes it");
+    let other_site = store
+        .take_token(&take("https://b.example", "rot", t0 + 30_000, &[]), t0)
+        .await
+        .unwrap();
+    assert_ne!(other_site.token, first.token, "each site its own");
+    let other_seed = store
+        .take_token(&take(SITE, "rot-2", t0 + 30_000, &[]), t0)
+        .await
+        .unwrap();
+    assert_ne!(other_seed.token, first.token, "each seed its own");
+    let other_seed_at = ExitAddress::through("rot-2", &other_seed.token);
+    let left = pttl(&kv, &hash, &field(&first_at)).await;
+    assert!((590_000..=600_000).contains(&left), "its window: {left}");
+
+    // A use that needs one past the first's window: the site is given one more.
+    let t1 = t0 + 10_000;
+    let longer = store
+        .take_token(&take(SITE, "rot", t0 + 600_000, &[]), t1)
+        .await
+        .unwrap();
+    assert_ne!(longer.token, first.token);
+    assert_eq!(longer.given_at_ms, t1);
+    let longer_at = ExitAddress::through("rot", &longer.token);
+    let left = pttl(&kv, &hash, &field(&longer_at)).await;
+    assert!(
+        (600_000..=610_000).contains(&left),
+        "its window, from its giving: {left}"
+    );
+    assert_eq!(
+        store.site_tokens(SITE).await.unwrap().0,
+        HashSet::from([first_at.clone(), longer_at.clone(), other_seed_at.clone()])
+    );
+
+    // The first at the site's limit in the usage window: the use takes the one given next.
+    let t2 = t0 + 20_000;
+    for _ in 0..LIMITS.site {
+        store
+            .record_use(&first_at, &GroupKey::of("rot", None), SITE, t2)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .take_token(&take(SITE, "rot", t2 + 30_000, &[]), t2)
+            .await
+            .unwrap(),
+        longer
+    );
+    // As many steps running through that one as the running limit: every token at a limit, the
+    // site is given one more.
+    for item in 0..LIMITS.running {
+        let _: () = redis::cmd("ZADD")
+            .arg(keys::proxy_running(&longer_at))
+            .arg(t2 + 60_000)
+            .arg(format!("item-{item}"))
+            .query_async(&mut kv.conn())
+            .await
+            .unwrap();
+    }
+    let third = store
+        .take_token(&take(SITE, "rot", t2 + 30_000, &[]), t2)
+        .await
+        .unwrap();
+    assert_eq!(third.given_at_ms, t2);
+    let third_at = ExitAddress::through("rot", &third.token);
+    assert_eq!(store.site_tokens(SITE).await.unwrap().0.len(), 4);
+
+    // The next usage window: the first under the site's limit again, and given first.
+    let t3 = t2 + 1_000;
+    assert_eq!(
+        store
+            .take_token(&take(SITE, "rot", t3 + 30_000, &[]), t3)
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(
+        store
+            .take_token(
+                &take(SITE, "rot", t3 + 30_000, std::slice::from_ref(&first_at)),
+                t3
+            )
+            .await
+            .unwrap(),
+        third,
+        "told to avoid the first, with the next at the running limit"
+    );
+
+    // A token is dropped alone.
+    let drop = TokenDrop {
+        origin: SITE.into(),
+        address: first_at.clone(),
+    };
+    assert!(store.drop_token(&drop).await.unwrap());
+    assert!(
+        !store.drop_token(&drop).await.unwrap(),
+        "the site's no longer"
+    );
+    assert!(!holds(&kv, &hash, &field(&first_at)).await);
+    assert_eq!(
+        store.site_tokens(SITE).await.unwrap().0,
+        HashSet::from([longer_at, third_at, other_seed_at])
     );
 }
 
@@ -396,6 +556,7 @@ async fn down_and_left_out_hold_for_their_time_and_their_scope() {
         of_seed(&*marks, "a", "g:prov", now).await.unwrap(),
         SeedMarks {
             down_ends_at_ms: None,
+            held_up_ends_at_ms: None,
             slowed: vec![],
             refused: vec![],
             left_out: vec![SiteMark {
@@ -411,6 +572,77 @@ async fn down_and_left_out_hold_for_their_time_and_their_scope() {
             .down_ends_at_ms,
         Some(now + DOWN_MS)
     );
+
+    // A reply through a seed of the group forgets it on the site (2026-12-07).
+    assert!(marks.forget_left_out(&g("g:prov"), SITE).await.unwrap());
+    assert!(!marks.forget_left_out(&g("g:prov"), SITE).await.unwrap());
+    assert!(!holds(&kv, &keys::proxy_origin_left_out(SITE), "g:prov").await);
+    assert_eq!(
+        on_origin(&kv, &seeds, SITE, now).await.unwrap(),
+        vec![
+            SiteMarks::default(),
+            SiteMarks::default(),
+            down,
+            SiteMarks::default()
+        ]
+    );
+}
+
+/// A seed held up is so on every site, from 1 s doubling; its marks name no site, a pass on a site
+/// keeps it, and deleting the seed removes it (2026-12-07).
+#[tokio::test]
+#[ignore = "needs Valkey: set NR_PROXY_SMOKE_VALKEY"]
+async fn a_seed_held_up_is_so_on_every_site_and_doubles() {
+    let (kv, _one_at_a_time) = fresh_valkey().await;
+    let marks = on_valkey(&kv);
+    let now = 5_000;
+    assert_eq!(marks.held_up("isp", now).await.unwrap(), FIRST_SLOW_MS);
+    assert_eq!(
+        marks.held_up("isp", now).await.unwrap(),
+        0,
+        "held up already"
+    );
+    mark_ends(&kv, keys::PROXY_HELD_UP, "isp").await;
+    assert_eq!(
+        marks.held_up("isp", now).await.unwrap(),
+        2 * FIRST_SLOW_MS,
+        "doubled"
+    );
+    let marked: Vec<String> = redis::cmd("ZRANGE")
+        .arg(keys::PROXY_MARKED_ORIGINS)
+        .arg(0)
+        .arg(-1)
+        .query_async(&mut kv.conn())
+        .await
+        .unwrap();
+    assert!(marked.is_empty(), "no site's: {marked:?}");
+    let seeds = [("isp", "s:isp"), ("c", "s:c")];
+    let held_up = SiteMarks {
+        held_up: true,
+        ..SiteMarks::default()
+    };
+    for site in [SITE, "https://b.example"] {
+        assert_eq!(
+            on_origin(&kv, &seeds, site, now).await.unwrap(),
+            vec![held_up, SiteMarks::default()],
+            "{site}"
+        );
+    }
+    assert_eq!(
+        of_seed(&*marks, "isp", "s:isp", now)
+            .await
+            .unwrap()
+            .held_up_ends_at_ms,
+        Some(now + 2 * FIRST_SLOW_MS)
+    );
+    marks.passed("isp", SITE, 0).await.unwrap();
+    assert!(
+        holds(&kv, keys::PROXY_HELD_UP, "isp").await,
+        "a pass keeps it"
+    );
+    marks.delete("isp").await.unwrap();
+    assert!(!holds(&kv, keys::PROXY_HELD_UP, "isp").await);
+    assert!(!holds(&kv, keys::PROXY_HELD_UP_WAIT, "isp").await);
 }
 
 #[tokio::test]
@@ -437,22 +669,25 @@ async fn uses_count_per_seed_and_group_and_deleting_forgets_the_seed() {
     }
     let now = 120_000;
     store
-        .record_use("a", &GroupKey::of("a", Some("prov")), "tpl", now)
+        .record_use(&own(&a), &GroupKey::of("a", Some("prov")), "tpl", now)
         .await
         .unwrap();
     store
-        .record_use("a", &GroupKey::of("a", Some("prov")), "tpl", now + 1)
+        .record_use(&own(&a), &GroupKey::of("a", Some("prov")), "tpl", now + 1)
         .await
         .unwrap();
     store
-        .record_use("b", &GroupKey::of("b", Some("prov")), "tpl", now + 2)
+        .record_use(&own(&b), &GroupKey::of("b", Some("prov")), "tpl", now + 2)
         .await
         .unwrap();
     store
-        .record_use("solo", &GroupKey::of("solo", None), "other", now + 3)
+        .record_use(&own(&solo), &GroupKey::of("solo", None), "other", now + 3)
         .await
         .unwrap();
-    let usage = store.usage(&[&a, &b, &solo], "tpl", now).await.unwrap();
+    let usage = store
+        .usage(&[&a, &b, &solo], "tpl", LIMITS, now)
+        .await
+        .unwrap();
     assert_eq!(
         usage,
         vec![
@@ -477,7 +712,11 @@ async fn uses_count_per_seed_and_group_and_deleting_forgets_the_seed() {
         ]
     );
     assert_eq!(
-        store.usage(&[&a], "tpl", now + 60_000).await.unwrap()[0].used,
+        store
+            .usage(&[&a], "tpl", LIMITS, now + 60_000)
+            .await
+            .unwrap()[0]
+            .used,
         0,
         "next window"
     );
@@ -510,7 +749,7 @@ async fn uses_count_per_seed_and_group_and_deleting_forgets_the_seed() {
         "another seed's marks on the site stay"
     );
     assert_eq!(
-        store.usage(&[&solo], "other", now).await.unwrap()[0].last_used_at_ms,
+        store.usage(&[&solo], "other", LIMITS, now).await.unwrap()[0].last_used_at_ms,
         None
     );
 }
@@ -550,7 +789,7 @@ async fn marks_are_kept_per_site_and_listed_per_seed() {
         "each field ends with its mark: {ttl}"
     );
 
-    // Ranking reads four hashes, one round trip, however many seeds.
+    // Ranking reads five hashes, one round trip, however many seeds.
     let (counted, traffic) = kv.counted();
     let seeds: Vec<(String, String)> = (0..23)
         .map(|n| (format!("s{n}"), format!("s:s{n}")))
@@ -562,7 +801,7 @@ async fn marks_are_kept_per_site_and_listed_per_seed() {
         .collect();
     let on_other = on_origin(&counted, &seeds, other, now).await.unwrap();
     let c = traffic.counts();
-    assert_eq!((c.commands, c.rounds), (4, 1));
+    assert_eq!((c.commands, c.rounds), (5, 1));
     assert_eq!(
         on_other[23],
         SiteMarks {
@@ -570,6 +809,7 @@ async fn marks_are_kept_per_site_and_listed_per_seed() {
             slowed: true,
             down: false,
             refused: false,
+            held_up: false,
         }
     );
     assert_eq!(
@@ -623,8 +863,8 @@ async fn marks_are_kept_per_site_and_listed_per_seed() {
 #[ignore = "needs Valkey: set NR_PROXY_SMOKE_VALKEY"]
 async fn seeds_marks_and_bindings_are_published_as_written_and_held() {
     /// Subscribed when it returns.
-    async fn listen<C: Send + 'static>(follow: impl FnOnce(bus::Hear<C>)) -> Changes<C> {
-        let (hear, mut said) = bus::changes();
+    async fn listen<C: Send + 'static>(follow: impl FnOnce(stores::Hear<C>)) -> Changes<C> {
+        let (hear, mut said) = stores::changes();
         follow(hear);
         assert!(matches!(said.recv().await, Some(Heard::Subscribed)));
         said
@@ -638,9 +878,9 @@ async fn seeds_marks_and_bindings_are_published_as_written_and_held() {
         }
     }
 
-    use crate::bus::{self, Changes, Heard};
     use crate::held::Follow;
     use crate::model::made_up_kinds::light_a;
+    use crate::stores::{self, Changes, Heard};
 
     let (kv, _one_at_a_time) = fresh_valkey().await;
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -661,8 +901,9 @@ async fn seeds_marks_and_bindings_are_published_as_written_and_held() {
             group: None,
         };
         let probe = ms
-            .map(|latency_ms| Probe {
-                latency_ms,
+            .map(|download_ms| Probe {
+                latency_ms: 10,
+                download: Ok(download_ms),
                 exit_ip: None,
                 place: None,
             })
@@ -694,11 +935,11 @@ async fn seeds_marks_and_bindings_are_published_as_written_and_held() {
 
     store.put(&checked("b", Some(10))).await.unwrap();
     seeds.apply(next(&mut seeds_said).await);
-    assert_eq!(ids(seeds.fastest(5).await.unwrap()), ["b", "a"]);
+    assert_eq!(ids(seeds.ranked().await.unwrap().to_vec()), ["b", "a"]);
     store.put(&checked("a", None)).await.unwrap();
     seeds.apply(next(&mut seeds_said).await);
     assert_eq!(
-        ids(seeds.fastest(5).await.unwrap()),
+        ids(seeds.ranked().await.unwrap().to_vec()),
         ["b"],
         "failed its check"
     );
@@ -720,21 +961,26 @@ async fn seeds_marks_and_bindings_are_published_as_written_and_held() {
             down: true,
             slowed: false,
             refused: false,
+            held_up: false,
         }]
     );
+    marks.forget_left_out(&g("s:b"), SITE).await.unwrap();
+    held_marks.apply(next(&mut marks_said).await);
+    assert!(
+        !held_marks.on_origin(&on, SITE, now).await.unwrap()[0].left_out,
+        "a group's mark forgotten is heard"
+    );
 
-    let binding = ExitBinding {
-        proxy: crate::model::ProxyRef {
-            id: "b".into(),
-            kind: ProxyKind::Isp,
-            sticky_ms: None,
-            url: None,
-            market: None,
-            place: None,
-            group: None,
-            exit_ip: None,
-        },
-        bound_at_ms: now,
+    let binding = crate::model::ProxyRef {
+        id: "b".into(),
+        kind: ProxyKind::Isp,
+        sticky_ms: None,
+        url: None,
+        market: None,
+        place: None,
+        group: None,
+        exit_ip: None,
+        token: None,
     };
     HeldExits::new(on_valkey(&kv), Clock::Wall, 1 << 24)
         .keep(&light_a(), SITE, &binding, now)
@@ -742,11 +988,7 @@ async fn seeds_marks_and_bindings_are_published_as_written_and_held() {
         .unwrap();
     recent.apply(next(&mut exits_said).await);
     assert_eq!(
-        recent
-            .of(&light_a(), SITE)
-            .await
-            .unwrap()
-            .map(|b| b.proxy.id),
+        recent.of(&light_a(), SITE).await.unwrap().map(|b| b.id),
         Some("b".to_string())
     );
     assert_eq!(
@@ -758,11 +1000,10 @@ async fn seeds_marks_and_bindings_are_published_as_written_and_held() {
     // A deleted seed leaves, and its marks with it.
     store.delete("b").await.unwrap();
     seeds.apply(next(&mut seeds_said).await);
-    assert!(seeds.fastest(5).await.unwrap().is_empty());
-    // Down, then on the site: slowed, refused, its own group left out.
-    for _ in 0..4 {
-        held_marks.apply(next(&mut marks_said).await);
-    }
+    assert!(seeds.ranked().await.unwrap().to_vec().is_empty());
+    // Only the marks it had: down (its slowing was forgotten when it passed, its group's left-out
+    // mark when it was forgotten).
+    held_marks.apply(next(&mut marks_said).await);
     assert_eq!(
         held_marks.on_origin(&on, SITE, now).await.unwrap(),
         [SiteMarks::default()]
@@ -787,11 +1028,8 @@ async fn seeds_marks_and_bindings_are_published_as_written_and_held() {
         .ignore()
         .set_ex(
             keys::exit_of_origin(&light_a(), SITE),
-            serde_json::to_string(&ExitBinding {
-                proxy: crate::model::ProxyRef {
-                    id: "c".into(),
-                    ..binding.proxy.clone()
-                },
+            serde_json::to_string(&crate::model::ProxyRef {
+                id: "c".into(),
                 ..binding.clone()
             })
             .unwrap(),
@@ -801,13 +1039,13 @@ async fn seeds_marks_and_bindings_are_published_as_written_and_held() {
         .query_async(&mut kv.conn())
         .await
         .unwrap();
-    assert!(seeds.fastest(5).await.unwrap().is_empty(), "held");
+    assert!(seeds.ranked().await.unwrap().to_vec().is_empty(), "held");
     assert!(
         !held_marks.on_origin(&on, SITE, now).await.unwrap()[0].down,
         "held"
     );
     let bound = recent.of(&light_a(), SITE).await.unwrap().unwrap();
-    assert_eq!(bound.proxy.id, "b", "held");
+    assert_eq!(bound.id, "b", "held");
     // (Lost, then subscribed again.)
     seeds.lost();
     held_marks.lost();
@@ -815,13 +1053,17 @@ async fn seeds_marks_and_bindings_are_published_as_written_and_held() {
     seeds.read().await.unwrap();
     held_marks.read().await.unwrap();
     recent.read().await.unwrap();
-    assert_eq!(ids(seeds.fastest(5).await.unwrap()), ["c"], "read afresh");
+    assert_eq!(
+        ids(seeds.ranked().await.unwrap().to_vec()),
+        ["c"],
+        "read afresh"
+    );
     assert!(
         held_marks.on_origin(&on, SITE, now).await.unwrap()[0].down,
         "read afresh"
     );
     let bound = recent.of(&light_a(), SITE).await.unwrap().unwrap();
-    assert_eq!(bound.proxy.id, "c", "read afresh");
+    assert_eq!(bound.id, "c", "read afresh");
     shutdown.cancel();
 }
 
@@ -866,4 +1108,64 @@ async fn a_seed_or_binding_that_does_not_read_is_the_error_naming_it() {
         .query_async(&mut kv.conn())
         .await
         .unwrap();
+}
+
+/// A check is folded into the seed as stored, in one write that holds only while the seed is
+/// stored as read: a seed redefined or deleted while it was checked stays as written.
+#[tokio::test]
+#[ignore = "needs Valkey: set NR_PROXY_SMOKE_VALKEY"]
+async fn a_check_is_kept_only_while_the_seed_is_defined_as_probed() {
+    let (kv, _one_at_a_time) = fresh_valkey().await;
+    let store = on_valkey(&kv);
+    let isp = |url: &str| ProxySeed {
+        id: "isp-3".into(),
+        kind: ProxyKind::Isp,
+        url: Some(url.into()),
+        market: None,
+        sticky_ms: None,
+        group: None,
+    };
+    let probe = |latency_ms| {
+        Ok(Probe {
+            latency_ms,
+            download: Ok(1_000),
+            exit_ip: None,
+            place: None,
+        })
+    };
+    let probed = isp("http://203.0.113.1:1");
+    store.put(&ProxyState::new(probed.clone())).await.unwrap();
+
+    let kept = store.checked(&probed, probe(30), 2_000).await.unwrap();
+    assert!(kept.as_ref().is_some_and(|s| s.healthy));
+    assert_eq!(store.get("isp-3").await.unwrap(), kept);
+    assert_eq!(
+        ids(store.healthy().await.unwrap()),
+        ["isp-3"],
+        "ranked with it"
+    );
+
+    let moved = isp("http://203.0.113.2:1");
+    store.put(&ProxyState::new(moved.clone())).await.unwrap();
+    assert_eq!(
+        store.checked(&probed, probe(30), 3_000).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.get("isp-3").await.unwrap(),
+        Some(ProxyState::new(moved)),
+        "the redefinition stands"
+    );
+    assert!(store.healthy().await.unwrap().is_empty());
+
+    assert!(store.delete("isp-3").await.unwrap());
+    assert_eq!(
+        store.checked(&probed, probe(30), 4_000).await.unwrap(),
+        None
+    );
+    assert_eq!(store.get("isp-3").await.unwrap(), None, "not brought back");
+}
+
+fn ids(states: Vec<ProxyState>) -> Vec<String> {
+    states.into_iter().map(|s| s.seed.id).collect()
 }

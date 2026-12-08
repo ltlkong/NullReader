@@ -53,5 +53,21 @@ fn a_frames_body_stands_under_its_iframe_as_the_pages_content() {
 #[test]
 fn an_iframe_that_writes_no_frame_is_no_content() {
     let page = parse("<div><iframe src=\"https://widget.example/\">No frames.</iframe></div>");
-    assert!(is_skipped(first(&page, "iframe")));
+    assert!(!shows(&page, first(&page, "iframe")));
+}
+
+#[test]
+fn a_drawing_a_drop_down_and_a_formula_hold_no_content() {
+    let page = parse(
+        "<div><p>a<b>b</b></p><svg><text>c</text></svg><select><option>d</option></select>\
+         <math><mi>e</mi></math></div>",
+    );
+    let div = first(&page, "div");
+    let shown: Vec<&str> = shown_children(&page, div)
+        .map(|e| e.value().name())
+        .collect();
+    assert_eq!(shown, ["p"]);
+    let below: Vec<&str> = shown_below(&page, div).map(|e| e.value().name()).collect();
+    assert_eq!(below.len(), 2);
+    assert!(below.contains(&"p") && below.contains(&"b"));
 }

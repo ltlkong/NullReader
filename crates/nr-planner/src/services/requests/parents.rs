@@ -1,21 +1,25 @@
-//! A crawl's, a map's or a search's request (a parent's) checked as a scrape's is, by what needs no
-//! I/O.
+//! A crawl's, a map's, a search's or a batch's request (a parent's) checked as a scrape's is, by
+//! what needs no I/O.
 
-use nr_shared::api::{CrawlRequest, MapRequest, Refused, SearchRequest};
+use nr_shared::api::{BatchScrapeRequest, CrawlRequest, MapRequest, Refused, SearchRequest};
 use nr_shared::error::chain;
-use nr_shared::model::{CrawlSpec, Format, MapSpec, Reach, SearchSpec, Selectors, TaskTypeSpec};
+use nr_shared::model::{
+    BatchSpec, BatchUrl, CrawlSpec, Format, MapSpec, Reach, SearchSpec, Selectors, TaskTypeSpec,
+    Verb,
+};
 use nr_shared::registry::{Ladder, Snapshot};
-use nr_shared::site::{NormalizedUrl, UrlCleaner, normalize};
+use nr_shared::site::{NormalizedUrl, UrlCleaner};
 use url::Url;
 
 use super::capabilities;
 use crate::helpers::validation::{self, Limits, ValidRequest};
-use crate::services::crawl::Patterns;
+use crate::services::addresses;
 use crate::services::planning::FileKind;
-use crate::services::scope::problem as scope_problem;
 use crate::services::search::apis::SearchApis;
 use crate::services::search::{self, engines};
 use crate::services::site_walk;
+use crate::services::site_walk::crawl::Patterns;
+use crate::services::site_walk::scope::problem as scope_problem;
 use nr_shared::http::ApiError;
 
 /// What a parent's request is checked by.
@@ -41,9 +45,9 @@ pub(crate) struct Parent {
 }
 
 impl Parent {
-    /// Fails unless the scrapers running now (`snapshot`) serve its pages' formats, all by one
-    /// kind, and its sitemap files' format, each by the kinds its children are planned by
-    /// ([`FileKind::rungs`]: `ladder`, or the file kind for a file).
+    /// Fails unless the scrapers running now (`snapshot`) serve its pages' formats and the verbs
+    /// of their actions, all by one kind, and its sitemap files' format, each by the kinds its
+    /// children are planned by ([`FileKind::rungs`]: `ladder`, or the file kind for a file).
     pub(crate) fn served(
         &self,
         snapshot: &Snapshot,
@@ -52,7 +56,8 @@ impl Parent {
     ) -> Result<(), ApiError> {
         if !self.pages.is_empty() {
             let rungs = files_kind.rungs(true, &self.pages, ladder);
-            capabilities::check(snapshot, rungs, &self.pages, &[])?;
+            let verbs = Verb::of(&self.request.actions);
+            capabilities::check(snapshot, rungs, &self.pages, &verbs)?;
         }
         if let Some(files) = &self.files {
             let files = std::slice::from_ref(files);
@@ -65,12 +70,7 @@ impl Parent {
 /// A crawl's request, checked.
 pub(crate) fn crawl(req: CrawlRequest, checking: &Checking<'_>) -> Result<Parent, ApiError> {
     req.check().map_err(refused)?;
-    let url = validation::address(
-        &req.url,
-        checking.limits,
-        checking.allow_private,
-        checking.cleaner,
-    )?;
+    let url = validation::address(&req.url, checking.allow_private, checking.cleaner)?;
     let (start, under) = reach(&url.url, req.under.as_deref(), checking)?;
     Patterns::compile(&req.include, &req.exclude)
         .map_err(|err| ApiError::bad_request("invalid_patterns", chain(&err).to_string()))?;
@@ -105,6 +105,8 @@ pub(crate) fn crawl(req: CrawlRequest, checking: &Checking<'_>) -> Result<Parent
             country,
             actions: Vec::new(),
             selectors: Selectors::new(),
+            timeout_ms: req.timeout_ms,
+            max_age_ms: None,
         },
     })
 }
@@ -112,12 +114,7 @@ pub(crate) fn crawl(req: CrawlRequest, checking: &Checking<'_>) -> Result<Parent
 /// A map's request, checked: it takes no formats, its `search` trimmed.
 pub(crate) fn map(req: MapRequest, checking: &Checking<'_>) -> Result<Parent, ApiError> {
     req.check().map_err(refused)?;
-    let url = validation::address(
-        &req.url,
-        checking.limits,
-        checking.allow_private,
-        checking.cleaner,
-    )?;
+    let url = validation::address(&req.url, checking.allow_private, checking.cleaner)?;
     let (start, under) = reach(&url.url, req.under.as_deref(), checking)?;
     let country = validation::country(req.country)?;
     let kind = TaskTypeSpec::Map(MapSpec {
@@ -146,6 +143,8 @@ pub(crate) fn map(req: MapRequest, checking: &Checking<'_>) -> Result<Parent, Ap
             country,
             actions: Vec::new(),
             selectors: Selectors::new(),
+            timeout_ms: req.timeout_ms,
+            max_age_ms: None,
         },
     })
 }
@@ -158,12 +157,7 @@ pub(crate) fn search(req: SearchRequest, checking: &Checking<'_>) -> Result<Pare
     let (url, pages) = match engines::named(&engine) {
         Some(native) => {
             let first = native.first_url(&query);
-            let url = validation::address(
-                &first,
-                checking.limits,
-                checking.allow_private,
-                checking.cleaner,
-            )?;
+            let url = validation::address(&first, checking.allow_private, checking.cleaner)?;
             (url, vec![checking.selected.clone()])
         }
         None if checking.apis.get(&engine).is_some() => (no_address(), Vec::new()),
@@ -194,6 +188,56 @@ pub(crate) fn search(req: SearchRequest, checking: &Checking<'_>) -> Result<Pare
             country,
             actions: Vec::new(),
             selectors: Selectors::new(),
+            timeout_ms: None,
+            max_age_ms: None,
+        },
+    })
+}
+
+/// A batch scrape's request, checked: every address cleaned once, kept beside the one sent, each
+/// bad one named in one refusal (`invalid_urls`: its place in `urls`, the address, why), then what
+/// each page is asked for, as a scrape's request is checked. Its task is made of its first address.
+pub(crate) fn batch(req: BatchScrapeRequest, checking: &Checking<'_>) -> Result<Parent, ApiError> {
+    req.check().map_err(refused)?;
+    let mut first = None;
+    let mut urls = Vec::with_capacity(req.urls.len());
+    let mut bad = Vec::new();
+    for (index, raw) in req.urls.into_iter().enumerate() {
+        match validation::address(&raw, checking.allow_private, checking.cleaner) {
+            Ok(url) => {
+                urls.push(BatchUrl {
+                    url: url.url.clone(),
+                    origin: url.origin.clone(),
+                    sent: raw,
+                });
+                if index == 0 {
+                    first = Some(url);
+                }
+            }
+            Err(err) => bad.push(format!("urls[{index}] ({raw}): {}", err.message)),
+        }
+    }
+    let url = match first {
+        Some(url) if bad.is_empty() => url,
+        _ => return Err(ApiError::bad_request("invalid_urls", bad.join("; "))),
+    };
+    let formats = validation::page(req.formats, &req.actions, &req.selectors, checking.limits)?;
+    let country = validation::country(req.country)?;
+    let original_url = urls[0].sent.clone();
+    Ok(Parent {
+        files: None,
+        pages: formats.clone(),
+        request: ValidRequest {
+            type_spec: TaskTypeSpec::Batch(BatchSpec { urls }),
+            url,
+            original_url,
+            formats,
+            sync: req.sync,
+            country,
+            actions: req.actions,
+            selectors: req.selectors,
+            timeout_ms: req.timeout_ms,
+            max_age_ms: None,
         },
     })
 }
@@ -221,7 +265,7 @@ fn reach(
     let Some(under) = under else {
         return Ok((start, None));
     };
-    let under = normalize(under, checking.allow_private, checking.cleaner)
+    let under = addresses::write(under, checking.allow_private, checking.cleaner)
         .map_err(|err| ApiError::bad_request("invalid_under", format!("under: {}", chain(&err))))?;
     let under = Url::parse(&under.url).map_err(unparsed)?;
     match scope_problem(&start, &under) {

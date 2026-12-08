@@ -6,11 +6,9 @@ pub(crate) mod view;
 
 use nr_shared::http::ApiError;
 use nr_shared::model::TaskId;
-use nr_shared::records::Db;
 use nr_shared::records::state::{self, State};
+use nr_shared::records::{self, Db};
 use nr_shared::tasks::Tasks;
-
-use crate::records;
 
 pub(crate) use detail::TaskRecord;
 

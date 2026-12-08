@@ -14,4 +14,5 @@ fn a_kind_is_its_name_on_the_wire_and_only_a_valid_one_is_read() {
         serde_json::to_string(&EngineClass::Heavy).unwrap(),
         "\"heavy\""
     );
+    assert_eq!(serde_json::to_string(&EngineClass::Http).unwrap(), "\"http\"");
 }

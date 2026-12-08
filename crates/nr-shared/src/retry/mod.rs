@@ -1,4 +1,5 @@
-//! Trying again after a dependency failed, one way.
+//! Trying again after a dependency failed, one way ([`until`]), and a pass run again and again,
+//! each when the one before says the next is due, backing off while it fails ([`repeat`]).
 
 use std::error::Error;
 use std::future::Future;
@@ -6,7 +7,8 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::bus::BusError;
+use crate::error::chain;
+use crate::stores::BusError;
 use crate::time::Clock;
 
 /// The waits between tries of something whose dependency failed.
@@ -109,9 +111,45 @@ where
     }
 }
 
+/// Run `pass` until `shutdown`, each run when the run before says the next is due (unix ms, read by
+/// `clock`).
+pub async fn repeat<F, Fut, E>(
+    clock: Clock,
+    mut again: Backoff,
+    shutdown: CancellationToken,
+    what: &str,
+    mut pass: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<u64, E>>,
+    E: AsRef<dyn std::error::Error + Send + Sync + 'static>,
+{
+    loop {
+        let next = match pass().await {
+            Ok(next) => {
+                again.reset();
+                next
+            }
+            Err(err) => {
+                let err = err.as_ref();
+                if unreached(err) {
+                    tracing::warn!(error = %chain(err), "{what} did not reach a store; trying again");
+                } else {
+                    tracing::error!(error = %chain(err), "{what} failed; trying again");
+                }
+                clock.now_ms() + again.next_wait().as_millis() as u64
+            }
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = clock.sleep_until_ms(next) => {}
+        }
+    }
+}
+
 /// A failure tried again, said: a store not reached as a warning, anything else as an error.
 fn said(err: &(dyn Error + 'static), attempt: u32, what: &str) {
-    let error = crate::error::chain(err);
+    let error = chain(err);
     if unreached(err) {
         tracing::warn!(%error, attempt, "{what} failed: not reached; trying again");
     } else {

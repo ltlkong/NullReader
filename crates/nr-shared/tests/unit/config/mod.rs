@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 use super::infra;
 use super::*;
-use crate::telemetry::LogFormat;
+use crate::lifecycle::LogFormat;
 
 const EXAMPLE: &str = include_str!("../../../../../config.example.yaml");
 
@@ -149,7 +149,10 @@ fn required_values_are_named() {
 
 #[test]
 fn missing_or_malformed_file_names_it() {
-    let path = std::env::temp_dir().join(format!("nr-missing-{}.yaml", uuid::Uuid::now_v7()));
+    let path = std::env::temp_dir().join(format!(
+        "nr-missing-{}.yaml",
+        crate::time::Clock::Wall.new_id()
+    ));
     let err = ConfigFile::read(&path).unwrap_err().to_string();
     assert!(
         err.starts_with(&format!("cannot read config file {}", path.display())),

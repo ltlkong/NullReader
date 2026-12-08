@@ -96,7 +96,6 @@ fn unknown_fields_are_refused() {
     for body in [
         serde_json::json!({"url": "https://example.com", "engine": "light"}),
         serde_json::json!({"url": "https://example.com", "timeout": 5000}),
-        serde_json::json!({"url": "https://example.com", "timeout_ms": 5000}),
         serde_json::json!({"url": "https://example.com", "actions": [{"type": "scroll", "by": 3}]}),
     ] {
         assert!(
@@ -186,7 +185,8 @@ fn country_code() {
         validate(r.clone(), &Limits::default(), false)
             .unwrap()
             .country
-            .as_deref(),
+            .as_ref()
+            .map(Country::as_str),
         Some("DE")
     );
     r.country = Some("germany".into());
@@ -223,6 +223,74 @@ fn selectors_are_checked_and_carried() {
     assert_eq!(err.code, "invalid_selectors");
     assert!(
         err.message.contains("selector \"title\""),
+        "{}",
+        err.message
+    );
+}
+
+/// A parse's form of a text file asking `formats`, its time `timeout_ms`.
+fn upload_form(formats: Vec<Format>, timeout_ms: Option<u64>) -> ParseForm {
+    ParseForm {
+        file: UploadedFile {
+            bytes: bytes::Bytes::from_static(b"hi"),
+            content_type: Some("text/plain".into()),
+            name: None,
+        },
+        formats,
+        sync: true,
+        timeout_ms,
+    }
+}
+
+#[test]
+fn a_parse_form_is_checked_as_a_scrape_is() {
+    let (a, b) = (Format::from_static("text-b"), Format::from_static("text-a"));
+    let limits = Limits {
+        default_formats: vec![b.clone()],
+        ..Limits::default()
+    };
+    let valid = upload(
+        upload_form(vec![a.clone(), a.clone()], Some(60_000)),
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(
+        (valid.formats, valid.sync, valid.timeout_ms),
+        (vec![a], true, Some(60_000))
+    );
+    // None named: the deployment's default.
+    let valid = upload(upload_form(Vec::new(), None), &limits).unwrap();
+    assert_eq!(valid.formats, vec![b]);
+    for out in [0, 3_600_001] {
+        let err = upload(upload_form(Vec::new(), Some(out)), &limits).unwrap_err();
+        assert_eq!(err.code, "invalid_timeout", "{out}");
+    }
+    let err = upload(upload_form(Vec::new(), None), &Limits::default()).unwrap_err();
+    assert_eq!(err.code, "invalid_formats");
+}
+
+/// The oldest stored page a scrape names is from 0 to how long a finished task's files are kept.
+#[test]
+fn the_oldest_stored_page_is_bounded_by_how_long_results_are_kept() {
+    let limits = Limits {
+        max_age_most_ms: 86_400_000,
+        ..Limits::default()
+    };
+    let with = |max_age_ms: Option<u64>| ScrapeRequest {
+        max_age_ms,
+        ..req("https://example.com/a")
+    };
+    for ok in [None, Some(0), Some(86_400_000)] {
+        assert_eq!(
+            validate(with(ok), &limits, false).unwrap().max_age_ms,
+            ok,
+            "{ok:?}"
+        );
+    }
+    let err = validate(with(Some(86_400_001)), &limits, false).unwrap_err();
+    assert_eq!(err.code, "invalid_max_age");
+    assert!(
+        err.message.contains("from 0 to 86400000"),
         "{}",
         err.message
     );

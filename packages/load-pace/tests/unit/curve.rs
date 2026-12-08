@@ -119,7 +119,7 @@ fn memory_short_takes_the_whole_step_down_at_once() {
 }
 
 #[test]
-fn the_container_s_cpu_used_up_counts_as_work_late() {
+fn the_cpu_used_up_counts_as_work_late() {
     let busy = Sample {
         cpu: Some(0.95),
         ..Sample::default()

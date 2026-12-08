@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use html_markdown::{Element, ElementId};
+use doc_markdown::{Element, ElementId};
 
 use super::PageParts;
 use crate::page::seed::PagingSeed;
@@ -10,7 +10,7 @@ use page_reading::collapsed;
 
 /// The page a link leads to beside the page it is on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Paging {
+pub(crate) enum Paging {
     /// The page after this one.
     Next,
     /// The page before this one.
@@ -19,7 +19,7 @@ pub enum Paging {
 
 impl Paging {
     /// The page `rel` tokens name: `next`, else `prev` or `previous`; none for any other.
-    pub fn of_rel<'a>(rel: impl IntoIterator<Item = &'a str>) -> Option<Paging> {
+    pub(crate) fn of_rel<'a>(rel: impl IntoIterator<Item = &'a str>) -> Option<Paging> {
         let mut previous = false;
         for token in rel {
             match token {
@@ -46,7 +46,7 @@ impl Paging {
 /// A link of a page as the paging reads it: the element, its label and its `rel` tokens, lower
 /// case.
 #[derive(Clone, Copy, Debug)]
-pub struct PageLink<'a> {
+pub(crate) struct PageLink<'a> {
     /// The link's element.
     pub element: Element<'a>,
     /// What the page shows of the link, else the name it is read out by.
@@ -199,7 +199,7 @@ fn by_pager_numbers(links: &[PageLink<'_>], paging: &mut [Option<Paging>]) {
 
 /// The elements around an element, its parent first.
 fn ancestors(element: Element<'_>) -> impl Iterator<Item = Element<'_>> {
-    std::iter::successors(element.parent(), html_markdown::Element::parent)
+    std::iter::successors(element.parent(), doc_markdown::Element::parent)
 }
 
 /// The page number a label is.

@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use super::{
     CapabilitiesView, ErrorBody, Page, PageQuery, ScrapeRequest, TaskDetail, TaskView, paths,
 };
-use crate::model::{ProxySeed, TaskId};
+use crate::model::{ProxySeed, TaskId, is_valid_seed_id};
 use crate::proxy_pool::{ProxyState, ProxyStatus};
 
 /// Time allowed for a quick call (a task's status, the capabilities, the proxy seeds).
@@ -57,6 +57,15 @@ pub enum ClientError {
         #[source]
         source: serde_json::Error,
     },
+    /// A storage key or a seed id that would make the call another route's
+    /// ([`paths::is_blob_key`], [`is_valid_seed_id`]): nothing was sent.
+    #[error("invalid {what} {value:?}")]
+    Argument {
+        /// What it was given as (`storage key`, `proxy id`).
+        what: &'static str,
+        /// The value as given.
+        value: String,
+    },
 }
 
 /// The gateway's client: one per process, its connections reused across polls and blob downloads.
@@ -79,7 +88,7 @@ impl GatewayClient {
             .build()?;
         Ok(Self {
             http,
-            base: base.trim_end_matches('/').to_string(),
+            base: paths::base(base).to_string(),
         })
     }
 
@@ -137,8 +146,11 @@ impl GatewayClient {
     /// success.
     ///
     /// # Errors
-    /// As every call.
+    /// [`ClientError::Argument`] for a key of another shape; the other variants as for every call.
     pub async fn blob(&self, key: &str) -> Result<reqwest::Response, ClientError> {
+        if !paths::is_blob_key(key) {
+            return Err(argument("storage key", key));
+        }
         let resp = self
             .send(self.request(reqwest::Method::GET, &paths::blob(key)))
             .await?;
@@ -181,8 +193,9 @@ impl GatewayClient {
     /// `GET /v1/proxies/{id}`.
     ///
     /// # Errors
-    /// As every call.
+    /// [`ClientError::Argument`] for an id the API refuses; the other variants as for every call.
     pub async fn proxy(&self, id: &str) -> Result<Reply<ProxyStatus>, ClientError> {
+        seed_id(id)?;
         let resp = self
             .send(self.control(reqwest::Method::GET, &paths::proxy(id)))
             .await?;
@@ -206,8 +219,9 @@ impl GatewayClient {
     /// `DELETE /v1/proxies/{id}`: 204, or 404 as an error.
     ///
     /// # Errors
-    /// As every call.
+    /// [`ClientError::Argument`] for an id the API refuses; the other variants as for every call.
     pub async fn remove_proxy(&self, id: &str) -> Result<(), ClientError> {
+        seed_id(id)?;
         let resp = self
             .send(self.control(reqwest::Method::DELETE, &paths::proxy(id)))
             .await?;
@@ -287,6 +301,22 @@ impl GatewayClient {
             base: self.base.clone(),
             source,
         }
+    }
+}
+
+/// `id` when it is a seed id the API takes.
+fn seed_id(id: &str) -> Result<(), ClientError> {
+    if is_valid_seed_id(id) {
+        Ok(())
+    } else {
+        Err(argument("proxy id", id))
+    }
+}
+
+fn argument(what: &'static str, value: &str) -> ClientError {
+    ClientError::Argument {
+        what,
+        value: value.to_string(),
     }
 }
 

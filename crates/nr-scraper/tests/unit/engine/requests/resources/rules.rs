@@ -1,7 +1,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use http::{HeaderName, HeaderValue};
-use nr_shared::resources::{HEAD_KEPT_AT_MOST_MS, head_kept_ms};
+use nr_shared::resources::{HEAD_KEPT_AT_MOST_MS, Kept, head_kept_ms};
 
 use super::*;
 
@@ -232,10 +232,12 @@ fn a_head_is_kept_for_its_freshness_a_week_at_most() {
 
 fn head(policy: &Policy, brought_by: &[&str]) -> Head {
     Head {
-        policy: policy.to_json().unwrap(),
-        every_visitor_alike: true,
-        digest: "d".into(),
-        body: "r/20270115/d".into(),
+        kept: Kept {
+            policy: policy.to_json().unwrap(),
+            every_visitor_alike: true,
+            digest: "d".into(),
+            body: "r/20270115/d".into(),
+        },
         brought_by: brought_by
             .iter()
             .map(std::string::ToString::to_string)

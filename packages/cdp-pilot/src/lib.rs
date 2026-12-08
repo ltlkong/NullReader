@@ -26,7 +26,9 @@ pub use browser::{
     Browser, Build, Capabilities, Connection, Connector, Launch, LaunchSettings, Link, Process,
     Settings, Version,
 };
-pub use context::{Context, ContextOptions, Cookie, Permission, SameSite, SetCookie};
+pub use context::{
+    Context, ContextId, ContextOptions, Cookie, Permission, SameSite, SetCookie, Window,
+};
 pub use error::{Error, Result};
 pub use page::{
     BrandVersion, Clip, Commit, CookieReader, CrossSiteFrames, Crossing, Crossings,

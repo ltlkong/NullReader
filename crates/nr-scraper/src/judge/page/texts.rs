@@ -107,6 +107,12 @@ pub(super) fn all_texts(tree: &dyn Tree, roots: &[NodeId], excluded: &[NodeId]) 
     collect(tree, roots, |n| holds(excluded, n), |_| true)
 }
 
+/// Every text under `roots` read as the page's: none under raw text or a kept template, shown or
+/// hidden.
+pub(super) fn read_texts(tree: &dyn Tree, roots: &[NodeId]) -> Vec<NodeId> {
+    collect(tree, roots, |n| is_unread(tree, n), |_| true)
+}
+
 /// A text's characters as a page's script counts them (UTF-16 units), the space around it left out.
 pub(super) fn characters(text: &str) -> usize {
     let text = text.trim();

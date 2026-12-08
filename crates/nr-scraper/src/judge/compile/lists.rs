@@ -118,6 +118,10 @@ pub(crate) struct Lists {
     pub check_named_outright: Regex,
     pub proxy_error_headers: Regex,
     pub language_names: LanguageNames,
+    /// The selector lists only rules read (`seen` or `empty` of a list, `list(id)`), by id, as
+    /// written: where a part of a page that a rule's sign and its decision both find is written
+    /// once.
+    pub rules_lists: Vec<(String, String)>,
 }
 
 impl Lists {
@@ -135,17 +139,23 @@ impl Lists {
         })
     }
 
-    /// The selector lists, by their ids.
-    pub(crate) fn selector_lists(&self) -> impl Iterator<Item = (&'static str, &str)> {
+    /// The selector lists, the judge's own and the rules', by their ids.
+    pub(crate) fn selector_lists(&self) -> impl Iterator<Item = (&str, &str)> {
         SELECTOR_LISTS
             .into_iter()
             .filter_map(|id| self.selectors(id).map(|css| (id, css)))
+            .chain(
+                self.rules_lists
+                    .iter()
+                    .map(|(id, css)| (id.as_str(), css.as_str())),
+            )
     }
 
     pub(crate) fn compile(lists: &[List]) -> Result<Self, String> {
         let mut written = HashMap::new();
         let mut texts = HashMap::new();
         let mut language_names = None;
+        let mut rules_lists = Vec::new();
         for list in lists {
             let id = list.id.as_str();
             let problem = |p: String| format!("list `{id}`: {p}");
@@ -166,10 +176,16 @@ impl Lists {
                 }
                 language_names = Some(LanguageNames::compile(names).map_err(problem)?);
             } else if let Some(items) = &list.selectors {
-                if !SELECTOR_LISTS.contains(&id) {
-                    return Err(problem(read_as(id)));
-                }
                 let joined = items.join(", ");
+                if !SELECTOR_LISTS.contains(&id) {
+                    if TEXT_LISTS.contains(&id) || NAME_LISTS.contains(&id) {
+                        return Err(problem(read_as(id)));
+                    }
+                    // A list of the rules' own, which they read by its id (`seen` or `empty` of
+                    // a list, `list(id)`).
+                    rules_lists.push((id.to_string(), joined));
+                    continue;
+                }
                 if STREAMED.contains(&id)
                     && !matches!(ElementSelectors::default().add(&joined), Ok(Some(_)))
                 {
@@ -225,11 +241,13 @@ impl Lists {
             proxy_error_headers: text(PROXY_ERROR_HEADERS)?,
             language_names: language_names
                 .ok_or_else(|| format!("list `{LANGUAGE_NAMES}` is in no lists.yaml"))?,
+            rules_lists,
         })
     }
 }
 
-/// What is wrong with a list no part of the judge reads as it is written.
+/// What is wrong with a list no part of the judge reads as it is written (a list of selectors the
+/// judge does not read itself is the rules').
 fn read_as(id: &str) -> String {
     if SELECTOR_LISTS.contains(&id) {
         "is read as selectors".into()

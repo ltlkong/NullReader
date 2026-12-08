@@ -49,6 +49,10 @@ pub struct FormatSpec {
     pub content_type: Cow<'static, str>,
     /// Whether its files are text (as opposed to binary, like an image).
     pub text: bool,
+    /// Whether making it reads how the page looks: a step that delivers the page hands its
+    /// producer the style sheets the page links to (`Step::sheets`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looks: bool,
 }
 
 const fn valid_extension(ext: &str) -> bool {
@@ -101,7 +105,15 @@ impl FormatSpec {
             extension: Cow::Borrowed(extension),
             content_type: Cow::Borrowed(content_type),
             text,
+            looks: false,
         }
+    }
+
+    /// The same, made by reading how the page looks.
+    #[must_use]
+    pub const fn reading_looks(mut self) -> Self {
+        self.looks = true;
+        self
     }
 }
 
@@ -112,6 +124,8 @@ struct SpecWire {
     extension: String,
     content_type: String,
     text: bool,
+    #[serde(default)]
+    looks: bool,
 }
 
 impl TryFrom<SpecWire> for FormatSpec {
@@ -135,6 +149,7 @@ impl TryFrom<SpecWire> for FormatSpec {
             extension: Cow::Owned(w.extension),
             content_type: Cow::Owned(w.content_type),
             text: w.text,
+            looks: w.looks,
         })
     }
 }

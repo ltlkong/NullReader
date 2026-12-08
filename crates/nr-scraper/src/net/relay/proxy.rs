@@ -4,20 +4,21 @@
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use http_mitm_proxy::MitmProxy;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use nr_shared::error::chain;
+use nr_shared::site::request_address;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -28,11 +29,14 @@ use super::headers::{page_cookies, request_headers, response_headers};
 use super::{Document, is_document, kind_of};
 use crate::engine::live::{DocumentResponse, PageEvent, PageEvents};
 use crate::engine::requests::PagePolicy;
-use crate::engine::requests::{Asked, Decision, ReadCookies, Refused, RequestPolicy, Served};
+use crate::engine::requests::{
+    Asked, Decision, Held, ReadCookies, Refused, RequestPolicy, Served, reply_body,
+};
 use crate::interfaces::helpers::AbortOnDrop;
 use crate::interfaces::tool::{ClientHeaders, HttpRequest, HttpSession, Requester};
-use crate::interfaces::{NetError, ScrapeError};
-use crate::judge::{Ended, RequestKind};
+use crate::interfaces::{NetError, ScrapeError, Traffic};
+use crate::judge::{Ended, Listing, RequestKind};
+use crate::net::accept::BrowserAddress;
 
 /// A render's relay, listening while this lives. Dropping it closes the listener and its
 /// connections; anything still asked of it is answered `502` without reaching the session.
@@ -50,12 +54,24 @@ impl OpenRelay {
         format!("http://{}", self.addr)
     }
 
-    /// Fail every request sent for the page and still on its way, as the site or the exit would
-    /// (`502`).
-    pub(crate) fn cut(&self) {
+    /// Before the page is read: fail every request of the page's on its way, as the site or the
+    /// exit would (`502`), one sent or one the relay is still deciding; and hold every request the
+    /// page asks from now until the read is answered (the [`Reading`] returned is dropped then),
+    /// so the page is read as it stands. A request so held is neither sent nor answered: it goes
+    /// as one asked then once the page goes on ([`Self::go_on`]), else never.
+    pub(crate) fn cut(&self) -> Reading<'_> {
         let mut cut = self.render.cut.lock().expect("cut lock");
-        cut.cancel();
-        *cut = CancellationToken::new();
+        cut.reading = true;
+        cut.token.cancel();
+        cut.token = CancellationToken::new();
+        Reading {
+            render: &self.render,
+        }
+    }
+
+    /// The page goes on after its reads: what it asked while it was read is let go.
+    pub(crate) fn go_on(&self) {
+        self.render.went_on.send_modify(|n| *n += 1);
     }
 
     /// Each request sent for the page as it goes and as it ends (taken once).
@@ -109,6 +125,35 @@ impl Drop for OpenRelay {
     }
 }
 
+/// A read of the page under way, from its cut ([`OpenRelay::cut`]) until this is dropped: what the
+/// page asks meanwhile is held.
+#[must_use = "what the page asks is held only while its read lasts"]
+pub(crate) struct Reading<'a> {
+    render: &'a Render,
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.render.cut.lock().expect("cut lock").reading = false;
+    }
+}
+
+/// What the page's requests go with as they are asked ([`OpenRelay::cut`]).
+struct Cut {
+    /// Cancelled when what is on its way is cut, then replaced for the requests asked after.
+    token: CancellationToken,
+    /// The page is read now: what it asks is held.
+    reading: bool,
+}
+
+/// What a request the page asks now does.
+enum Goes {
+    /// It goes on, failed by this cut once it comes.
+    On(CancellationToken),
+    /// The page is read now: it is held until the page goes on.
+    Held(Held),
+}
+
 /// A request the engine was told was sent. It is told ended once, or failed when dropped untold, so
 /// a page never waits for a request the relay answers no more.
 struct Told {
@@ -118,6 +163,18 @@ struct Told {
 }
 
 impl Told {
+    /// Tell the engine the request's reply, answered `status` with `headers`, began to bring its
+    /// body: its first bytes came from the site.
+    fn began(&self, status: u16, headers: &http::HeaderMap) {
+        if let Some(id) = &self.id {
+            let _ = self.events.send(PageEvent::ReplyBegan {
+                id: id.clone(),
+                status: Some(status),
+                headers: headers.clone(),
+            });
+        }
+    }
+
     /// Tell the engine the request ended so.
     fn ended(mut self, ended: Ended) {
         if let Some(id) = self.id.take() {
@@ -158,11 +215,9 @@ struct Navigation {
 impl Landing {
     /// The main frame asked for the document at `asked`, sent as request `id`.
     fn sent(&mut self, id: &str, asked: &Url) {
-        let mut asked = asked.clone();
-        asked.set_fragment(None);
         self.on_its_way = Some(Navigation {
             id: id.to_string(),
-            asked,
+            asked: request_address(asked.clone()),
             answer: None,
         });
     }
@@ -191,10 +246,9 @@ impl Landing {
     /// answered by the site, not by the relay itself (refused, held, cut, or failed on its way:
     /// [`Ended::failed`]).
     fn answered(&self, url: &str) -> bool {
-        let Ok(mut url) = Url::parse(url) else {
+        let Ok(url) = Url::parse(url).map(request_address) else {
             return false;
         };
-        url.set_fragment(None);
         self.on_its_way
             .as_ref()
             .is_some_and(|n| n.answer.is_some() && n.asked == url)
@@ -202,10 +256,9 @@ impl Landing {
 
     /// The main frame committed a document at `url`.
     fn committed(&mut self, url: &str) {
-        let Ok(mut url) = Url::parse(url) else {
+        let Ok(url) = Url::parse(url).map(request_address) else {
             return;
         };
-        url.set_fragment(None);
         let committed = self
             .on_its_way
             .take_if(|n| n.answer.is_some() && n.asked == url);
@@ -218,6 +271,8 @@ impl Landing {
 /// What one render's requests are answered from.
 struct Render {
     session: Arc<dyn HttpSession>,
+    /// The step's traffic: what it has left bounds a request's upload.
+    traffic: Traffic,
     /// The context the session is: what the page brings, it brings.
     context: String,
     document_url: Url,
@@ -226,9 +281,11 @@ struct Render {
     /// The reply of the document the page's main frame shows.
     landing: Arc<Mutex<Landing>>,
     stop: CancellationToken,
-    /// Cancelled when what is on its way is cut ([`OpenRelay::cut`]), then replaced for the
-    /// requests sent after.
-    cut: Mutex<CancellationToken>,
+    /// What the page's requests are cut by, and whether it is read now.
+    cut: Mutex<Cut>,
+    /// The page's goings on after its reads ([`OpenRelay::go_on`]), by number: what it asked while
+    /// it was read is let go at the next.
+    went_on: watch::Sender<u64>,
     events: mpsc::UnboundedSender<PageEvent>,
     requests: AtomicU64,
     /// What is done with each of the page's requests.
@@ -244,7 +301,9 @@ struct Render {
 pub(super) async fn open(
     mitm: Arc<Mitm>,
     host: IpAddr,
+    renderer: BrowserAddress,
     session: Arc<dyn HttpSession>,
+    traffic: Traffic,
     context: String,
     exit: Option<&str>,
     document: Document,
@@ -257,6 +316,7 @@ pub(super) async fn open(
     let (events, received) = mpsc::unbounded_channel();
     let render = Arc::new(Render {
         session,
+        traffic,
         context,
         document_url: document.url.clone(),
         document: Mutex::new(Some(document)),
@@ -265,13 +325,17 @@ pub(super) async fn open(
             on_its_way: None,
         })),
         stop: stop.clone(),
-        cut: Mutex::new(CancellationToken::new()),
+        cut: Mutex::new(Cut {
+            token: CancellationToken::new(),
+            reading: false,
+        }),
+        went_on: watch::Sender::new(0),
         events,
         requests: AtomicU64::new(0),
         policy,
         exit: exit.map(str::to_string),
     });
-    let accept = tokio::spawn(accept(listener, mitm, render.clone()));
+    let accept = tokio::spawn(accept(listener, renderer, mitm, render.clone()));
     Ok(OpenRelay {
         addr,
         stop,
@@ -281,13 +345,19 @@ pub(super) async fn open(
     })
 }
 
-/// Serve every connection the renderer opens until the render ends (the task is aborted).
-async fn accept(listener: TcpListener, mitm: Arc<Mitm>, render: Arc<Render>) {
+/// Serve every connection the renderer (from `renderer` alone) opens until the render ends (the
+/// task is aborted).
+async fn accept(
+    listener: TcpListener,
+    renderer: BrowserAddress,
+    mitm: Arc<Mitm>,
+    render: Arc<Render>,
+) {
     let service = service_fn(move |req| {
         let render = render.clone();
         async move { Ok::<_, Infallible>(render.answer(req).await) }
     });
-    crate::net::accept::serve(listener, "relay", move |stream| {
+    crate::net::accept::serve(listener, "relay", Some(renderer), move |stream| {
         let service = MitmProxy::wrap_service(mitm.clone(), service.clone());
         async move {
             // A connection ends however the renderer ends it.
@@ -340,10 +410,33 @@ impl Render {
         let kind = self.policy.kind(named, &parts.headers);
         handled.kind(kind);
         let id = self.requests.fetch_add(1, Ordering::Relaxed).to_string();
-        let body = match body.collect().await {
+        // Asked while the page is read: held, nothing done with it, until the page goes on; let
+        // go, it is a request asked then.
+        let mut released = false;
+        let mut cut = loop {
+            match self.goes(&id) {
+                Goes::On(cut) => break cut,
+                Goes::Held(held) => {
+                    handled.did(Did::Held);
+                    if !self.let_go(held).await {
+                        return self.over(&mut handled).await;
+                    }
+                    released = true;
+                }
+            }
+        };
+        // An upload the step cannot afford to send is not read past what it has left.
+        let left = self.traffic.left().map_or(usize::MAX, |left| {
+            usize::try_from(left).unwrap_or(usize::MAX)
+        });
+        let body = match Limited::new(body, left).collect().await {
             Ok(body) => body.to_bytes(),
+            Err(err) if err.is::<LengthLimitError>() => {
+                handled.failed(502, "its body is more than the step's traffic left", None);
+                return status(StatusCode::BAD_GATEWAY);
+            }
             Err(err) => {
-                handled.failed(400, "its body not read", Some(chain(&err).to_string()));
+                handled.failed(400, "its body not read", Some(chain(&*err).to_string()));
                 return status(StatusCode::BAD_REQUEST);
             }
         };
@@ -358,13 +451,21 @@ impl Render {
             body: carried.as_deref(),
             context: &self.context,
         };
-        match self
+        // What the reply brings, read by the policy once it came.
+        let reply = Arc::new(OnceLock::new());
+        let did = match self
             .policy
-            .decide(asked, None, Some(self.cookies(&url, &parts.headers)))
+            .decide(
+                asked,
+                Some(reply_body(&reply)),
+                Some(self.cookies(&url, &parts.headers)),
+            )
             .await
         {
             // Nothing sent and nothing told, so it is no activity of the page's.
-            Decision::Refuse(refused @ (Refused::Unread | Refused::Media | Refused::Vendor)) => {
+            Decision::Refuse(
+                refused @ (Refused::Unread | Refused::Media | Refused::Vendor | Refused::OtherSite),
+            ) => {
                 handled.did(Did::Refused(refused));
                 handled.answered(403, 0, "refused by the relay");
                 return status(StatusCode::FORBIDDEN);
@@ -374,11 +475,19 @@ impl Render {
                 handled.answered(502, 0, "refused by the relay");
                 return status(StatusCode::BAD_GATEWAY);
             }
-            Decision::Hold => {
-                // Never answered while the render lasts.
+            Decision::Hold(held) => {
+                // Sent once an act lets it go; else never answered while the render lasts.
                 handled.did(Did::Held);
-                self.stop.cancelled().await;
-                handled.failed(502, "render over", None);
+                if !self.let_go(held).await {
+                    return self.over(&mut handled).await;
+                }
+                cut = self.cut.lock().expect("cut lock").token.clone();
+                Did::Released
+            }
+            // Cut while the relay decided it: failed as what is on its way, neither given nor
+            // sent.
+            Decision::Serve(_) | Decision::Send if cut.is_cancelled() => {
+                handled.failed(502, "cut", None);
                 return status(StatusCode::BAD_GATEWAY);
             }
             Decision::Serve(served) => {
@@ -387,12 +496,11 @@ impl Render {
                 handled.answered(200, served.body.len(), "answered");
                 return self.serve(id, kind, &url, &parts.headers, served);
             }
-            Decision::Send => {}
-        }
+            Decision::Send if released => Did::Released,
+            Decision::Send => Did::Sent,
+        };
         handled.id(&id);
-        handled.did(Did::Sent);
-        let method = parts.method.clone();
-        let cut = self.cut.lock().expect("cut lock").clone();
+        handled.did(did);
         // The main frame's own document: what the page stands on once it commits it.
         let navigation = (kind == RequestKind::Document && main_frame).then(|| id.clone());
         if let Some(id) = &navigation {
@@ -407,6 +515,7 @@ impl Render {
             client_headers: ClientHeaders::default(),
             body: carried.clone(),
             requester: Requester::Page,
+            kept_only: false,
         };
         // The page's answer, and how the request ended: with the site's reply, or failed.
         let (resp, ended) = tokio::select! {
@@ -418,21 +527,20 @@ impl Render {
                 handled.failed(502, "cut", None);
                 (status(StatusCode::BAD_GATEWAY), Ended::failed(false))
             }
-            sent = self.send(req) => match sent {
-                Ok((resp, ended, head_at)) => {
+            sent = self.send(req, kind, &told) => match sent {
+                Ok(Came { answer, ended, head_at }) => {
                     handled.head(head_at);
                     let bytes = ended.body.as_ref().map_or(0, Bytes::len);
                     let replied = ended.status.unwrap_or_default();
                     if let Some(body) = &ended.body {
-                        self.policy
-                            .served(method.as_str(), &url, kind, &parts.headers, carried.as_deref(), body);
+                        let _ = reply.set(body.clone());
                     }
-                    if self.keeps_out(kind, &ended) {
-                        handled.answered(replied, bytes, "kept out, a vendor's script");
-                        (status(StatusCode::FORBIDDEN), ended)
-                    } else {
+                    if let Some(resp) = answer {
                         handled.answered(replied, bytes, "answered");
                         (resp, ended)
+                    } else {
+                        handled.answered(replied, bytes, "kept out, a vendor's script");
+                        (status(StatusCode::FORBIDDEN), ended)
                     }
                 }
                 Err(err) => {
@@ -450,6 +558,42 @@ impl Render {
         resp
     }
 
+    /// What request `id`, asked now, does: it goes on, failed by the cut in force; or, while the
+    /// page is read, it is held until the page goes on, and the engine is told it held (and let
+    /// go), as a list's next part is.
+    fn goes(&self, id: &str) -> Goes {
+        let cut = self.cut.lock().expect("cut lock");
+        if !cut.reading {
+            return Goes::On(cut.token.clone());
+        }
+        let _ = self.events.send(PageEvent::RequestHeld { id: id.to_string() });
+        let lets_go = self.went_on.subscribe();
+        let after = *lets_go.borrow();
+        let (events, id) = (self.events.clone(), id.to_string());
+        Goes::Held(Held::new(
+            lets_go,
+            after,
+            Box::new(move |_| {
+                let _ = events.send(PageEvent::RequestReleased { id });
+            }),
+        ))
+    }
+
+    /// Whether `held` is let go while the render lasts.
+    async fn let_go(&self, held: Held) -> bool {
+        tokio::select! {
+            () = self.stop.cancelled() => false,
+            released = held.released() => released,
+        }
+    }
+
+    /// The answer of a request held until the render was over: none the page reads.
+    async fn over(&self, handled: &mut Handled<'_>) -> Response<Full<Bytes>> {
+        self.stop.cancelled().await;
+        handled.failed(502, "render over", None);
+        status(StatusCode::BAD_GATEWAY)
+    }
+
     /// Tell the engine the request `id` for `url` was sent: what is returned tells it ended.
     fn told_sent(
         &self,
@@ -464,21 +608,12 @@ impl Render {
             kind,
             headers: headers.clone(),
             document: Some(self.document_url.to_string()),
-            named: false,
+            listing: Listing::Clear,
         });
         Told {
             events: self.events.clone(),
             id: Some(id),
         }
-    }
-
-    /// Whether a script that came is kept from the page: its text is an anti-bot vendor's, whatever
-    /// address served it, so it is refused as a vendor's request is.
-    fn keeps_out(&self, kind: RequestKind, ended: &Ended) -> bool {
-        ended
-            .body
-            .as_deref()
-            .is_some_and(|body| self.policy.keeps_out(kind, body))
     }
 
     /// What reads the cookies a request to `url` goes with.
@@ -522,29 +657,72 @@ impl Render {
         self.document.lock().expect("document lock").take()
     }
 
-    /// The session's reply to `req`.
+    /// The session's reply to `req`, a request of `kind`, read as it comes: the engine is told its
+    /// first bytes came (`told`), as a browser tells them, though the page gets the reply only
+    /// whole.
+    ///
+    /// A script whose text is an anti-bot vendor's is kept from the page as soon as what came of it
+    /// says so ([`PagePolicy::keeps_out`]), and read no further: what came is searched each time it
+    /// has grown past twice what was searched before, and once whole (so a script's bytes are
+    /// searched fewer than three times over).
     async fn send(
         &self,
         req: HttpRequest,
-    ) -> Result<(Response<Full<Bytes>>, Ended, Instant), ScrapeError> {
+        kind: RequestKind,
+        told: &Told,
+    ) -> Result<Came, ScrapeError> {
         let resp = self.session.send(req).await?;
         let head_at = resp.headers_at;
+        let status_code = StatusCode::from_u16(resp.status)
+            .map_err(|e| ScrapeError::engine("response status", e))?;
         let mut body = BytesMut::new();
+        let mut searched = 0;
+        let mut kept_out = false;
         let mut stream = resp.body;
         while let Some(chunk) = stream.next().await {
-            body.extend_from_slice(&chunk?);
+            let chunk = chunk?;
+            if body.is_empty() && !chunk.is_empty() {
+                told.began(resp.status, &resp.headers);
+            }
+            body.extend_from_slice(&chunk);
+            if body.len() > 2 * searched {
+                searched = body.len();
+                kept_out = self.policy.keeps_out(kind, &body);
+                if kept_out {
+                    break;
+                }
+            }
+        }
+        if !kept_out && searched < body.len() {
+            kept_out = self.policy.keeps_out(kind, &body);
         }
         let body = body.freeze();
-        let mut out = Response::new(Full::new(body.clone()));
-        *out.status_mut() = StatusCode::from_u16(resp.status)
-            .map_err(|e| ScrapeError::engine("response status", e))?;
-        *out.headers_mut() = response_headers(&resp.headers);
+        let answer = (!kept_out).then(|| {
+            let mut out = Response::new(Full::new(body.clone()));
+            *out.status_mut() = status_code;
+            *out.headers_mut() = response_headers(&resp.headers);
+            out
+        });
         let ended = Ended {
             headers: resp.headers,
             from: Some(resp.final_url),
             body: Some(body),
             ..Ended::answered(resp.status)
         };
-        Ok((out, ended, head_at))
+        Ok(Came {
+            answer,
+            ended,
+            head_at,
+        })
     }
+}
+
+/// What the session's reply to a request comes to.
+struct Came {
+    /// The page's answer; `None`: the reply is an anti-bot vendor's script, kept from the page.
+    answer: Option<Response<Full<Bytes>>>,
+    /// How the request ended: with the site's reply, its body as far as it was read.
+    ended: Ended,
+    /// When the reply's head came.
+    head_at: Instant,
 }

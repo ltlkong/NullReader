@@ -11,12 +11,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::time::Instant;
 
-use nr_scraper::actions::{Page, PageError};
+use nr_scraper::actions::{Acts, Page, PageError};
 
 /// A page's window: 800 by 600, on a page as high as its view unless told.
 #[derive(Debug)]
@@ -31,7 +32,7 @@ pub struct Window {
     pub wheel_locked: bool,
     /// The page stops its script's scroll too.
     pub script_locked: bool,
-    /// Where the pointer was last moved.
+    /// Where the last pointer event put the pointer.
     pub pointer: Option<(f64, f64)>,
 }
 
@@ -67,6 +68,9 @@ pub struct FakePage {
     pub present: Mutex<HashSet<String>>,
     /// Selectors an element will match from a moment on.
     pub appears: HashMap<String, Instant>,
+    /// Selectors an element matches until it was clicked this many times (a pager's next link on
+    /// its last page).
+    pub clicks_left: Mutex<HashMap<String, usize>>,
     /// The page's window, as the walk sees and scrolls it.
     pub window: Mutex<Window>,
     /// A `<select>`'s options: (value, text, lang).
@@ -79,6 +83,11 @@ pub struct FakePage {
     pub set_cookies: bool,
     /// What its events tell of its document's posts, as they change.
     pub posts: Option<tokio::sync::watch::Receiver<nr_scraper::actions::Posts>>,
+    /// Each element's box, by its selector; one present and not here is 100 by 40 about
+    /// (400, 300).
+    pub boxes: HashMap<String, nr_scraper::actions::Area>,
+    /// Each input event (pointer, wheel, keys), as `verb arg`, at the (paused) time it was sent.
+    pub input: Mutex<Vec<(Instant, String)>>,
     /// Every reading of the page not answered as told, finding an element and reading its
     /// document's reply fail so.
     pub fails: Option<PageError>,
@@ -116,6 +125,48 @@ impl FakePage {
         self.calls.lock().unwrap().push(call);
     }
 
+    /// An input event, recorded as a call too.
+    fn input(&self, event: String) {
+        self.input
+            .lock()
+            .unwrap()
+            .push((Instant::now(), event.clone()));
+        self.call(event);
+    }
+
+    /// Each input event so far, at its time.
+    pub fn inputs(&self) -> Vec<(Instant, String)> {
+        self.input.lock().unwrap().clone()
+    }
+
+    /// A click's aim at `selector` (its box read, brought into view), recorded as `click
+    /// selector`: the element's box, and the view's size; none when no element matches.
+    fn aim(&self, selector: &str) -> serde_json::Value {
+        if !self.has(selector) {
+            return serde_json::Value::Null;
+        }
+        self.call(format!("click {selector}"));
+        let mut left = self.clicks_left.lock().unwrap();
+        if let Some(clicks) = left.get_mut(selector) {
+            *clicks = clicks.saturating_sub(1);
+            if *clicks == 0 {
+                left.remove(selector);
+                self.present.lock().unwrap().remove(selector);
+            }
+        }
+        let area = self
+            .boxes
+            .get(selector)
+            .copied()
+            .unwrap_or(nr_scraper::actions::Area {
+                x: 400.0,
+                y: 300.0,
+                width: 100.0,
+                height: 40.0,
+            });
+        serde_json::json!([area.x, area.y, area.width, area.height, 800.0, 600.0])
+    }
+
     fn has(&self, selector: &str) -> bool {
         self.present.lock().unwrap().contains(selector)
             || self
@@ -140,19 +191,13 @@ impl FakePage {
 
 #[async_trait]
 impl Page for FakePage {
-    async fn click(&self, selector: &str) -> Result<(), PageError> {
-        self.found(selector)?;
-        self.call(format!("click {selector}"));
-        Ok(())
-    }
-
     async fn type_text(&self, text: &str) -> Result<(), PageError> {
-        self.call(format!("type {text}"));
+        self.input(format!("type {text}"));
         Ok(())
     }
 
     async fn press(&self, key: &str) -> Result<(), PageError> {
-        self.call(format!("press {key}"));
+        self.input(format!("press {key}"));
         Ok(())
     }
 
@@ -160,29 +205,36 @@ impl Page for FakePage {
     async fn wheel(&self, x: f64, y: f64, dx: f64, dy: f64) -> Result<(), PageError> {
         let mut window = self.window.lock().unwrap();
         if window.pointer == Some((x, y)) {
-            self.call(format!("wheel by {dx},{dy}"));
+            self.input(format!("wheel by {dx},{dy}"));
         } else {
-            self.call(format!("wheel {x},{y} by {dx},{dy}"));
+            self.input(format!("wheel {x},{y} by {dx},{dy}"));
         }
+        window.pointer = Some((x, y));
         if !window.wheel_locked {
             window.scroll(dy);
         }
         Ok(())
     }
 
+    fn pointer(&self) -> Option<(f64, f64)> {
+        self.window.lock().unwrap().pointer
+    }
+
     async fn pointer_move(&self, x: f64, y: f64) -> Result<(), PageError> {
         self.window.lock().unwrap().pointer = Some((x, y));
-        self.call(format!("move {x},{y}"));
+        self.input(format!("move {x},{y}"));
         Ok(())
     }
 
     async fn pointer_down(&self, x: f64, y: f64) -> Result<(), PageError> {
-        self.call(format!("down {x},{y}"));
+        self.window.lock().unwrap().pointer = Some((x, y));
+        self.input(format!("down {x},{y}"));
         Ok(())
     }
 
     async fn pointer_up(&self, x: f64, y: f64) -> Result<(), PageError> {
-        self.call(format!("up {x},{y}"));
+        self.window.lock().unwrap().pointer = Some((x, y));
+        self.input(format!("up {x},{y}"));
         Ok(())
     }
 
@@ -267,12 +319,27 @@ impl Page for FakePage {
         if let Some(err) = &self.fails {
             return Err(err.clone());
         }
-        if let Some(at) = expression.find("].findIndex(") {
+        if expression.contains("scrollIntoViewIfNeeded") {
+            let at = expression.find("querySelector(").unwrap() + "querySelector(".len();
+            let mut literal = serde_json::Deserializer::from_str(&expression[at..]).into_iter();
+            let selector: String = literal.next().unwrap().unwrap();
+            return Ok(self.aim(&selector));
+        }
+        if expression == "[innerWidth, innerHeight]" {
+            return Ok(json!([800.0, 600.0]));
+        }
+        if let Some(at) = expression.find("].map((s) => { if (s === null) return 1;") {
+            // Whether each selector matches; one ending in `[` is no selector to the page.
             let list: Vec<Option<String>> = serde_json::from_str(&expression[..=at]).unwrap();
-            let index = list
+            let each: Vec<serde_json::Value> = list
                 .iter()
-                .position(|s| s.as_deref().is_none_or(|s| self.has(s)));
-            return Ok(json!(index.map_or(-1, |i| i as i64)));
+                .map(|s| match s.as_deref() {
+                    None => json!(1),
+                    Some(s) if s.ends_with('[') => json!(format!("'{s}' is not a valid selector")),
+                    Some(s) => json!(i64::from(self.has(s))),
+                })
+                .collect();
+            return Ok(json!(each));
         }
         if expression.contains("[...e.options]") {
             return Ok(json!(self.options));
@@ -339,6 +406,8 @@ pub struct FakeSight {
     pub brought_back: usize,
     /// How many times the page's rest was waited for.
     pub rests: usize,
+    /// When the check the page shows is past its bound; none: never.
+    pub check_over_at: Option<Instant>,
 }
 
 impl FakeSight {
@@ -376,6 +445,13 @@ impl nr_scraper::actions::Sight for FakeSight {
         Ok(())
     }
 
+    async fn check_over(&mut self) {
+        match self.check_over_at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
     async fn rest(&mut self, _: &dyn Page, until: Instant) -> Result<bool, PageError> {
         self.rests += 1;
         match self.rests_at {
@@ -388,5 +464,22 @@ impl nr_scraper::actions::Sight for FakeSight {
                 Ok(false)
             }
         }
+    }
+}
+
+/// The acts of a step's own actions, counted as each begins.
+#[derive(Debug, Default)]
+pub struct CountedActs(AtomicU64);
+
+impl CountedActs {
+    /// How many began so far.
+    pub fn began(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl Acts for CountedActs {
+    fn begin(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
     }
 }

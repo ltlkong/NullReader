@@ -4,14 +4,19 @@ mod choice;
 pub(crate) mod directory;
 mod heartbeat;
 mod held;
+#[cfg(test)]
+#[path = "../../tests/support/registry/memory.rs"]
+mod memory;
 mod store;
 
 use serde::{Deserialize, Serialize};
 
 pub use choice::{Ladder, Needs};
 pub use directory::{RegisteredParser, Snapshot, WarmPage};
-pub use heartbeat::{Changes, spawn_heartbeat};
+pub use heartbeat::{Always, Changes, Presence, spawn_heartbeat};
 pub use held::Directory;
+#[cfg(test)]
+pub use memory::MemoryRegistryStore;
 pub use store::{Loaded, RegistryStore, Said};
 
 use crate::model::{ScraperKind, ScraperStatus};

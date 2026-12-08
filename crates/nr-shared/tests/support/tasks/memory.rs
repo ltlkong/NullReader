@@ -9,21 +9,21 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use nr_shared::bus::{self, BusError, Changes};
 use nr_shared::cancel::CancelSignal;
 use nr_shared::learning::Counted;
 use nr_shared::model::{
-    ExitBinding, Failure, GroupKey, LiveState, Plan, ScrapeJob, StepId, StepRecord, TaskEnded,
-    TaskId, TaskResult, TaskSpec,
+    Failure, GroupKey, LiveState, Plan, ScrapeJob, StepId, StepRecord, TaskEnded, TaskId,
+    TaskResult, TaskSpec,
 };
 use nr_shared::pool::{self, Claimed, ItemState, PoolItem, PoolStore, Work};
-use nr_shared::proxy_pool::{ProxyStore, SITE_MAX_MS, StepMark};
+use nr_shared::proxy_pool::{ExitAddress, ProxyStore, SITE_MAX_MS, StepMark, TokenDrop};
 use nr_shared::sessions::{PooledSession, SessionStore};
+use nr_shared::stores::{self, BusError, Changes};
 use nr_shared::tasks::{
-    End, Ending, GiveUp, GiveUpParse, LiveTask, Once, ParseEnd, PickedParse, PickedStep,
+    Counters, End, Ending, GiveUp, LiveTask, Once, ParseEnd, ParseOffer, PickedParse, PickedStep,
     PickedTask, PlanWrite, STORE_WITHIN_MS, StepItem, StepStart, Stored, SyncDue, TaskDue,
-    TaskSnapshot, TaskStore, Traces, Turn, Win, WinDone, counter, fields, follow_key, lease_end,
-    picked_parse, picked_step, snapshot_of,
+    TaskSnapshot, TaskStore, Traces, Turn, Win, WinDone, counter, fields, lease_end, picked_parse,
+    picked_step, snapshot_of,
 };
 
 // The stand-ins beside this one: nr-shared's own tests and nr-testing both keep them at these
@@ -198,45 +198,54 @@ pub struct MemoryState {
     pub exits: Vec<(String, String, Option<String>)>,
     /// (seed, group key, origin, mark) per mark left on a seed.
     pub marks: Vec<(String, Option<GroupKey>, String, StepMark)>,
+    /// Each site token a step's end dropped (a user step's traces, a background step's report), in
+    /// order.
+    pub dropped_tokens: Vec<TokenDrop>,
     /// (planner instance, answer) per answer sent.
     pub answers: Vec<(String, TaskResult)>,
     /// Every task announced as ended (stored), in order.
     pub ended: Vec<TaskEnded>,
-    /// The steps running through each seed.
+    /// The steps running through each exit's address, as the store keys it.
     pub running: HashMap<String, HashMap<String, u64>>,
-    /// The keys of scrapes' requests (`follow_key`), each with the open task that leads it, from
-    /// the write that made it until the one that set it to end.
-    pub follows: HashMap<String, TaskId>,
 }
 
 impl MemoryState {
-    /// How many steps run through `seed` at `now_ms`.
-    pub fn running_on(&self, seed: &str, now_ms: u64) -> u64 {
-        self.running.get(seed).map_or(0, |steps| {
+    /// How many steps run through the exit's address keyed `address` at `now_ms`.
+    pub fn running_on(&self, address: &str, now_ms: u64) -> u64 {
+        self.running.get(address).map_or(0, |steps| {
             steps.values().filter(|end| **end > now_ms).count() as u64
         })
     }
 }
 
-/// Count step `item` as running through `seed` until `lease_end_ms`.
+/// Count step `item` as running through `address` until `lease_end_ms`.
 fn running_add(
     running: &mut HashMap<String, HashMap<String, u64>>,
-    seed: Option<&str>,
+    address: Option<&ExitAddress>,
     item: &str,
     lease_end_ms: u64,
 ) {
-    if let Some(seed) = seed.filter(|s| !s.is_empty()) {
+    if let Some(address) = address {
         running
-            .entry(seed.to_string())
+            .entry(address.to_string())
             .or_default()
             .insert(item.to_string(), lease_end_ms);
     }
 }
 
-/// Step `item` ended: it runs through no seed (an item names one step).
+/// Step `item` ended: it runs through no address (an item names one step).
 fn running_remove(running: &mut HashMap<String, HashMap<String, u64>>, item: &str) {
     for steps in running.values_mut() {
         steps.remove(item);
+    }
+}
+
+/// The session stored under `storage_key` leaves the pool, with its proven mark, as the session
+/// pool's discard drops it (once).
+fn discard(discarded: &mut Vec<String>, proven: &mut Vec<String>, storage_key: &str) {
+    if !discarded.iter().any(|k| k == storage_key) {
+        discarded.push(storage_key.to_string());
+        proven.retain(|k| k != storage_key);
     }
 }
 
@@ -248,7 +257,7 @@ fn set_due(timetable: &mut Vec<(TaskDue, u64)>, due: TaskDue, at_ms: u64) {
 
 /// Changes that hear nothing, ending at `shutdown`.
 fn silent<T: Send + 'static>(shutdown: CancellationToken) -> Changes<T> {
-    let (hear, changes) = bus::changes();
+    let (hear, changes) = stores::changes();
     tokio::spawn(async move {
         shutdown.cancelled().await;
         drop(hear);
@@ -278,7 +287,8 @@ pub struct Beside {
 }
 
 impl Beside {
-    /// The steps running through each seed, as `tasks` left them, where the proxy store reads them.
+    /// The steps running through each address, as `tasks` left them, where the proxy store reads
+    /// them.
     fn running(&self, tasks: &MemoryTaskStore) {
         self.proxies
             .set_running(tasks.inspect(|s| s.running.clone()));
@@ -292,6 +302,7 @@ impl Beside {
             self.learning.count(counted, now);
         }
         if let Some((id, group, site, mark)) = &t.mark {
+            let group = group.clone().unwrap_or_else(|| GroupKey::of(id, None));
             match *mark {
                 StepMark::Slow { retry_after_ms } => {
                     self.proxies.slow(id, site, retry_after_ms, now).await?;
@@ -302,24 +313,27 @@ impl Beside {
                 StepMark::Passed { started_at_ms } => {
                     self.proxies.passed(id, site, started_at_ms).await?;
                 }
-                StepMark::Down => self.proxies.down(id, now).await?,
-                StepMark::LeaveOutGroup => {
-                    let group = group.clone().unwrap_or_else(|| GroupKey::of(id, None));
-                    self.proxies.leave_out(&group, site, now).await?;
+                StepMark::HeldUp => {
+                    self.proxies.held_up(id, now).await?;
                 }
+                StepMark::Down => self.proxies.down(id, now).await?,
+                StepMark::LeaveOutGroup => self.proxies.leave_out(&group, site, now).await?,
+                StepMark::Replied => {}
+            }
+            if mark.replied() {
+                self.proxies.forget_left_out(&group, site).await?;
             }
         }
+        if let Some(drop) = &t.drop_token {
+            self.proxies.drop_token(drop).await?;
+        }
         if let Some(exit) = &t.exit {
-            let binding = ExitBinding {
-                proxy: exit.proxy.clone(),
-                bound_at_ms: exit.started_at_ms,
-            };
-            let ttl = binding.ttl_ms(now, SITE_MAX_MS);
+            let ttl = exit.proxy.ttl_ms(now, SITE_MAX_MS);
             self.proxies
-                .bind_origin(&exit.scraper, &exit.site.origin, &binding, ttl)
+                .bind_origin(&exit.scraper, &exit.site.origin, &exit.proxy, ttl)
                 .await?;
             if let Some(captured) = &exit.captured_session {
-                let pooled = PooledSession::new(captured.clone(), binding);
+                let pooled = PooledSession::new(captured.clone(), exit.proxy.clone());
                 self.sessions.add(&exit.site.origin, &pooled, None).await?;
             }
         }
@@ -361,70 +375,18 @@ impl MemoryTaskStore {
         &self.pool
     }
 
-    /// A task as the planner makes it, as a task of its own: spec stored,
-    /// status todo, set in the task pool, its deadline in the timetable.
-    /// It neither follows another nor holds the key of its request, so
-    /// tests make tasks of the same request side by side; `Tasks::create`
-    /// (`TaskStore::create`) is the planner's own write.
+    /// A task as the planner makes it: spec stored, status todo, set in
+    /// the task pool, its deadline in the timetable, at when it was made.
+    /// `Tasks::create` (`TaskStore::create`) is the planner's own write.
     pub fn create_now(&self, spec: TaskSpec) {
         let at_ms = spec.created_at_ms;
-        self.lead(&mut self.state.lock().unwrap(), spec, at_ms);
+        self.make(&mut self.state.lock().unwrap(), spec, at_ms);
     }
 
     /// Make task `spec` live in `state` as the planner's write makes it
-    /// (`make_task`): the follower of the open task that holds the key of
-    /// its request, if one does: its spec stored, its leader's deadline
-    /// beside it, status todo, its leader named, and recorded with its
-    /// leader, with neither item nor deadline. Else a task of its own
-    /// ([`MemoryTaskStore::lead`]), holding that key.
+    /// (`make_task`): spec stored, status todo, set in the task pool at
+    /// `at_ms`, its deadline in the timetable.
     fn make(&self, state: &mut MemoryState, spec: TaskSpec, at_ms: u64) {
-        let follow = follow_key(&spec);
-        let open = follow
-            .as_ref()
-            .and_then(|key| state.follows.get(key).copied())
-            .filter(|leader| {
-                state
-                    .tasks
-                    .get(leader)
-                    .is_some_and(|t| t.spec.is_some() && t.result.is_none())
-            });
-        if let Some(leader) = open {
-            let lead = state
-                .tasks
-                .get_mut(&leader)
-                .expect("an open leader is live");
-            let deadline_at_ms = lead
-                .spec
-                .as_ref()
-                .expect("a live task has its spec")
-                .deadline_at_ms;
-            lead.fields
-                .insert(fields::follower(spec.id), spec.created_at_ms.to_string());
-            let id = spec.id;
-            let mut task = MemoryTask {
-                spec: Some(spec),
-                status: Some(LiveState::Todo),
-                ..Default::default()
-            };
-            task.fields
-                .insert(fields::LEADER.to_string(), leader.to_string());
-            task.fields.insert(
-                fields::LEADER_DEADLINE.to_string(),
-                deadline_at_ms.to_string(),
-            );
-            state.tasks.insert(id, task);
-            return;
-        }
-        if let Some(key) = follow {
-            state.follows.insert(key, spec.id);
-        }
-        self.lead(state, spec, at_ms);
-    }
-
-    /// Make task `spec` live in `state` as a task of its own: spec stored,
-    /// status todo, set in the task pool at `at_ms`, its deadline in the
-    /// timetable.
-    fn lead(&self, state: &mut MemoryState, spec: TaskSpec, at_ms: u64) {
         self.pool.offer_now(pool::TASKS, task_item(spec.id), at_ms);
         set_due(
             &mut state.timetable,
@@ -481,26 +443,27 @@ impl MemoryTaskStore {
         self.pool.offer_now(pool::TASKS, task_item(id), at_ms);
     }
 
-    /// The counters `read` are no longer task `t`'s.
-    fn refused(&self, t: &MemoryTask, id: TaskId, read: (u64, u64), at_ms: u64) -> bool {
+    /// The counters `read` (the task's ends unheeded when none) are no longer task `t`'s
+    /// (`moved_since`); handed back since, its item is set open again.
+    fn refused(&self, t: &MemoryTask, id: TaskId, read: (u64, Option<u64>), at_ms: u64) -> bool {
         let (planned, ends) = read;
         if t.counter(fields::PLANNED) != planned {
             return true;
         }
-        if t.counter(fields::ENDS) != ends {
-            self.pool.take(pool::TASKS, &id.to_string());
-            self.pool.offer_now(pool::TASKS, task_item(id), at_ms);
+        if ends.is_some_and(|ends| t.counter(fields::ENDS) != ends) {
+            self.offer_again(id, at_ms);
             return true;
         }
         false
     }
 
-    /// Cancel task `id`'s steps `out`, take their items out of their pools and stop counting them
-    /// as running (`cancel_out`).
+    /// Cancel task `id`'s steps `out`, take their items out of their pools and their leases out of
+    /// the timetable, and stop counting them as running (`cancel_out`).
     fn cancel_out(
         &self,
         cancels: &mut Vec<CancelSignal>,
         running: &mut HashMap<String, HashMap<String, u64>>,
+        timetable: &mut Vec<(TaskDue, u64)>,
         id: TaskId,
         out: Vec<(StepId, String, String)>,
     ) {
@@ -510,27 +473,21 @@ impl MemoryTaskStore {
                 step_id: step,
             });
             self.pool.take(&pool, &item);
+            let lease = TaskDue::ScrapeLease { task: id, step };
+            timetable.retain(|(there, _)| *there != lease);
             running_remove(running, &item);
         }
     }
 
-    /// Cancel task `id`'s parses `out`, take their items out of their pools and their leases out of
-    /// the timetable (`cancel_parses`).
+    /// Cancel task `id`'s parses `out` and take their items out of their pools (`cancel_parses`).
     fn cancel_parses(
         &self,
         cancels: &mut Vec<CancelSignal>,
-        timetable: &mut Vec<(TaskDue, u64)>,
         id: TaskId,
         out: Vec<(String, StepId, String, String)>,
     ) {
-        for (parser, step, pool, item) in out {
+        for (_, step, pool, item) in out {
             self.pool.take(&pool, &item);
-            let lease = TaskDue::ParseLease {
-                task: id,
-                step,
-                parser,
-            };
-            timetable.retain(|(there, _)| *there != lease);
             cancels.push(CancelSignal {
                 task_id: id,
                 step_id: step,
@@ -565,7 +522,7 @@ impl MemoryTaskStore {
         if t.result.is_some() {
             return Once::Before;
         }
-        if self.refused(t, id, (w.read.planned, w.read.ends), w.at_ms) {
+        if self.refused(t, id, (w.read.planned, Some(w.read.ends)), w.at_ms) {
             return Once::Before;
         }
         self.pool.take(pool::TASKS, &id.to_string());
@@ -591,7 +548,7 @@ impl MemoryTaskStore {
             set_due(timetable, due, offer.lease_end_ms);
             running_add(
                 running,
-                offer.seed.as_deref(),
+                offer.address.as_ref(),
                 &offer.item.id,
                 offer.lease_end_ms,
             );
@@ -601,7 +558,7 @@ impl MemoryTaskStore {
                     "{}\t{}\t{}",
                     offer.pool,
                     offer.item.id,
-                    offer.seed.as_deref().unwrap_or("")
+                    offer.address.as_ref().map_or_default(ToString::to_string)
                 ),
             );
         }
@@ -617,7 +574,6 @@ impl MemoryTaskStore {
             cancels,
             running,
             timetable,
-            follows,
             ..
         } = &mut *state;
         let Some(t) = tasks.get_mut(&id) else {
@@ -631,8 +587,14 @@ impl MemoryTaskStore {
         if t.result.is_some() {
             return ended(t, false);
         }
+        // A parent's close heeds only its plan's writes, as its turn does.
         if let Some(read) = end.read
-            && self.refused(t, id, (read.planned, read.ends), end.now_ms)
+            && self.refused(
+                t,
+                id,
+                (read.planned, end.plan.is_none().then_some(read.ends)),
+                end.now_ms,
+            )
         {
             return Ending::Refused;
         }
@@ -641,18 +603,13 @@ impl MemoryTaskStore {
             t.plan = Some(plan.clone());
         }
         t.status = Some(LiveState::Ending);
-        self.cancel_out(cancels, running, id, t.out(None));
-        self.cancel_parses(cancels, timetable, id, t.parses_out());
+        self.cancel_out(cancels, running, timetable, id, t.out(None));
+        self.cancel_parses(cancels, id, t.parses_out());
         set_due(
             timetable,
             TaskDue::Store { task: id },
             end.now_ms + STORE_WITHIN_MS,
         );
-        if let Some(key) = end.follow
-            && follows.get(key) == Some(&id)
-        {
-            follows.remove(key);
-        }
         self.pool.take(pool::TASKS, &id.to_string());
         ended(t, true)
     }
@@ -667,6 +624,8 @@ impl MemoryTaskStore {
             cancels,
             running,
             timetable,
+            discarded_sessions,
+            proven_sessions,
             ..
         } = &mut *state;
         let Some(t) = tasks.get_mut(&id) else {
@@ -678,6 +637,9 @@ impl MemoryTaskStore {
         if first {
             t.add_traffic(o.traffic_bytes);
         }
+        if first && let Some(storage_key) = w.dead_session {
+            discard(discarded_sessions, proven_sessions, storage_key);
+        }
         let failed = t.fields.contains_key(&fields::fail(o.step_id));
         let won = if failed || t.result.is_some() {
             false
@@ -685,7 +647,7 @@ impl MemoryTaskStore {
             winner == o.step_id
         } else {
             t.winner = Some(o.step_id);
-            self.cancel_out(cancels, running, id, t.out(Some(o.step_id)));
+            self.cancel_out(cancels, running, timetable, id, t.out(Some(o.step_id)));
             for p in w.parses {
                 let parser = &p.spec.parser;
                 t.fields
@@ -695,12 +657,6 @@ impl MemoryTaskStore {
                     format!("{}\t{}\t{}", p.pool, p.item.id, p.spec.step_id),
                 );
                 self.pool.offer_now(&p.pool, p.item.clone(), w.now_ms);
-                let lease = TaskDue::ParseLease {
-                    task: id,
-                    step: p.spec.step_id,
-                    parser: parser.clone(),
-                };
-                set_due(timetable, lease, p.lease_end_ms);
             }
             self.hand_back(t, id, w.now_ms);
             true
@@ -733,12 +689,13 @@ impl MemoryTaskStore {
             t.add_traffic(o.traffic_bytes);
         }
         running_remove(&mut state.running, item.id);
-        if first
-            && let Some(storage_key) = dead_session
-            && !state.discarded_sessions.iter().any(|k| k == storage_key)
-        {
-            state.discarded_sessions.push(storage_key.to_string());
-            state.proven_sessions.retain(|k| k != storage_key);
+        if first && let Some(storage_key) = dead_session {
+            let MemoryState {
+                discarded_sessions,
+                proven_sessions,
+                ..
+            } = &mut *state;
+            discard(discarded_sessions, proven_sessions, storage_key);
         }
         Ok(Some(first))
     }
@@ -754,7 +711,7 @@ impl MemoryTaskStore {
         let Some(t) = tasks.get_mut(&id) else {
             return Ok(None);
         };
-        if t.settled(g.step) || t.winner == Some(g.step) || t.result.is_some() {
+        if t.settled(g.step) || t.winner.is_some() || t.result.is_some() {
             return Ok(None);
         }
         let at = self.pool.state_of(g.item.pool, g.item.id);
@@ -782,6 +739,9 @@ impl MemoryTaskStore {
         }
         if let Some(mark) = t.mark {
             state.marks.push(mark);
+        }
+        if let Some(drop) = t.drop_token {
+            state.dropped_tokens.push(drop);
         }
         if let Some(exit) = t.exit {
             state.exits.push((
@@ -814,19 +774,25 @@ impl MemoryTaskStore {
         state.background_jobs.insert(job.task_id, job.clone());
         running_add(
             &mut state.running,
-            job.proxy.as_ref().map(|p| p.id.as_str()),
+            job.proxy.as_ref().map(ExitAddress::of).as_ref(),
             item.id,
             lease_end(job.deadline_at_ms),
         );
         true
     }
 
-    fn background_reported_here(&self, record: &StepRecord, item: StepItem<'_>) {
+    fn background_reported_here(
+        &self,
+        record: &StepRecord,
+        item: StepItem<'_>,
+        drop: Option<&TokenDrop>,
+    ) {
         self.pool.take(item.pool, item.id);
         let mut state = self.state.lock().unwrap();
         state.background_jobs.remove(&record.task_id);
         running_remove(&mut state.running, item.id);
         state.background.push(record.clone());
+        state.dropped_tokens.extend(drop.cloned());
     }
 
     fn remove_background_here(&self, job_id: TaskId, item: StepItem<'_>) {
@@ -843,8 +809,41 @@ impl TaskStore for MemoryTaskStore {
         self.pool.clone()
     }
 
-    async fn create(&self, spec: &TaskSpec, now_ms: u64) -> Result<(), BusError> {
-        self.make(&mut self.state.lock().unwrap(), spec.clone(), now_ms);
+    async fn create(
+        &self,
+        spec: &TaskSpec,
+        parses: &[ParseOffer],
+        now_ms: u64,
+    ) -> Result<(), BusError> {
+        let mut state = self.state.lock().unwrap();
+        if parses.is_empty() {
+            self.make(&mut state, spec.clone(), now_ms);
+            return Ok(());
+        }
+        let MemoryState {
+            tasks, timetable, ..
+        } = &mut *state;
+        set_due(
+            timetable,
+            TaskDue::Deadline { task: spec.id },
+            spec.deadline_at_ms,
+        );
+        let mut task = MemoryTask {
+            spec: Some(spec.clone()),
+            status: Some(LiveState::Running),
+            ..Default::default()
+        };
+        for p in parses {
+            let parser = &p.spec.parser;
+            task.fields
+                .insert(fields::parse(parser), serde_json::to_string(&p.spec)?);
+            task.fields.insert(
+                fields::parse_item(parser),
+                format!("{}\t{}\t{}", p.pool, p.item.id, p.spec.step_id),
+            );
+            self.pool.offer_now(&p.pool, p.item.clone(), now_ms);
+        }
+        tasks.insert(spec.id, task);
         Ok(())
     }
 
@@ -986,10 +985,7 @@ impl TaskStore for MemoryTaskStore {
             self.pool.take(pool::TASKS, &id.to_string());
             return Ok(Once::Gone);
         };
-        if t.result.is_some() {
-            return Ok(Once::Before);
-        }
-        if self.refused(t, id, (turn.read.planned, turn.read.ends), turn.at_ms) {
+        if t.result.is_some() || t.counter(fields::PLANNED) != turn.read.planned {
             return Ok(Once::Before);
         }
         self.pool.take(pool::TASKS, &id.to_string());
@@ -998,13 +994,27 @@ impl TaskStore for MemoryTaskStore {
             .insert(fields::PARENT_STATE.to_string(), turn.state.to_string());
         t.count(fields::PLANNED, 1);
         t.status = Some(LiveState::Running);
-        t.fields
-            .retain(|name, _| !name.starts_with(fields::CHILD_END));
+        let mut ended: Vec<(u64, String)> = t
+            .fields
+            .keys()
+            .filter_map(|name| {
+                let n = name.strip_prefix(fields::CHILD_END)?.parse().ok()?;
+                Some((n, name.clone()))
+            })
+            .collect();
+        ended.sort_unstable();
+        for (_, name) in ended.into_iter().take(turn.heard) {
+            t.fields.remove(&name);
+        }
+        let handed_back = t.counter(fields::ENDS) != turn.read.ends;
         for child in turn.children {
             self.make(&mut state, child.clone(), turn.at_ms);
         }
         if let Some(due) = turn.pace_due_at_ms {
             set_due(&mut state.timetable, TaskDue::Pace { task: id }, due);
+        }
+        if handed_back {
+            self.pool.offer_now(pool::TASKS, task_item(id), turn.at_ms);
         }
         Ok(Once::Now)
     }
@@ -1017,12 +1027,31 @@ impl TaskStore for MemoryTaskStore {
                 for proxy in &w.proxies {
                     beside
                         .proxies
-                        .record_use(&proxy.id, &proxy.group_key(), &w.plan.site.origin, w.at_ms)
+                        .record_use(
+                            &ExitAddress::of(proxy),
+                            &proxy.group_key(),
+                            &w.plan.site.origin,
+                            w.at_ms,
+                        )
                         .await?;
                 }
             }
         }
         Ok(once)
+    }
+
+    async fn release(&self, id: TaskId, read: Counters, at_ms: u64) -> Result<Once, BusError> {
+        let state = self.state.lock().unwrap();
+        let item = id.to_string();
+        let Some(t) = state.tasks.get(&id) else {
+            self.pool.take(pool::TASKS, &item);
+            return Ok(Once::Gone);
+        };
+        if t.result.is_some() || self.refused(t, id, (read.planned, Some(read.ends)), at_ms) {
+            return Ok(Once::Before);
+        }
+        self.pool.take(pool::TASKS, &item);
+        Ok(Once::Now)
     }
 
     async fn end(&self, end: &End<'_>) -> Result<Ending, BusError> {
@@ -1049,9 +1078,17 @@ impl TaskStore for MemoryTaskStore {
     }
 
     async fn won(&self, w: &Win<'_>) -> Result<Option<WinDone>, BusError> {
-        let done = self.won_here(w);
-        self.running_beside();
-        done
+        let done = self.won_here(w)?;
+        if let Some(beside) = &self.beside {
+            beside.running(self);
+            if let (Some(WinDone { first: true, .. }), Some(storage_key)) = (done, w.dead_session) {
+                beside
+                    .sessions
+                    .discard(&w.record.site.origin, storage_key)
+                    .await?;
+            }
+        }
+        Ok(done)
     }
 
     async fn failed(
@@ -1086,12 +1123,6 @@ impl TaskStore for MemoryTaskStore {
         let spec = end.spec;
         self.pool.take(end.item.pool, end.item.id);
         let mut state = self.state.lock().unwrap();
-        let lease = TaskDue::ParseLease {
-            task: spec.task_id,
-            step: spec.step_id,
-            parser: spec.parser.clone(),
-        };
-        state.timetable.retain(|(there, _)| *there != lease);
         let Some(t) = state.tasks.get_mut(&spec.task_id) else {
             return Ok(Once::Gone);
         };
@@ -1104,34 +1135,6 @@ impl TaskStore for MemoryTaskStore {
         free.insert(serde_json::to_string(end.record)?);
         self.hand_back(t, spec.task_id, end.now_ms);
         Ok(Once::Now)
-    }
-
-    async fn give_up_parse(&self, g: &GiveUpParse<'_>) -> Result<Option<ItemState>, BusError> {
-        let mut state = self.state.lock().unwrap();
-        let MemoryState { tasks, cancels, .. } = &mut *state;
-        let Some(t) = tasks.get_mut(&g.task) else {
-            return Ok(None);
-        };
-        if !t.fields.contains_key(&fields::parse(g.parser))
-            || t.fields.contains_key(&fields::parsed(g.parser))
-            || t.result.is_some()
-        {
-            return Ok(None);
-        }
-        let at = self.pool.state_of(g.item.pool, g.item.id);
-        t.fields.insert(
-            fields::parsed(g.parser),
-            serde_json::to_string(g.kept.at(at))?,
-        );
-        self.pool.take(g.item.pool, g.item.id);
-        if at == ItemState::Claimed {
-            cancels.push(CancelSignal {
-                task_id: g.task,
-                step_id: g.step,
-            });
-        }
-        self.hand_back(t, g.task, g.now_ms);
-        Ok(Some(at))
     }
 
     async fn deadline(&self, id: TaskId, now_ms: u64) -> Result<Once, BusError> {
@@ -1220,28 +1223,6 @@ impl TaskStore for MemoryTaskStore {
         if let Some((instance, answer)) = s.answer {
             state.answers.push((instance.to_string(), answer.clone()));
         }
-        for result in s.followers {
-            let follower = result.task_id();
-            let MemoryState {
-                tasks, timetable, ..
-            } = &mut *state;
-            if let Some(f) = tasks.get_mut(&follower)
-                && f.result.is_none()
-            {
-                f.result = Some(result.clone());
-                f.status = Some(LiveState::Ending);
-                if let Some(replied) = s.replied {
-                    f.fields
-                        .insert(fields::REPLIED.to_string(), replied.to_string());
-                }
-                set_due(
-                    timetable,
-                    TaskDue::Store { task: follower },
-                    s.at_ms + STORE_WITHIN_MS,
-                );
-                self.offer_again(follower, s.at_ms);
-            }
-        }
         state.tasks.remove(&id);
         if let Some((parent, end)) = s.child_end
             && let Some(p) = state.tasks.get_mut(&parent)
@@ -1282,9 +1263,15 @@ impl TaskStore for MemoryTaskStore {
         &self,
         record: &StepRecord,
         item: StepItem<'_>,
+        drop: Option<&TokenDrop>,
     ) -> Result<(), BusError> {
-        self.background_reported_here(record, item);
+        self.background_reported_here(record, item, drop);
         self.running_beside();
+        if let Some(beside) = &self.beside
+            && let Some(drop) = drop
+        {
+            beside.proxies.drop_token(drop).await?;
+        }
         Ok(())
     }
 

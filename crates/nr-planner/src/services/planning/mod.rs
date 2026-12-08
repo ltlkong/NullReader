@@ -3,8 +3,10 @@
 //! With nothing running, a full choice of one route. With routes running, each new end at its
 //! address brings one replacement; other ends add nothing. An unreadable store fails the planning:
 //! a task is never planned as if a store were empty.
+//!
+//! A scrape that takes a stored page (`TaskSpec::max_age_ms`) has it looked up once, as it is
+//! first planned ([`PlanningService::stored`]): the cached route of the choice.
 
-mod build;
 mod capabilities;
 #[cfg(test)]
 #[path = "../../../tests/live/services/planning/mod.rs"]
@@ -16,45 +18,58 @@ mod pick;
 #[path = "../../../tests/support/services/planning/route_sim/mod.rs"]
 mod route_sim;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use nr_shared::bus::BusError;
+use futures::StreamExt as _;
 use nr_shared::held::budget::SiteHoldings;
 use nr_shared::learning::HeldLearning;
 use nr_shared::model::{
     Failure, FailureReason, Feature, Format, Plan, ProxyKind, ScraperKind, SiteKeys, TaskEnd,
     TaskSpec,
 };
+use nr_shared::producer::Assignment;
 use nr_shared::proxy_pool::Standing;
 use nr_shared::proxy_pool::choice::{Exits, ProxyPool};
 use nr_shared::registry::{Ladder, Snapshot};
 use nr_shared::sessions::{Ask, HeldSessions};
+use nr_shared::stores::BusError;
 use nr_shared::tasks::TaskSnapshot;
+use nr_shared::tasks::cache::{self, StoredPage};
 
 pub(crate) use self::capabilities::Rungs;
 use self::capabilities::Serving;
 use self::parses::ParseTimes;
 use self::pick::Pick;
 use super::Infra;
-use super::choice::Kind;
+use super::choice::{Cached, Kind};
 use super::intake::{PlanError, PlanSource};
 use super::sites::HeldSites;
 use super::templates::HeldTemplates;
+use crate::records::Records;
 
 /// What a planner's pick of a task comes to.
 #[derive(Debug)]
 pub(crate) enum Planned {
     /// Write the task's plan: the steps set so far, then those added (`plan.steps[from..]`), with
-    /// the ends weighed ([`Plan::heard`]).
-    Write { plan: Plan, from: usize },
+    /// the ends weighed ([`Plan::heard`]); `stored`, the page the cached route added among them
+    /// takes, which the planner runs itself.
+    Write {
+        plan: Plan,
+        from: usize,
+        stored: Option<Box<StoredPage>>,
+    },
     /// The task fails with this, ended so for why its [`TaskEnd`] says.
     Fail(Failure, TaskEnd),
     /// Its deadline passed with nothing of it running.
     Deadline,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct PlanningService {
     infra: Infra,
+    /// The finished tasks' rows, where a stored page is looked up.
+    records: Arc<dyn Records>,
     templates: HeldTemplates,
     learning: HeldLearning,
     sessions: HeldSessions,
@@ -67,6 +82,14 @@ pub(crate) struct PlanningService {
     files: FileKind,
     /// The usual time of each format's parse, heard from the tasks this planner ends.
     parses: ParseTimes,
+}
+
+impl std::fmt::Debug for PlanningService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanningService")
+            .field("ladder", &self.ladder)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The one kind a crawl's or a map's robots.txt and sitemap files go to (`planner.files_kind`).
@@ -107,6 +130,7 @@ impl PlanningService {
     )]
     pub(crate) fn new(
         infra: Infra,
+        records: Arc<dyn Records>,
         templates: HeldTemplates,
         learning: HeldLearning,
         proxies: ProxyPool,
@@ -118,6 +142,7 @@ impl PlanningService {
         let sessions = HeldSessions::new(infra.sessions.clone(), infra.clock, held);
         Self {
             infra,
+            records,
             templates,
             learning,
             sessions,
@@ -146,12 +171,16 @@ impl PlanningService {
     ) -> Result<Planned, PlanError> {
         let planned = task.and_then(|t| t.plan.as_ref());
         // The actions the task runs: the site actions it is given, else its request's own.
-        let site_actions = self.sites.sites().for_task(spec, planned);
+        let site_actions = self.sites.now().for_task(spec, planned);
         let actions = site_actions
             .as_ref()
             .map_or(&spec.actions, |given| &given.steps);
+        let (Some(url), Some(origin)) = (spec.url.as_deref(), spec.origin.as_deref()) else {
+            let failure = Failure::new(FailureReason::Internal, "the task has no address to fetch");
+            return Ok(Planned::Fail(failure, TaskEnd::NoRoute));
+        };
         let snap = self.infra.directory.snapshot();
-        let exits = self.proxies.exits(&spec.origin);
+        let exits = self.proxies.exits(origin);
         let rungs = self
             .files
             .rungs(spec.parent.is_some(), &spec.formats, &self.ladder);
@@ -164,7 +193,10 @@ impl PlanningService {
         let mut work = Vec::with_capacity(kinds.len());
         for Serving { scraper: kind, .. } in &kinds {
             match snap.assign(kind, &spec.formats) {
-                Ok(assignment) => work.push((kind.clone(), assignment)),
+                Ok(assignment) => {
+                    let sheets = snap.reads_looks(&assignment);
+                    work.push((kind.clone(), assignment, sheets));
+                }
                 Err(format) => {
                     return Ok(Planned::Fail(
                         Failure::new(
@@ -177,11 +209,17 @@ impl PlanningService {
             }
         }
 
+        // The stored page that serves the task, looked up once, as it is first planned.
+        let cached = match planned {
+            None if spec.max_age_ms > 0 => self.stored(spec, &snap, &mut work).await?,
+            _ => None,
+        };
+
         // The inputs are held in memory or read in as few round trips as their dependencies allow.
         let template = async {
             match planned {
                 Some(plan) => Ok(plan.site.template.clone()),
-                None => self.templates.match_url(&spec.origin, &spec.url).await,
+                None => self.templates.match_url(origin, url).await,
             }
         };
         let (template, healthy, full) =
@@ -190,16 +228,16 @@ impl PlanningService {
             template.map_err(|e| PlanError::new("the site's templates could not be read", e))?;
         let full = full.map_err(|e| PlanError::new("the steps waiting could not be read", e))?;
         let site = SiteKeys {
-            origin: spec.origin.clone(),
+            origin: origin.to_owned(),
             template,
         };
         let now = self.infra.clock.now_ms();
         let seeds = async {
             let healthy = healthy?;
-            self.proxies.on_site(healthy, &site, now).await
+            self.proxies.on_site(&healthy, &site, now).await
         };
         let (learned, sessions, seeds) = tokio::join!(
-            self.learning.learned(Some(&spec.country), &site),
+            self.learning.learned(Some(spec.country), &site),
             self.sessions.site(&site.origin),
             seeds,
         );
@@ -211,7 +249,7 @@ impl PlanningService {
 
         // The site's sessions that can be lent to this request now, by what its seeds can do now.
         let sessions = sessions.pick(&Ask {
-            country: &spec.country,
+            country: spec.country,
             seeds: &seeds,
             exits,
             now_ms: now,
@@ -232,7 +270,7 @@ impl PlanningService {
                         .into_iter()
                         .find(|page| match &page.key.exit {
                             Some(exit) => {
-                                (accepts_proxy || exit.proxy.kind == ProxyKind::Local)
+                                (accepts_proxy || exit.kind == ProxyKind::Local)
                                     && exit.standing(&seeds, now) == Standing::Usable
                             }
                             None => exits == Exits::Direct,
@@ -259,7 +297,7 @@ impl PlanningService {
         // What the task keeps back of the time it gives a route.
         let parsed = work
             .iter()
-            .flat_map(|(_, assignment)| &assignment.conversions)
+            .flat_map(|(_, assignment, _)| &assignment.conversions)
             .flat_map(|conversion| &conversion.formats);
         let kept = self.parses.kept(parsed);
         let pick = Pick {
@@ -271,6 +309,7 @@ impl PlanningService {
             lend: &lend,
             ladder: rungs.ladder(),
             seeds: &seeds,
+            proxies: &self.proxies,
             exits,
             learned: &learned,
             limit: self.proxies.limit(),
@@ -281,8 +320,50 @@ impl PlanningService {
             now_ms: now,
             budget_ms: self.infra.clock.remaining(spec.deadline_at_ms).as_millis() as u64,
             kept,
+            cached,
         };
-        Ok(pick::planned(pick))
+        pick::planned(pick)
+            .await
+            .map_err(|e| PlanError::new("a step could not be bound to its seed", e))
+    }
+
+    /// The newest page stored for `spec` (its cache key) no older than it takes that serves it: its
+    /// step's kind is live and holds what the kind's share of its formats needs. `work` gains that
+    /// kind's share when it is not among the kinds that serve the task.
+    async fn stored(
+        &self,
+        spec: &TaskSpec,
+        snap: &Snapshot,
+        work: &mut Vec<(ScraperKind, Assignment, bool)>,
+    ) -> Result<Option<Cached>, PlanError> {
+        let Some(key) = cache::cache_key(spec) else {
+            return Ok(None);
+        };
+        let since_ms = self.infra.clock.now_ms().saturating_sub(spec.max_age_ms);
+        let mut pages = self.records.stored_pages(&key, since_ms);
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(|e| PlanError::new("the stored pages could not be read", e))?;
+            let kind = &page.record.scraper;
+            let Some(class) = snap.class_of(kind) else {
+                continue;
+            };
+            let Ok(assignment) = snap.assign(kind, &spec.formats) else {
+                continue;
+            };
+            let looks = snap.reads_looks(&assignment);
+            if !page.holds.serves(&assignment, looks) {
+                continue;
+            }
+            if !work.iter().any(|(serving, ..)| serving == kind) {
+                work.push((kind.clone(), assignment, looks));
+            }
+            return Ok(Some(Cached {
+                scraper: kind.clone(),
+                class,
+                page,
+            }));
+        }
+        Ok(None)
     }
 
     /// The kinds of `kinds` with no free place.
@@ -313,3 +394,7 @@ impl PlanSource for PlanningService {
         self.parses.heard(&task.parses);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/services/planning/mod.rs"]
+mod tests;
