@@ -113,6 +113,11 @@ The last command prints the page's Markdown. If the task is still pending, use i
 
 Studio is the web console for the API, in English and Chinese, with a light and a dark theme.
 
+<p align="center">
+  <img src="assets/studio-overview.webp" width="49%" alt="Studio's overview: a request box, the success rate, median time, scrapers and proxies, the recent tasks, and the setup to connect an agent over MCP">
+  <img src="assets/studio-playground.webp" width="49%" alt="Studio's playground: a scrape of example.com read as Markdown, with a glance at its title, language, and words">
+</p>
+
 | Section | What it shows |
 | --- | --- |
 | Overview | Where the console starts: a request typed, figures that open their sections, the newest tasks, and the setup to connect an AI agent to the MCP server. |

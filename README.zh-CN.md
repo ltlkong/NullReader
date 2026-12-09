@@ -124,6 +124,11 @@ curl -fsS "$api/v1/blobs/$key"
 
 Studio 是 API 的 Web 控制台，提供英文和中文界面，以及浅色和深色主题。
 
+<p align="center">
+  <img src="assets/studio-overview.webp" width="49%" alt="Studio 概览页：请求输入框、成功率、耗时中位数、抓取器与代理、最新任务，以及通过 MCP 接入 Agent 的配置">
+  <img src="assets/studio-playground.webp" width="49%" alt="Studio 试验场：以 Markdown 阅读视图查看 example.com 的抓取结果，并显示标题、语言和字数">
+</p>
+
 | 页面 | 内容 |
 | --- | --- |
 | 概览（Overview） | 控制台的起始页：输入请求、可直达对应页面的统计卡片、最新任务，以及将 AI Agent 连接到 MCP 服务器的配置方法。 |
